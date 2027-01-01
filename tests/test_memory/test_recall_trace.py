@@ -269,6 +269,93 @@ async def test_recall_fills_the_trace_sink_and_stamps_recall_fired(
     assert by_id["mem-2"]["found_by"] == {"vector": 2, "fts": 1}
 
 
+@pytest.mark.usefixtures("_no_ghost_filter")
+@pytest.mark.parametrize(
+    ("rerank", "inbound", "edges"),
+    [
+        pytest.param(True, 0, [], id="no-boost"),
+        pytest.param(True, 4, [], id="backlinks"),
+        pytest.param(True, 4, [("b", "a"), ("c", "a")], id="backlinks-and-adjacency"),
+        pytest.param(False, 4, [], id="no-rerank"),
+    ],
+)
+@patch("genesis.memory.retrieval.expand_query", new_callable=AsyncMock, return_value="test")
+@patch("genesis.memory.retrieval.memory_links")
+@patch("genesis.memory.retrieval.memory_crud")
+@patch("genesis.memory.retrieval.qdrant_ops")
+async def test_trace_records_scores_before_graph_boost_and_diversity(
+    mock_qdrant, mock_crud, mock_links, _exp, rerank, inbound, edges
+):
+    hits = [_qdrant_hit("a", 0.95), _qdrant_hit("b", 0.9), _qdrant_hit("c", 0.85)]
+    # b is an echo of a. Its penalty should move it below c.
+    for hit in hits[:2]:
+        hit["payload"]["content"] = "red maple leaves along the mountain trail"
+    mock_qdrant.search.return_value = hits
+    mock_crud.search_ranked = AsyncMock(return_value=[])
+    mock_crud.origin_class_by_ids = AsyncMock(return_value={})
+    mock_links.batch_link_counts = AsyncMock(return_value={"a": (inbound, inbound)})
+    mock_links.inter_candidate_links = AsyncMock(return_value=edges)
+    embed = MagicMock()
+    embed.embed = AsyncMock(return_value=[0.1] * 1024)
+    db = MagicMock(spec_set=["execute", "execute_fetchall", "commit"])
+    db.execute = AsyncMock()
+    db.execute.return_value.fetchall.return_value = []
+    db.execute_fetchall = AsyncMock(return_value=[])
+    db.commit = AsyncMock()
+    reranker = MagicMock(enabled=True)
+    reranker.rerank = AsyncMock(
+        return_value=[
+            {"id": "a", "score": 0.91},
+            {"id": "b", "score": 0.8},
+            {"id": "c", "score": 0.7},
+        ]
+    )
+    engine = HybridRetriever(
+        embedding_provider=embed, qdrant_client=MagicMock(), db=db, reranker=reranker
+    )
+    trace = {"trace_id": "stage-scores"}
+    with patch("genesis.eval.j9_hooks.emit_recall_fired", new_callable=AsyncMock) as emit:
+        if edges:
+            mock_links.inter_candidate_links.return_value = []
+            without_edges = await engine.recall("test", limit=3, rerank=rerank)
+            mock_links.inter_candidate_links.return_value = edges
+        plain = await engine.recall("test", limit=3, rerank=rerank)
+        results = await engine.recall("test", limit=3, rerank=rerank, trace=trace)
+
+    def scores(rows):
+        return [(r.memory_id, r.retrieval_score, r.score) for r in rows]
+
+    assert scores(results) == scores(plain)
+    assert [r.memory_id for r in results] == ["a", "c", "b"]
+    assert emit.await_args.kwargs["top_scores"] == [r.retrieval_score for r in results]
+    assert results[-1].score == pytest.approx(results[-1].retrieval_score * 0.5)
+
+    store = await _eval_db()
+    try:
+        await RT.write_trace(store, trace)
+        (row,) = await store.execute_fetchall("SELECT metrics_json FROM eval_events")
+    finally:
+        await store.close()
+    saved = {c["id"]: c for c in json.loads(row[0])["candidates"]}
+    if rerank:
+        assert saved["a"]["rerank"] == 0.91
+        before = {"a": 1.0, "b": 0.5, "c": 1 / 3}
+    else:
+        assert "rerank" not in saved["a"]
+        before = trace["fused"]
+    for result in results:
+        item = saved[result.memory_id]
+        assert item["post_rerank"] == round(before[result.memory_id], 6)
+        assert item["final_score"] == round(result.score, 6)
+    assert trace["post_rerank"] == before
+    if edges:
+        assert results[0].retrieval_score > without_edges[0].retrieval_score
+    if inbound:
+        assert results[0].retrieval_score > before["a"]
+    else:
+        assert results[0].retrieval_score == before["a"]
+
+
 # --------------------------------------------------------------------------- #
 # proactive layer: drop reasons + graph-expansion join
 # --------------------------------------------------------------------------- #
@@ -597,17 +684,35 @@ async def test_zero_budget_call_logs_timing_and_writes_a_skip_trace(caplog):
     assert resp["engine"]["trace_id"] == written[0]["trace_id"]
 
 
-def test_rerank_degradation_is_reported_alongside_no_embedding():
-    """PR #2455 round 2: no_embedding must not hide a rerank that was requested
-    and did not run — reranking does not depend on the query vector."""
-    reasons = P._degraded_reasons({}, None, True, {"embedding_available": False})
-    assert reasons == ["no_embedding", "rerank_not_executed"]
-    # A rerank-specific reason still replaces the generic one.
-    reasons = P._degraded_reasons(
-        {"rerank_timed_out": True}, None, True, {"embedding_available": False}
-    )
-    assert reasons == ["no_embedding", "rerank_timed_out"]
-    assert P._degraded_reasons({"rerank_executed": True}, [0.1], True, None) == []
+@pytest.mark.parametrize(
+    ("engine_stats", "rerank_requested", "trace", "expected"),
+    [
+        # zero-hit: rerank never runs, so rerank_not_executed is not a degradation
+        ({}, True, {"embedding_available": False, "zero_hit": True}, ["no_embedding"]),
+        # healthy zero-hit with embedding available must not be marked degraded
+        ({}, True, {"embedding_available": True, "zero_hit": True}, []),
+        # non-zero-hit: rerank requested but not executed is a degradation
+        ({}, True, {"embedding_available": False, "zero_hit": False}, ["no_embedding", "rerank_not_executed"]),
+        # rerank-specific reason replaces the generic not-executed reason
+        ({"rerank_timed_out": True}, True, {"embedding_available": False, "zero_hit": True}, ["no_embedding", "rerank_timed_out"]),
+        ({"rerank_timed_out": True}, True, {"embedding_available": False, "zero_hit": False}, ["no_embedding", "rerank_timed_out"]),
+        # breaker/rate-limit are rerank degradations even when embedding is available
+        ({"rerank_skipped_breaker_open": True}, True, {"embedding_available": True, "zero_hit": False}, ["rerank_breaker_open"]),
+        ({"rerank_skipped_ratelimited": True}, True, {"embedding_available": True, "zero_hit": False}, ["rerank_ratelimited"]),
+        # executed rerank is not degraded
+        ({"rerank_executed": True}, True, {"embedding_available": True, "zero_hit": False}, []),
+    ],
+)
+def test_degraded_reasons_classification_and_serialization(engine_stats, rerank_requested, trace, expected):
+    """Classifier result, serialized reasons, and degraded flag must agree."""
+    reasons = P._degraded_reasons(engine_stats, None, rerank_requested, trace)
+    assert reasons == expected
+
+    s = _sink()
+    s["degraded_reasons"] = list(reasons)
+    rec = RT.build_record(s)
+    assert rec["degraded_reasons"] == expected
+    assert rec["degraded"] is (expected != [])
 
 
 async def test_errored_recall_trace_carries_degraded_reasons():
@@ -633,3 +738,78 @@ async def test_errored_recall_trace_carries_degraded_reasons():
         await asyncio.sleep(0.01)
     assert written and written[0]["outcome"] == "error:recall"
     assert "degraded_reasons" in written[0]
+
+
+# --------------------------------------------------------------------------- #
+# the turn kind (trigger) is saved with every trace the endpoint writes
+# --------------------------------------------------------------------------- #
+
+
+def test_record_carries_the_turn_kind():
+    assert RT.build_record({**_sink(), "trigger": "peer_message"})["trigger"] == "peer_message"
+    # a sink without the key (not an endpoint trace)
+    assert RT.build_record(_sink())["trigger"] is None
+
+
+async def _written_with(impl, *, expect=None, **context_kwargs):
+    written = []
+
+    async def _write(db, trace, *, session_id=None):
+        written.append(trace)
+
+    patches = [
+        patch("genesis.mcp.memory.core._memory_mod", return_value=_FakeMod()),
+        patch.object(RT, "write_trace", new=_write),
+    ]
+    if impl is None:
+        patches.append(patch.object(P, "_budget_for", return_value=(0, 8)))
+    else:
+        patches.append(patch("genesis.mcp.memory.core._proactive_impl", new=impl))
+    for item in patches:
+        item.start()
+    try:
+        if expect is None:
+            await P.proactive_context(prompt="what did we decide", session_id="s", **context_kwargs)
+        else:
+            with pytest.raises(expect):
+                await P.proactive_context(
+                    prompt="what did we decide", session_id="s", **context_kwargs
+                )
+        for _ in range(50):
+            if written:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        for item in reversed(patches):
+            item.stop()
+    assert len(written) == 1
+    return written[0]
+
+
+async def _cancelled(prompt, **kwargs):
+    raise asyncio.CancelledError
+
+
+async def _errored(prompt, **kwargs):
+    raise RuntimeError("engine failure")
+
+
+@pytest.mark.parametrize(
+    ("impl", "expect", "outcome"),
+    [
+        (_delivered_impl(), None, "ok"),
+        (_cancelled, asyncio.CancelledError, "cancelled:recall"),
+        (_errored, RuntimeError, "error:recall"),
+        (None, None, "skipped:zero_budget"),
+    ],
+    ids=["ok", "cancelled", "error", "zero budget"],
+)
+async def test_every_trace_outcome_carries_the_turn_kind(impl, expect, outcome):
+    trace = await _written_with(impl, expect=expect, trigger="peer_message")
+    assert trace["outcome"] == outcome
+    assert RT.build_record(trace)["trigger"] == "peer_message"
+
+
+async def test_a_call_that_names_no_turn_kind_is_recorded_as_absent():
+    trace = await _written_with(_delivered_impl())
+    assert RT.build_record(trace)["trigger"] == "absent"

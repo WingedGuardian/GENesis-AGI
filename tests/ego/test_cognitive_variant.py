@@ -9,6 +9,7 @@ the dispatch sweep could pick it up.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -71,6 +72,29 @@ async def test_approved_writes_overlay_and_executes(db, overlay_dir):
     assert overlay.read_text() == _WINNER
     # proposal marked executed (never lingers 'approved')
     assert (await ego_crud.get_proposal(db, prop["id"]))["status"] == "executed"
+
+
+@pytest.mark.parametrize("cancel_first", [True, False])
+async def test_cancel_competes_with_reflection_write(db, overlay_dir, monkeypatch, cancel_first):
+    from genesis.learning import cognitive_ledger
+
+    proposal = await _make_proposal(db)
+    pid = proposal["id"]
+    original = cognitive_ledger.record_file_modification
+    revokes = []
+
+    async def write(*args, **kwargs):
+        revokes.append(await ego_crud.revoke_proposal(db, pid))
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(cognitive_ledger, "record_file_modification", write)
+    if cancel_first:
+        assert await ego_crud.revoke_proposal(db, pid)
+    assert await handle_cognitive_variant_resolution(db, proposal, "approved") is not cancel_first
+    assert await handle_cognitive_variant_resolution(db, proposal, "approved") is False
+    assert revokes == ([] if cancel_first else [False])
+    assert (overlay_dir / _OVERLAY_FILENAME).exists() is not cancel_first
+    assert (await ego_crud.get_proposal(db, pid))["status"] == ("rejected" if cancel_first else "executed")
 
 
 async def test_overlay_target_matches_bridge_read(db, overlay_dir, tmp_path):
@@ -226,3 +250,35 @@ async def test_write_failure_still_marks_executed(db, overlay_dir, monkeypatch):
     assert ok is False  # write failed
     assert not (overlay_dir / _OVERLAY_FILENAME).exists()
     assert (await ego_crud.get_proposal(db, prop["id"]))["status"] == "executed"
+
+
+async def test_reflection_write_cancellation_finishes_the_claim(db, overlay_dir, monkeypatch):
+    from genesis.learning import cognitive_ledger
+
+    proposal = await _make_proposal(db)
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(cognitive_ledger, "record_file_modification", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await handle_cognitive_variant_resolution(db, proposal, "approved")
+    stored = await ego_crud.get_proposal(db, proposal["id"])
+    assert stored["status"] == "failed"
+    assert stored["user_response"] == "promotion interrupted; it may have applied"
+
+
+async def test_overlay_path_failure_finishes_the_claim(db, overlay_dir, monkeypatch):
+    from genesis.cc.reflection_bridge import _prompts
+
+    proposal = await _make_proposal(db)
+
+    def unresolvable():
+        raise RuntimeError("fixture: overlay path cannot be resolved")
+
+    monkeypatch.setattr(_prompts, "_reflection_override_dir", unresolvable)
+    with pytest.raises(RuntimeError, match="overlay path"):
+        await handle_cognitive_variant_resolution(db, proposal, "approved")
+    stored = await ego_crud.get_proposal(db, proposal["id"])
+    assert stored["status"] == "failed"
+    assert stored["user_response"] == "promotion interrupted; it may have applied"

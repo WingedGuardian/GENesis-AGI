@@ -9,6 +9,16 @@ OpenCode); it needs nothing from a Genesis checkout:
 
     uv run --script genesis_peer_mcp.py
 
+On a machine that has a Genesis checkout, run it with that checkout's venv
+Python instead (`<checkout>/.venv/bin/python genesis_peer_mcp.py`): the
+environment `uv run --script` builds lives in uv's cache, and a server whose
+environment is cleaned from under it fails on its next call.
+
+A failure on this side comes back as a tool result, `{"error": "client",
+"detail": ...}` (with a `note` to reconnect when a file or module it needs is
+missing), and its traceback goes to stderr. agent-conversations.md lists what
+each error result means.
+
 Configuration comes from the environment:
 
     GENESIS_PEER_URL    the peer API base, e.g. https://HOST/v1/agent/a2a
@@ -22,8 +32,12 @@ turn as its own background session; this client only sends and reads.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import os
+import sys
 import time
+import traceback
 import uuid
 from dataclasses import dataclass
 from typing import Literal
@@ -45,6 +59,8 @@ RETRY_SAME_ID = (
     "Call genesis_ask again with this message_id and the same text and options: "
     "an exact retry never duplicates work."
 )
+DETAIL_MAX = 300
+STALE_FILES = "this client's files changed under it; reconnect this MCP server"
 
 
 def _client() -> httpx.AsyncClient:
@@ -95,6 +111,39 @@ def _error(reply: _Reply) -> dict:
     return {"status": reply.status, "error": body}
 
 
+def _client_error(exc: Exception) -> dict:
+    """A failure on this side of the wire, as a tool result.
+
+    Left to escape, it reaches FastMCP's error path, which can fail in turn
+    (its log handler imports lazily) and leave only "Internal server error",
+    so the caller cannot tell which side failed.
+    """
+    # The result keeps one line; the stack goes to the server's stderr log.
+    # Writing it must never cost the caller the result, and with no stderr at
+    # all it must not fall back to stdout, which carries the MCP protocol.
+    if sys.stderr is not None:
+        with contextlib.suppress(Exception):
+            traceback.print_exception(exc, file=sys.stderr)
+    text = str(exc)
+    if len(text) > DETAIL_MAX:
+        text = f"{text[:DETAIL_MAX]} <cut: {len(text)} characters>"
+    out = {"error": "client", "detail": f"{type(exc).__name__}: {text}"}
+    if isinstance(exc, (FileNotFoundError, ImportError)):
+        out["note"] = STALE_FILES
+    return out
+
+
+def _guarded(fn):
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await fn(*args, **kwargs)
+        except Exception as exc:  # cancellation is a BaseException and propagates
+            return _client_error(exc)
+
+    return wrapper
+
+
 def _summary(task: dict) -> dict:
     status = task.get("status", {})
     meta = task.get("metadata", {})
@@ -108,6 +157,10 @@ def _summary(task: dict) -> dict:
     if reply:
         out["reply"] = reply
         out["reply_is_summary"] = bool(meta.get("replyIsSummary"))
+    if meta.get("replyIsPartial"):
+        # Cut off at its deadline: the answer so far. Set apart from the head, so
+        # a reply that /result supplies later carries it too.
+        out["reply_is_partial"] = True
     for key in ("pendingOwnerActions", "replyError", "error"):
         if meta.get(key):
             out[key] = meta[key]
@@ -220,38 +273,44 @@ async def genesis_ask(
     if context_id:
         msg["contextId"] = context_id
     body = {"message": msg, "configuration": {"returnImmediately": True}, "metadata": meta}
-    async with _client() as http:
-        # A 503 or a lost response may still have committed the send: retry the
-        # SAME messageId, never a new one, and keep any receipt id a 503 named.
-        known_task = None
-        for attempt in range(SEND_ATTEMPTS):
-            if attempt:
-                if time.monotonic() >= deadline:
+    try:
+        async with _client() as http:
+            # A 503 or a lost response may still have committed the send: retry the
+            # SAME messageId, never a new one, and keep any receipt id a 503 named.
+            known_task = None
+            for attempt in range(SEND_ATTEMPTS):
+                if attempt:
+                    if time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(RETRY_S * attempt)
+                r = await _request(http, "POST", "/message:send", json=body)
+                if r.status == 503 and isinstance(r.data, dict) and r.data.get("taskId"):
+                    known_task = r.data["taskId"]
+                if r.status not in (None, 503):
                     break
-                await asyncio.sleep(RETRY_S * attempt)
-            r = await _request(http, "POST", "/message:send", json=body)
-            if r.status == 503 and isinstance(r.data, dict) and r.data.get("taskId"):
-                known_task = r.data["taskId"]
-            if r.status not in (None, 503):
-                break
-        task = r.data.get("task", r.data) if isinstance(r.data, dict) else None
-        if r.status == 200 and isinstance(task, dict) and task.get("id"):
-            out = await _poll(http, task["id"], deadline)
-        elif r.status in (None, 503, 200) and known_task:
-            out = await _poll(http, known_task, deadline)
-        elif r.status in (None, 503, 200):
-            # Lost, still unavailable, or an answer that is not Genesis's: the
-            # send may or may not have been admitted.
-            out = _add_note(
-                _error(r), "The send may or may not have reached Genesis. " + RETRY_SAME_ID
-            )
-        else:
-            out = _error(r)
-        out["message_id"] = message_id
-        return out
+            task = r.data.get("task", r.data) if isinstance(r.data, dict) else None
+            if r.status == 200 and isinstance(task, dict) and task.get("id"):
+                out = await _poll(http, task["id"], deadline)
+            elif r.status in (None, 503, 200) and known_task:
+                out = await _poll(http, known_task, deadline)
+            elif r.status in (None, 503, 200):
+                # Lost, still unavailable, or an answer that is not Genesis's: the
+                # send may or may not have been admitted.
+                out = _add_note(
+                    _error(r), "The send may or may not have reached Genesis. " + RETRY_SAME_ID
+                )
+            else:
+                out = _error(r)
+    except Exception as exc:  # as _guarded, keeping the ids a retry needs
+        out = _client_error(exc)
+        if context_id:
+            out["context_id"] = context_id
+    out["message_id"] = message_id
+    return out
 
 
 @mcp.tool
+@_guarded
 async def genesis_check(task_id: str, wait_s: int = 300) -> dict:
     """Wait up to wait_s seconds (max 480) more for a task from genesis_ask, then report it."""
     async with _client() as http:
@@ -259,6 +318,7 @@ async def genesis_check(task_id: str, wait_s: int = 300) -> dict:
 
 
 @mcp.tool
+@_guarded
 async def genesis_tasks(
     context_id: str | None = None, page_size: int = 10, page_token: str | None = None
 ) -> dict:
@@ -284,6 +344,7 @@ async def genesis_tasks(
 
 
 @mcp.tool
+@_guarded
 async def genesis_cancel(task_id: str) -> dict:
     """Cancel a running Genesis task."""
     async with _client() as http:
@@ -297,6 +358,7 @@ async def genesis_cancel(task_id: str) -> dict:
 
 
 @mcp.tool
+@_guarded
 async def genesis_inbox(ack: list[str] | None = None, page_token: str | None = None) -> dict:
     """Read messages Genesis started for this peer (its outbox), oldest first.
 
@@ -340,9 +402,15 @@ async def genesis_inbox(ack: list[str] | None = None, page_token: str | None = N
 @mcp.tool
 async def genesis_health() -> dict:
     """Check that Genesis's peer API is reachable and this peer's credential works."""
-    async with _client() as http:
-        r = await _request(http, "GET", "/health")
-        return r.data if r.status == 200 and isinstance(r.data, dict) else _error(r)
+    try:
+        async with _client() as http:
+            r = await _request(http, "GET", "/health")
+    except Exception as exc:  # as _guarded, naming the step
+        return {**_client_error(exc), "step": "client"}
+    if r.status == 200 and isinstance(r.data, dict):
+        return r.data
+    step = "transport" if r.status is None else "credential" if r.status in (401, 403) else "http"
+    return {**_error(r), "step": step}
 
 
 if __name__ == "__main__":

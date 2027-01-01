@@ -1,11 +1,11 @@
 """Log every MCP tool call a labelled client makes to ``client_tool_calls``.
 
 Installed on all four Genesis MCP servers by
-:func:`genesis.observability.mcp_middleware.install_instrumentation`, outermost,
+:func:`genesis.observability.mcp_middleware.install_instrumentation`, outside admission,
 so a call a profile middleware refuses is recorded too. On each call it reads
-the caller through :func:`genesis.caller_context.caller_context`; a call with no
+the caller through :func:`genesis.caller_context.caller_context`. A call with no
 caller profile (every Claude Code session) logs nothing. Every labelled call
-gets one row: owner-mode Codex (``codex``) today, and the shared-service client
+gets one row, including dedicated Antigravity stdio, owner-mode Codex and shared-service client
 profiles (``external``, ``validator``, ``interactive``) if that mode is ever
 switched on. A row holds client, server, tool, the time the call started, how it
 ended, and the id of what it wrote for the few writer tools whose result is

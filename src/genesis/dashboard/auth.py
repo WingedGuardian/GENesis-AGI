@@ -23,6 +23,7 @@ from flask import jsonify, redirect, request, session
 
 from genesis.dashboard._blueprint import blueprint
 from genesis.env import bearer_matches, bearer_token
+from genesis.util import trusted_networks as _trusted_nets
 
 logger = logging.getLogger(__name__)
 
@@ -59,13 +60,23 @@ def get_dashboard_password() -> str | None:
     return pw if pw else None
 
 
+_secret_key_cache: str | None = None
+
+
+def boot_secret_key() -> str | None:
+    """The signing key this process loaded, for code with no Flask app at hand."""
+    return _secret_key_cache
+
+
 def get_or_create_secret_key() -> str:
     """Persistent Flask secret key — generates once, reuses across restarts."""
+    global _secret_key_cache
     key_file = Path.home() / ".genesis" / "flask_secret_key"
     if key_file.exists():
         try:
             key = key_file.read_text().strip()
             if key:
+                _secret_key_cache = key
                 return key
         except OSError:
             logger.warning("Could not read flask secret key file", exc_info=True)
@@ -76,6 +87,7 @@ def get_or_create_secret_key() -> str:
         key_file.chmod(0o600)
     except OSError:
         logger.warning("Could not persist flask secret key", exc_info=True)
+    _secret_key_cache = key
     return key
 
 
@@ -553,11 +565,11 @@ def check_api_mutation_auth():
 
 _NETWORK_SCOPE_OFF = ("off", "0", "false", "no")
 
-# Loopback (local processes, SSH tunnels) and the Tailscale address ranges.
-_DEFAULT_TRUSTED_NETWORKS = ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")
-# Always trusted, even when an operator override replaces the list above, so a
-# bad override can never lock the install out of its own API.
-_LOOPBACK_NETWORKS = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
+# Loopback (local processes, SSH tunnels), the Tailscale address ranges, and the
+# always-trusted loopback set. Defined in genesis.util.trusted_networks, which the
+# web fetch guard also reads (it refuses to fetch from these networks).
+_DEFAULT_TRUSTED_NETWORKS = _trusted_nets.DEFAULT_TRUSTED_NETWORKS
+_LOOPBACK_NETWORKS = _trusted_nets.LOOPBACK_NETWORKS
 
 # Exact (method, path) pairs reachable from ANY network: what the host-side
 # supervisor actually calls -- its liveness, heartbeat and pause-state READS and
@@ -573,19 +585,7 @@ _OPEN_FROM_ANY_NETWORK = frozenset({
 
 def _trusted_networks() -> tuple:
     """Trusted networks: the override env var REPLACES the default; loopback always."""
-    raw = os.environ.get("GENESIS_DASHBOARD_TRUSTED_NETWORKS")
-    entries = _DEFAULT_TRUSTED_NETWORKS if raw is None else raw.split(",")
-    nets = list(_LOOPBACK_NETWORKS)
-    for entry in entries:
-        entry = entry.strip()
-        if not entry:
-            continue
-        try:
-            nets.append(ipaddress.ip_network(entry, strict=False))
-        except ValueError:
-            # Skipped, not widened: an unparseable entry narrows access.
-            logger.warning("GENESIS_DASHBOARD_TRUSTED_NETWORKS: ignoring invalid entry")
-    return tuple(nets)
+    return _trusted_nets.trusted_networks(logger)
 
 
 def _peer_is_trusted(addr: str | None) -> bool:

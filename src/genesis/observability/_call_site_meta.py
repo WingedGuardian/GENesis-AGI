@@ -571,7 +571,7 @@ _CALL_SITE_META: dict[str, dict] = {
         "see_also": ["entity_adjudication_challenge"],
     },
     "entity_adjudication_challenge": {
-        "description": "Adversarial second opinion on an entity-node 'merge' verdict. Flipped pairing: DeepSeek challenges the groq-free-led adjudication. Both must agree before two entities are merged.",
+        "description": "Adversarial second opinion on an entity-node 'merge' verdict. Flipped pairing: DeepSeek challenges the Groq-led adjudication. Both must agree before two entities are merged.",
         "category": "consolidation",
         "frequency": "Hourly drain (:25), fired on merge verdicts only",
         "model_tier": "slm",
@@ -623,6 +623,13 @@ _CALL_SITE_META: dict[str, dict] = {
         "description": "Learned-rules capture: judges owner turns for corrections, with scope, rule and verbatim quote, each with the Genesis turn before it. Two sources: one call per owner message in Genesis chat (Telegram, terminal), and one batched call per memory-extraction cycle over the owner's typed turns in foreground Claude Code sessions. Code checks every result before learning/corrections.py stores it.",
         "category": "classification",
         "frequency": "Per owner chat message, plus per extraction cycle with new owner turns (every 2h at most)",
+        "model_tier": "frontier",
+        "wired": True,
+    },
+    "inbox_second_opinion": {
+        "description": "Inbox second opinion (#2802): after an inbox evaluation passes its URL checks, a second model reads the item's source pages, the owner's note and the evaluation's facts (never its recommendation, summary or Gap column) and gives its own recommendation as JSON. Rendered into the response file only. Live caller: inbox/second_opinion.py, called from inbox/batch_runner.py run_one_batch.",
+        "category": "classification",
+        "frequency": "Per completed inbox evaluation",
         "model_tier": "frontier",
         "wired": True,
     },

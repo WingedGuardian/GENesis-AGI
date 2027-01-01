@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -336,3 +337,155 @@ def test_example_seed_is_bias_aware() -> None:
     text = seed.read_text()
     assert "BIAS RULE" in text
     assert "praise" in text.lower()
+
+
+class TestCalibrationChangeCapAndRoundTrip:
+    """Change cap, lossless table round-trip, and routed provider attribution."""
+
+    def test_cap_changed_examples_limits_edits_and_preserves_omitted(self) -> None:
+        cal = TriageCalibrator(router=MagicMock(), db=MagicMock())
+        old = [
+            {"scenario": f"old-{i}", "depth": i, "rationale": f"r{i}"}
+            for i in range(5)
+        ]
+        # Candidate modifies all 5 and omits old-4 while adding 2 brand-new rows.
+        candidate = [
+            {"scenario": f"old-{i}", "depth": i, "rationale": f"updated-{i}"}
+            for i in range(4)
+        ] + [
+            {"scenario": "brand-new-1", "depth": 1, "rationale": "n1"},
+            {"scenario": "brand-new-2", "depth": 2, "rationale": "n2"},
+        ]
+
+        merged = cal._cap_changed_examples(old, candidate)
+
+        assert merged is not None
+        by_scenario = {ex["scenario"]: ex for ex in merged}
+        # Only first 3 edits fit within _MAX_CHANGED_EXAMPLES = 3.
+        assert by_scenario["old-0"]["rationale"] == "updated-0"
+        assert by_scenario["old-1"]["rationale"] == "updated-1"
+        assert by_scenario["old-2"]["rationale"] == "updated-2"
+        # 4th edit exceeds budget -> old version kept.
+        assert by_scenario["old-3"]["rationale"] == "r3"
+        # Omitted example stays.
+        assert by_scenario["old-4"]["rationale"] == "r4"
+        # Brand-new additions over budget are dropped.
+        assert "brand-new-1" not in by_scenario
+        assert "brand-new-2" not in by_scenario
+
+    def test_cap_changed_examples_rejects_lost_depth_coverage(self) -> None:
+        cal = TriageCalibrator(router=MagicMock(), db=MagicMock())
+        old = [
+            {"scenario": f"s-{i}", "depth": i, "rationale": f"r{i}"}
+            for i in range(5)
+        ]
+        # Candidate changes s-4 from depth 4 to depth 1, dropping depth 4 coverage.
+        candidate = [
+            {"scenario": f"s-{i}", "depth": i, "rationale": f"r{i}"}
+            for i in range(4)
+        ] + [{"scenario": "s-4", "depth": 1, "rationale": "reclassified"}]
+
+        assert cal._cap_changed_examples(old, candidate) is None
+
+    def test_pipes_and_newlines_round_trip(self) -> None:
+        from datetime import UTC, datetime
+
+        examples = [
+            {
+                "scenario": "choices 0 | 1 | 2\nsecond line",
+                "depth": 4,
+                "rationale": "pipes | and \\ backslash\nand newline",
+            },
+            {"scenario": "b", "depth": 1, "rationale": "simple"},
+            {"scenario": "c", "depth": 2, "rationale": "moderate"},
+            {"scenario": "d", "depth": 3, "rationale": "complex"},
+            {"scenario": "e", "depth": 0, "rationale": "trivial"},
+        ]
+        rules = CalibrationRules(
+            examples=examples,
+            rules=["rule"],
+            generated_at=datetime.now(UTC),
+            source_model="test",
+        )
+        cal = TriageCalibrator(
+            router=MagicMock(), db=MagicMock(), calibration_path=Path("/tmp/x.md")
+        )
+
+        parsed = cal._parse_calibration_examples(cal._render_calibration(rules))
+
+        assert parsed == examples
+
+    @pytest.mark.asyncio
+    async def test_records_routed_provider_over_self_report(self, tmp_path: Path) -> None:
+        cal_path = tmp_path / "TRIAGE_CALIBRATION.md"
+        router = MagicMock()
+        router.route_call = AsyncMock(
+            return_value=SimpleNamespace(
+                success=True,
+                content=VALID_LLM_OUTPUT,
+                provider_used="anthropic/claude-sonnet",
+            )
+        )
+        db = _make_db_with_observations([
+            {"content": "triage obs", "created_at": "2026-03-09T00:00:00"},
+        ])
+        cal = TriageCalibrator(router=router, db=db, calibration_path=cal_path)
+
+        rules = await cal.run_daily_calibration()
+
+        assert rules is not None
+        assert rules.source_model == "anthropic/claude-sonnet"
+        assert "anthropic/claude-sonnet" in cal_path.read_text()
+
+
+    def test_cap_preserves_colliding_normalized_scenario_keys(self) -> None:
+        """Distinct existing scenarios that collide after lowercasing stay preserved."""
+        cal = TriageCalibrator(router=MagicMock(), db=MagicMock())
+        old = [
+            {"scenario": "Read CONFIG_0", "depth": 0, "rationale": "r0"},
+            {"scenario": "Read config_0", "depth": 1, "rationale": "r1"},
+            {"scenario": "s-2", "depth": 2, "rationale": "r2"},
+            {"scenario": "s-3", "depth": 3, "rationale": "r3"},
+            {"scenario": "s-4", "depth": 4, "rationale": "r4"},
+        ]
+        merged = cal._cap_changed_examples(old, list(old))
+        assert merged is not None
+        assert len(merged) == 5
+        assert {ex["scenario"] for ex in merged} == {ex["scenario"] for ex in old}
+
+    def test_cap_allows_replacing_omitted_examples_when_table_full(self) -> None:
+        """At _MAX_EXAMPLES=24, a candidate can still replace up to budget omitted rows."""
+        cal = TriageCalibrator(router=MagicMock(), db=MagicMock())
+        old = [
+            {"scenario": f"old-{i}", "depth": i % 5, "rationale": f"r{i}"}
+            for i in range(24)
+        ]
+        candidate = old[:23] + [{"scenario": "brand-new-0", "depth": 2, "rationale": "fresh"}]
+        merged = cal._cap_changed_examples(old, candidate)
+        assert merged is not None
+        assert len(merged) == 24
+        scenarios = {ex["scenario"] for ex in merged}
+        assert "brand-new-0" in scenarios
+        assert "old-23" not in scenarios
+
+    @pytest.mark.asyncio
+    async def test_unreadable_existing_calibration_file_fails_closed(self, tmp_path: Path) -> None:
+        """An existing non-empty calibration file with no parseable table must not bypass the cap."""
+        cal_path = tmp_path / "TRIAGE_CALIBRATION.md"
+        original = "# Custom Heading\n\nNot a parseable calibration table.\n"
+        cal_path.write_text(original, encoding="utf-8")
+        router = MagicMock()
+        router.route_call = AsyncMock(
+            return_value=SimpleNamespace(
+                success=True,
+                content=VALID_LLM_OUTPUT,
+                provider_used="anthropic/claude-sonnet",
+            )
+        )
+        db = _make_db_with_observations([
+            {"content": "triage obs", "created_at": "2026-03-09T00:00:00"},
+        ])
+        cal = TriageCalibrator(router=router, db=db, calibration_path=cal_path)
+        result = await cal.run_daily_calibration()
+        assert result is None
+        assert cal_path.read_text(encoding="utf-8") == original

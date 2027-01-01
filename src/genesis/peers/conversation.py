@@ -123,6 +123,15 @@ def reply_hint(message_id, sent, shown):
     )
 
 
+def message_digest(incoming):
+    """What a receipt records of its request: an exact retry must match it.
+
+    The peer collector recomputes it to adopt only a receipt that holds the
+    message it collected, so both use this one function.
+    """
+    return hashlib.sha256(incoming.canonical.encode()).hexdigest()
+
+
 def receipt_id(identity, incoming):
     peer = identity.peer
     if peer is None:
@@ -236,7 +245,7 @@ class ConversationService:
         if peer is None:
             raise ConversationRefusal("unauthorized", 403)
         sid = receipt_id(identity, incoming)
-        digest = hashlib.sha256(incoming.canonical.encode()).hexdigest()
+        digest = message_digest(incoming)
         claimed = False
 
         def release():
@@ -272,9 +281,17 @@ class ConversationService:
                     if supplied:
                         uuid_id(supplied)
                         await self._owned_context(db, identity, supplied)
-                    await self._reserve(
-                        db, identity, supplied or "", enriching=sid, in_reply_to=in_reply_to
-                    )
+                    try:
+                        await self._reserve(
+                            db, identity, supplied or "", enriching=sid, in_reply_to=in_reply_to
+                        )
+                    except ConversationRefusal:
+                        # The same message may have been admitted since the lookup
+                        # above. Its receipt answers a retry, whatever filled capacity.
+                        row = await self._existing(db, sid, digest, identity, in_reply_to)
+                        if row is None:
+                            raise
+                        return row
                     # Check the current owner after the awaited preflight. No await
                     # separates this lookup from claiming the bounded work slot.
                     owner = self._enriching.get(sid)
@@ -550,8 +567,10 @@ class ConversationService:
                 409,
                 reason="reply_already_received" if second_reply else "context_busy",
             )
+        # A committed row and its claim overlap until the claim is released.
+        counted = {enriching, *(row["id"] for row in rows)}
         others = (
-            [owner for sid, owner in self._enriching.items() if sid != enriching]
+            [owner for sid, owner in self._enriching.items() if sid not in counted]
             if enriching
             else []
         )

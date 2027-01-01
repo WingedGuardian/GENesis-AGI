@@ -21,10 +21,12 @@ launcher, is an interactive supervised run with its own environment.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -102,13 +104,75 @@ def test_dispatched_child_env_copies_os_environ(monkeypatch: pytest.MonkeyPatch)
     assert CC_SESSION_ENV not in os.environ  # a copy, never the live mapping
 
 
-def test_codex_cli_helpers():
+def test_codex_cli_helpers(monkeypatch):
+    monkeypatch.setattr("platform.machine", lambda: "arm64")
     assert codex_cli.codex_exec_argv("-", "--json") == ["codex", "exec", "-", "--json"]
     assert codex_cli.codex_child_env()[CC_SESSION_ENV] == "1"
     with patch("genesis.util.codex_cli.shutil.which", return_value=None):
         assert codex_cli.codex_available() is False
     with patch("genesis.util.codex_cli.shutil.which", return_value="/x/codex"):
         assert codex_cli.codex_available() is True
+
+
+def test_managed_dispatch_never_runs_path_or_a_damaged_pair(tmp_path, monkeypatch):
+    import shutil
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    scripts = tmp_path / "scripts"
+    (scripts / "lib").mkdir(parents=True)
+    (scripts / "ci").mkdir()
+    helper = scripts / "lib/harness_align.py"
+    shutil.copy2(SRC.parents[1] / "scripts/lib/harness_align.py", helper)
+    monkeypatch.setattr(codex_cli, "_ALIGNER", helper, raising=False)
+    other = tmp_path / "codex"
+    other.write_text("#!/bin/sh\nexit 0\n")
+    other.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert not codex_cli.codex_available()
+    root = tmp_path / ".local/share/genesis/harnesses"
+    release = root / "releases/codex/1.2.3"
+    release.mkdir(parents=True)
+    (root / "bin").mkdir()
+    binary = release / "codex"
+    companion = release / "codex-code-mode-host"
+    binary.write_text('#!/bin/sh\nprintf "%s\\n" "$GENESIS_CC_SESSION" "$@"\n')
+    companion.write_bytes(b"owned companion")
+    pin = 'version = "1.2.3"\narchive_sha512 = "' + "0" * 128 + '"\n[binaries]\n'
+    for item in (binary, companion):
+        item.chmod(0o755)
+        pin += f'{item.name} = "{hashlib.sha256(item.read_bytes()).hexdigest()}"\n'
+    (scripts / "ci/codex_qualification_pin.toml").write_text(pin)
+    launcher = release / "launch"
+    launcher.write_text("#!/bin/sh\nexit 42\n")
+    launcher.chmod(0o755)
+    selector = root / "bin/codex"
+    selector.symlink_to(launcher)
+    assert codex_cli.codex_available()
+
+    def invoke():
+        return subprocess.run(codex_cli.codex_exec_argv("-", "--json"), capture_output=True,
+                              env=codex_cli.codex_child_env(), text=True, timeout=10)
+
+    ok = invoke()
+    assert ok.returncode == 0, ok.stderr
+    assert ok.stdout.splitlines() == [
+        "1", "--no-daemon", "-c", "check_for_update_on_startup=false", "exec", "-", "--json",
+    ]
+    unmarked = codex_cli.codex_child_env()
+    del unmarked[CC_SESSION_ENV]
+    refused = subprocess.run(codex_cli.codex_exec_argv("-"), capture_output=True, env=unmarked, timeout=10)
+    assert refused.returncode != 0 and not refused.stdout
+    selector.unlink()
+    selector.symlink_to(other)
+    assert invoke().returncode != 0
+    selector.unlink()
+    selector.symlink_to(launcher)
+    companion.write_bytes(b"wrong companion")
+    assert invoke().returncode != 0
+    (scripts / "ci/codex_qualification_pin.toml").unlink()
+    assert invoke().returncode != 0
 
 
 def _assert_marked_spawn(kwargs: dict) -> None:
@@ -121,6 +185,8 @@ def _assert_marked_spawn(kwargs: dict) -> None:
 def test_contribution_codex_spawn_is_marked(monkeypatch: pytest.MonkeyPatch):
     from genesis.contribution import review
 
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
     monkeypatch.setenv(SUPERVISED_ENV, "1")
     proc = MagicMock()
     proc.pid = 54321
@@ -136,7 +202,7 @@ def test_contribution_codex_spawn_is_marked(monkeypatch: pytest.MonkeyPatch):
         patch("genesis.contribution.review.subprocess.Popen", return_value=proc) as popen,
     ):
         review._try_codex("diff")
-    assert popen.call_args.args[0][:3] == ["codex", "exec", "-"]
+    assert popen.call_args.args[0][:6] == [sys.executable, "-I", "-S", str(codex_cli._ALIGNER), "--exec-codex", "-"]
     assert popen.call_args.kwargs["stdin"] is subprocess.PIPE
     _assert_marked_spawn(popen.call_args.kwargs)
 
@@ -144,6 +210,8 @@ def test_contribution_codex_spawn_is_marked(monkeypatch: pytest.MonkeyPatch):
 async def test_executor_codex_spawn_is_marked(monkeypatch: pytest.MonkeyPatch):
     from genesis.autonomy.executor.review import TaskReviewer
 
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
     monkeypatch.setenv(SUPERVISED_ENV, "1")
     proc = AsyncMock()
     proc.pid = 54321
@@ -157,7 +225,7 @@ async def test_executor_codex_spawn_is_marked(monkeypatch: pytest.MonkeyPatch):
         ) as spawn,
     ):
         await TaskReviewer(router=AsyncMock())._verify_via_codex("d", "r")
-    assert spawn.call_args.args[:3] == ("codex", "exec", "-")
+    assert spawn.call_args.args[:6] == (sys.executable, "-I", "-S", str(codex_cli._ALIGNER), "--exec-codex", "-")
     assert spawn.call_args.kwargs["stdin"] is subprocess.PIPE
     _assert_marked_spawn(spawn.call_args.kwargs)
 

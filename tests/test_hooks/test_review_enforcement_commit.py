@@ -2466,3 +2466,398 @@ def test_depth_hint_covers_a_squash_merge(repo: Path, home: Path) -> None:
     assert res.returncode == 2
     assert "git integration sentinel is present" in res.stderr
     assert "squash merge" in res.stderr
+
+
+# ─── Rule 1 and more than one `git -C` (#5830) ────────────────────────────────
+#
+# git applies `-C` options one after another, so `git -C / -C <repo> commit`
+# commits in <repo>. Rule 1 read only the first `-C` and checked `/`, so the
+# direct-to-main block never fired. More than one global `-C` now makes the
+# commit's directory unknown, which Rule 1 refuses.
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git -C / -C {repo} commit -m wip",
+        "git -C {repo} -C . commit -m wip",
+        "git -C {parent} -C repo commit -m wip",
+    ],
+)
+def test_more_than_one_dash_c_cannot_slip_a_commit_onto_main(
+    repo: Path, home: Path, command: str
+) -> None:
+    _git(repo, "checkout", "-q", "main")
+    (repo / "f.py").write_text("base = 5\n")
+    _git(repo, "add", "-A")
+    _mark(repo, home)
+    res = _run_hook(command.format(repo=repo, parent=repo.parent), repo, home)
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "cannot verify which branch this commit lands on" in res.stderr
+    assert "more than one `git -C`" in res.stderr
+
+
+def test_one_dash_c_on_a_feature_branch_still_commits(repo: Path, home: Path) -> None:
+    """NEGATIVE CONTROL: a single `-C` keeps resolving as before."""
+    _mark(repo, home)
+    res = _run_hook(f"git -C {repo} commit -m wip", repo, home)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize(
+    ("argv", "values"),
+    [
+        (["git", "-C", "/", "-c", "k=v", "-C", "/r", "commit"], ["/", "/r"]),
+        (["git", "--no-pager", "-C", "/a", "commit", "-C", "HEAD"], ["/a"]),
+        (["git", "commit", "-C", "HEAD"], []),
+        (["git", "-C", "", "-C", "/r", "commit"], ["", "/r"]),
+    ],
+)
+def test_every_global_dash_c_is_collected(argv: list[str], values: list[str]) -> None:
+    """Only the global `-C`s before the subcommand count; `commit -C <commit>` is the
+    subcommand's own flag. An interleaved `-c <value>` is skipped, not read."""
+    assert _invalidator._seg_dash_C_values(argv) == values
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git --git-dir={other}/.git --work-tree={other} commit -m wip",
+        "git --git-dir={other}/.git commit -m wip",
+        "GIT_DIR={other}/.git git commit -m wip",
+        "env GIT_DIR={other}/.git git commit -m wip",
+        "git --git-dir {other}/.git commit -m wip",
+        "export GIT_DIR={other}/.git; git commit -m wip",
+        "export GIT_DIR={other}/.git; cd {repo} && git commit -m wip",
+        # bash runs these bodies in the commit's own shell (#5836 round 1 audit).
+        "case a in a) export GIT_DIR={other}/.git;; esac; git commit -m wip",
+        "case a in a) export GIT_DIR=$(echo {other}/.git);; esac; git commit -m wip",
+        "function f {{ export GIT_DIR={other}/.git; }}; f; git commit -m wip",
+        "f(){{ export GIT_DIR={other}/.git; }}; f && git commit -m wip",
+        "f () {{ export GIT_DIR={other}/.git; }}; f && git commit -m wip",
+        "source <(echo 'export GIT_DIR={other}/.git'); git commit -m wip",
+        "f ( ) {{ export GIT_DIR={other}/.git; }}; f; git commit -m wip",
+        "source <(echo export GIT_D\"\"IR={other}/.git); git commit -m wip",
+    ],
+)
+def test_a_repository_redirect_cannot_slip_a_commit_onto_main(
+    repo: Path, home: Path, tmp_path: Path, command: str
+) -> None:
+    """`--git-dir`/`GIT_DIR` make git commit in a repository the cwd does not
+    name; Rule 1 read the cwd's branch (feature/x here) and let a commit onto
+    the other repository's main through (measured on main, #5830 review)."""
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "-c", "init.defaultBranch=main", "init", "-q")
+    (other / "f.py").write_text("x = 1\n")
+    _git(other, "add", "-A")
+    _mark(repo, home)
+    res = _run_hook(command.format(other=other, repo=repo), repo, home, payload_cwd=str(repo))
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "cannot verify which branch this commit lands on" in res.stderr
+    # The refusal names the redirect, not only cwd causes, so the session drops it.
+    assert "GIT_DIR" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        "bash -c 'export GIT_DIR={other}/.git; git log -1'",
+        "echo $(export GIT_DIR={other}/.git)",
+        "echo `export GIT_DIR={other}/.git`",
+        "/bin/bash -c 'export GIT_DIR={other}/.git'",
+    ],
+)
+def test_a_child_shell_export_does_not_redirect_the_commit(
+    repo: Path, home: Path, tmp_path: Path, child: str
+) -> None:
+    """An assignment in a child shell (`bash -c`, `$(…)`) never reaches the shell
+    that runs the commit, so a reviewed commit after it is judged as usual, not
+    refused as redirected (Codex, #5836 round 1)."""
+    other = tmp_path / "other"
+    other.mkdir()
+    _mark(repo, home)
+    command = child.format(other=other) + " && git commit -m wip"
+    res = _run_hook(command, repo, home, payload_cwd=str(repo))
+    assert "cannot verify which branch this commit lands on" not in res.stderr, res.stderr
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+# `source`/`.` runs a file's text in the commit's own shell. It counts as a redirect
+# when that text is generated (a substitution in the piece, or an operand under
+# /dev or /proc that an fd, here-string or heredoc feeds), and not when a plain
+# expansion only names the file (Codex, #5836 round 2).
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "source <(echo export GIT_DIR=/x) && git commit -m x",
+        ". <(cat f) && git commit -m x",
+        "source `cmd` && git commit -m x",
+        ". $(cmd) && git commit -m x",
+        "{ source <(cmd); } && git commit -m x",
+        "if true; then source <(cmd); fi && git commit -m x",
+        'source /dev/stdin <<< "export GIT_DIR=/x" && git commit -m x',
+        'exec 3<<<"export GIT_DIR=/x"; source /dev/fd/3 && git commit -m x',
+        "exec 3< <(printf x); source /dev/fd/3 && git commit -m x",
+        "f(){ source <(cmd); }; f && git commit -m x",
+        'eval "$(printf x)" && git commit -m x',
+        # A variable or loop word carries the /dev path or `<(…)` (#5836 round 2 audit).
+        "for f in <(cmd); do source $f; done && git commit -m x",
+        "for f in /dev/stdin; do source $f; done <<< x && git commit -m x",
+        "f=/dev/stdin; source $f <<< x && git commit -m x",
+        "source ${f:-/dev/stdin} <<< x && git commit -m x",
+        'source "/de""v/stdin" <<< x && git commit -m x',
+        "source ../../../dev/stdin <<< x && git commit -m x",
+        "case a in a) source <(cmd);; esac && git commit -m x",
+        "f=/dev; source $f/stdin <<< x && git commit -m x",
+        "printf -v f '%s/stdin' /dev; source $f <<< x && git commit -m x",
+    ],
+)
+def test_sourcing_generated_text_counts_as_a_redirect(repo: Path, home: Path, command: str) -> None:
+    _mark(repo, home)
+    res = _run_hook(command, repo, home, payload_cwd=str(repo))
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "cannot verify which branch this commit lands on" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'source "$HOME/genesis/.venv/bin/activate" && git commit -m x',
+        "source ~/genesis/.venv/bin/activate && git commit -m x",
+        'source "${HOME}/x/activate" && git commit -m x',
+        'source "$VIRTUAL_ENV/bin/activate" && git commit -m x',
+        "source $'/abs/activate' && git commit -m x",
+        'source f "$1" && git commit -m x',
+        'source "dir (copy)/activate" && git commit -m x',
+        "source .venv/bin/activate 2>$LOG && git commit -m x",
+        'source .venv/bin/activate && git commit -m "$(printf wip)"',
+        "source .venv/bin/activate; echo $PATH; git commit -m x",
+        # A literal redirect target is not a word, so it does not mark the command.
+        'source "$HOME/genesis/.venv/bin/activate" 2>/dev/null && git commit -m x',
+        'for f in a b; do source "$f"; done && git commit -m x',
+    ],
+)
+def test_sourcing_a_named_file_is_not_a_redirect(repo: Path, home: Path, command: str) -> None:
+    _mark(repo, home)
+    res = _run_hook(command, repo, home, payload_cwd=str(repo))
+    assert "cannot verify which branch this commit lands on" not in res.stderr, res.stderr
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        'case ready in ready) source "$HOME/activate";; esac && ',
+        'case ready in ready) . "$HOME/activate";; esac && ',
+        "bash -c 'source /ordinary/activate; true' && ",
+        "bash -lc 'source /ordinary/activate; echo GIT_DIR' && ",
+        'f(){ printf "%s" "$(date)"; }; ',
+        'f(){ find . -name "$(date +%F)"; }; ',
+        'f(){ printf "%s" source "$(date)"; }; ',
+    ],
+    ids=[
+        "case-arm", "case-arm-dot", "child-shell", "child-shell-bundle",
+        "function", "dot-argument", "source-argument",
+    ],
+)
+@pytest.mark.parametrize("on_main", [False, True], ids=["feature", "main"])
+def test_ordinary_shell_context_preserves_commit_policy(
+    repo: Path, home: Path, prefix: str, on_main: bool
+) -> None:
+    if on_main:
+        _git(repo, "checkout", "-q", "main")
+    _mark(repo, home)
+    result = _run_hook(prefix + "git commit -m fixture", repo, home, payload_cwd=str(repo))
+    assert result.returncode == (2 if on_main else 0), result.stdout + result.stderr
+    assert ("Direct commits to main" in result.stderr) == on_main, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("piece", "expected"),
+    [
+        ("source  (cmd) \\", True),
+        ("source $(cmd) \\", True),
+        ("source .venv/bin/activate \\", False),
+    ],
+)
+def test_an_unreadable_source_piece_counts_any_substitution(piece: str, expected: bool) -> None:
+    """A piece ending in a line continuation is unreadable to the parser; there a
+    `source` beside a substitution or a process substitution's `(` counts."""
+    import review_enforcement_commit as gate
+
+    assert shell_parse.analyze_checked(piece)[1] is not None  # the blind branch
+    assert gate._sets_repo_env_for_commit(piece) is expected
+
+
+def test_sourcing_a_named_file_still_cannot_commit_onto_main(repo: Path, home: Path) -> None:
+    """CONTROL: the allowed spelling keeps Rule 1's direct-to-main block."""
+    _git(repo, "checkout", "-q", "main")
+    (repo / "f.py").write_text("base = 5\n")
+    _git(repo, "add", "-A")
+    _mark(repo, home)
+    res = _run_hook('source "$HOME/genesis/.venv/bin/activate" && git commit -m x', repo, home)
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "Direct commits to main" in res.stderr
+
+
+# ─── Rule 1 on a repository that is not Genesis's (#2500, spec A-2) ──────────
+#
+# `repo_scope` classifies the commit's repository from its remotes and the
+# declared list in genesis.yaml (here: the two test seams). On a positively
+# proven `other` repository a commit on main is refused once, naming the sigil,
+# and the same commit with `# other-repo-main` lands. The review and depth rules
+# still apply. Anything not proven `other` keeps Rule 1 a hard block.
+
+_SCOPE_ENV = {
+    "_TEST_CANONICAL_PUBLIC_REPO": "Owner/Project",
+    "_TEST_COMPANION_REPOS": "Owner/Voice",
+}
+_SIGIL = "  # other-repo-main"
+
+
+def _on_main(repo: Path) -> None:
+    _git(repo, "checkout", "-q", "main")
+    (repo / "f.py").write_text("base = 4\n")
+    _git(repo, "add", "-A")
+
+
+def _scoped(repo: Path, home: Path, command: str, **extra: str) -> subprocess.CompletedProcess:
+    log_dir = home / "override-log"
+    env = {**_SCOPE_ENV, "GENESIS_MERGE_OVERRIDE_DIR": str(log_dir), **extra}
+    return _run_hook(command, repo, home, extra_env=env)
+
+
+def _override_rows(home: Path) -> list[dict]:
+    log_dir = home / "override-log"
+    rows = []
+    for f in sorted(log_dir.glob("*.jsonl")) if log_dir.exists() else []:
+        rows += [json.loads(line) for line in f.read_text().splitlines() if line.strip()]
+    return rows
+
+
+def test_other_repo_main_commit_is_refused_naming_the_sigil(repo: Path, home: Path) -> None:
+    _on_main(repo)
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip")
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "Direct commits to main are not allowed" in res.stderr
+    assert "not a Genesis repository" in res.stderr
+    assert "# other-repo-main" in res.stderr
+    assert _override_rows(home) == []
+
+
+def test_other_repo_main_commit_with_the_sigil_lands_and_is_recorded(
+    repo: Path, home: Path
+) -> None:
+    _on_main(repo)
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "other-repo-main` honored" in res.stdout  # the advisory reaches the session
+    rows = _override_rows(home)
+    assert [(r["sigil"], r["outcome"], r["waived"]) for r in rows] == [
+        ("other-repo-main", "allowed", "commit:main")
+    ]
+
+
+def test_other_repo_main_sigil_does_not_waive_review(repo: Path, home: Path) -> None:
+    _on_main(repo)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}")
+    assert res.returncode == 2
+    assert "Code changes exist without review" in res.stderr
+    assert [(r["sigil"], r["outcome"]) for r in _override_rows(home)] == [
+        ("other-repo-main", "blocked")
+    ]
+
+
+def test_other_repo_main_sigil_does_not_waive_depth(repo: Path, home: Path) -> None:
+    _git(repo, "checkout", "-q", "main")
+    _restage(repo, {".claude/agents/reviewer.md": "You are a reviewer.\n"})
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}")
+    assert res.returncode == 2
+    assert "review depth" in res.stderr.lower()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Two segments: the hook-time remote read proves nothing about the commit.
+        "cd {repo} && git commit -m wip  # other-repo-main",
+        # Inside the message: not a trailing comment.
+        'git -C {repo} commit -m "wip # other-repo-main"',
+        # A wrapper: a nested segment, not one plain commit.
+        "bash -c 'git -C {repo} commit -m wip  # other-repo-main'",
+    ],
+)
+def test_other_repo_main_sigil_needs_one_plain_commit(repo: Path, home: Path, command: str) -> None:
+    _on_main(repo)
+    _mark(repo, home)
+    res = _scoped(repo, home, command.format(repo=repo))
+    # Refused (by Rule 1, or earlier where a nested cwd is unknown) and never let
+    # through by the sigil: it is not a trailing comment on one plain commit.
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "honored" not in res.stdout + res.stderr
+    assert _override_rows(home) == []
+
+
+def test_other_repo_switch_then_commit_is_still_refused(repo: Path, home: Path) -> None:
+    """AM-2: a branch switch before a commit is never provably `other`."""
+    _on_main(repo)
+    _mark(repo, home)
+    res = _scoped(
+        repo, home, f"git -C {repo} switch -q main && git -C {repo} commit -m wip{_SIGIL}"
+    )
+    assert res.returncode == 2
+    assert "switches branches before a commit" in res.stderr
+
+
+def test_other_repo_main_sigil_is_inert_on_the_public_repo(repo: Path, home: Path) -> None:
+    _on_main(repo)
+    _git(repo, "config", "remote.origin.url", "git@github.com:Someone/Project.git")
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}")
+    assert res.returncode == 2
+    assert "Direct commits to main are not allowed" in res.stderr
+    assert "not a Genesis repository" not in res.stderr
+    assert _override_rows(home) == []
+
+
+def test_other_repo_main_sigil_is_inert_on_a_companion_repo(repo: Path, home: Path) -> None:
+    _on_main(repo)
+    _git(repo, "config", "remote.origin.url", "https://github.com/Owner/Voice.git")
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}")
+    assert res.returncode == 2
+    assert "not a Genesis repository" not in res.stderr
+
+
+def test_other_repo_main_sigil_is_inert_when_the_config_is_undeterminable(
+    repo: Path, home: Path
+) -> None:
+    _on_main(repo)
+    _mark(repo, home)
+    res = _run_hook(f"git -C {repo} commit -m wip{_SIGIL}", repo, home)  # no seam, no genesis.yaml
+    assert res.returncode == 2
+    assert "not a Genesis repository" not in res.stderr
+
+
+def test_other_repo_main_sigil_is_inert_with_a_retargeting_environment(
+    repo: Path, home: Path
+) -> None:
+    _on_main(repo)
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}", GH_REPO="Owner/Project")
+    assert res.returncode == 2
+    assert "not a Genesis repository" not in res.stderr
+
+
+def test_other_repo_main_sigil_works_in_a_dispatched_session(repo: Path, home: Path) -> None:
+    """An agent acknowledgment like `# depth-ack`, not an owner approval."""
+    _on_main(repo)
+    _mark(repo, home)
+    res = _scoped(repo, home, f"git -C {repo} commit -m wip{_SIGIL}", GENESIS_CC_SESSION="1")
+    assert res.returncode == 0, res.stdout + res.stderr

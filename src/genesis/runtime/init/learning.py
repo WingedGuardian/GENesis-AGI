@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -408,6 +409,150 @@ def _wire_drip_retention_jobs(scheduler, rt) -> None:
     )
 
 
+def _wire_ledger_escalation_job(scheduler, rt) -> None:
+    """Register the hourly ledger-escalation sweep on the learning scheduler.
+
+    Extracted as a testable seam (cf. ``_wire_drip_retention_jobs`` above) so
+    the job-health recording — in particular that a half-run records FAILURE,
+    not success — is covered without standing up the whole learning init.
+    """
+    from apscheduler.triggers.cron import CronTrigger
+
+    async def _ledger_escalation_sweep() -> None:
+        # Escalate a session_ledger row nobody can dispose of any more (row
+        # untouched >= stale_days AND its session quiet >= quiet_days) into a
+        # user_input_needed follow-up, and complete escalations whose row has
+        # since been disposed. Lives here (learning scheduler) rather than in
+        # the awareness loop because it MUTATES — it creates follow-ups — and
+        # the awareness _check_* family is documented read-and-alert only.
+        # Hourly, so the reverse sync closes a follow-up within the hour of
+        # its row being disposed.
+        try:
+            if rt.paused:
+                return
+        except Exception:
+            logger.warning(
+                "Pause check failed — skipping ledger escalation",
+                exc_info=True,
+            )
+            return
+        if rt._db is None:
+            return
+        try:
+            from genesis.session_awareness.ledger_escalation import run_sweep
+            from genesis.session_awareness.ledger_escalation_config import (
+                is_enabled,
+            )
+
+            if not is_enabled():
+                rt.record_job_success("ledger_escalation")
+                return
+            result = await run_sweep(
+                rt._db,
+                now=datetime.now(UTC),
+                sessions_dir=genesis_home() / "sessions",
+            )
+            if result["reconcile_failed"]:
+                # The forward pass ran but the reverse sync did not. Half a
+                # run is not a successful run: recording success here would
+                # let a permanently dead reverse sync — escalations stuck
+                # pending for rows disposed weeks ago — sit behind a green
+                # job-health tile indefinitely. The message names the reverse
+                # sync rather than a ledger READ: the failure can equally be
+                # a follow-up completion WRITE, and a read-only message would
+                # send whoever reads job health looking in the wrong place.
+                rt.record_job_failure(
+                    "ledger_escalation",
+                    "reverse sync failed to reconcile disposed ledger rows",
+                )
+            else:
+                rt.record_job_success("ledger_escalation")
+            if result["created"] or result["reconciled"]:
+                logger.info(
+                    "Ledger escalation: created %d, reconciled %d, deferred %d",
+                    result["created"],
+                    result["reconciled"],
+                    result["deferred"],
+                )
+        except Exception as exc:
+            rt.record_job_failure("ledger_escalation", exc=exc)
+            logger.exception("Ledger escalation sweep failed")
+
+    scheduler.add_job(
+        _ledger_escalation_sweep,
+        CronTrigger(minute=17, timezone=user_timezone()),
+        id="ledger_escalation",
+        max_instances=1,
+        misfire_grace_time=1800,
+    )
+
+
+def _wire_dead_letter_expiry_job(scheduler, rt) -> None:
+    """Register the hourly dead-letter expiry on the learning scheduler.
+
+    Expiry is the only way a dead-letter row leaves ``pending``: nothing
+    replays a row. It runs hourly so a row counts as stuck, and keeps the
+    queue's oldest-age warning lit, for at most an hour past its TTL rather
+    than until a once-a-day sweep. The TTLs themselves are unchanged
+    (``DeadLetterQueue._OPERATION_TTL_HOURS``, else 72 h).
+
+    The same run then deletes finished rows (expired or replayed) older than
+    ``FINISHED_RETENTION_DAYS``, so the table holds about a week of failures
+    instead of growing for good (#6157). Each step has its own ``try``, so a
+    failed expiry still prunes and a failed prune does not undo the expiry. A
+    run records one job-health result: one failure naming every step that
+    failed (each call to ``record_job_failure`` counts as a failed run), or
+    success when both ran. Extracted as a testable seam (cf.
+    ``_wire_ledger_escalation_job`` above).
+    """
+    from apscheduler.triggers.cron import CronTrigger
+
+    from genesis.routing.dead_letter import FINISHED_RETENTION_DAYS
+
+    async def _expire_dead_letters() -> None:
+        queue = rt._dead_letter_queue
+        if queue is None:
+            return
+        failed: list[tuple[str, BaseException]] = []
+        try:
+            expired = await queue.expire_old(max_age_hours=72)
+            if expired:
+                logger.info("Expired %d dead letter items past their TTL", expired)
+        except Exception as exc:
+            failed.append(("expiry failed", exc))
+            logger.exception("Dead letter expiry failed")
+        try:
+            started = time.monotonic()
+            pruned = await queue.prune_finished()
+            if pruned.deleted:
+                logger.info(
+                    "Pruned %d finished dead letters older than %d days in %d batches "
+                    "(%.1fs, slowest batch %.0f ms)",
+                    pruned.deleted,
+                    FINISHED_RETENTION_DAYS,
+                    pruned.batches,
+                    time.monotonic() - started,
+                    pruned.worst_batch_s * 1000,
+                )
+        except Exception as exc:
+            failed.append(("prune failed", exc))
+            logger.exception("Dead letter prune failed")
+        if failed:
+            rt.record_job_failure(
+                "dead_letter_expiry", "; ".join(step for step, _ in failed), exc=failed[0][1]
+            )
+        else:
+            rt.record_job_success("dead_letter_expiry")
+
+    scheduler.add_job(
+        _expire_dead_letters,
+        CronTrigger(minute=30, timezone=user_timezone()),
+        id="dead_letter_expiry",
+        max_instances=1,
+        misfire_grace_time=1800,
+    )
+
+
 def build_learning_collectors(rt: GenesisRuntime) -> list:
     """Build the steady-state signal-collector set installed after learning init.
 
@@ -706,6 +851,11 @@ async def init(rt: GenesisRuntime) -> None:
             misfire_grace_time=300,
         )
 
+        # Peer collection: answer what another Genesis queued for this install.
+        from genesis.peers import collector as peer_collector
+
+        peer_collector.register(rt._learning_scheduler, rt)
+
         # Contributor Work-Log poster — the resolution watcher for held public
         # GitHub-issue drafts. Drains pending_issue_posts: approved + live → post
         # via `gh issue create`; approved + propose_only → dry-run terminal;
@@ -966,81 +1116,18 @@ async def init(rt: GenesisRuntime) -> None:
             misfire_grace_time=3600,
         )
 
-        async def _ledger_escalation_sweep() -> None:
-            # Escalate a session_ledger row nobody can dispose of any more (row
-            # untouched >= stale_days AND its session quiet >= quiet_days) into a
-            # user_input_needed follow-up, and complete escalations whose row has
-            # since been disposed. Lives here (learning scheduler) rather than in
-            # the awareness loop because it MUTATES — it creates follow-ups — and
-            # the awareness _check_* family is documented read-and-alert only.
-            # Hourly, so the reverse sync closes a follow-up within the hour of
-            # its row being disposed.
-            try:
-                if rt.paused:
-                    return
-            except Exception:
-                logger.warning(
-                    "Pause check failed — skipping ledger escalation",
-                    exc_info=True,
-                )
-                return
-            if rt._db is None:
-                return
-            try:
-                from genesis.session_awareness.ledger_escalation import run_sweep
-                from genesis.session_awareness.ledger_escalation_config import (
-                    is_enabled,
-                )
-
-                if not is_enabled():
-                    rt.record_job_success("ledger_escalation")
-                    return
-                result = await run_sweep(
-                    rt._db,
-                    now=datetime.now(UTC),
-                    sessions_dir=genesis_home() / "sessions",
-                )
-                if result["reconcile_failed"]:
-                    # The forward pass ran but the reverse sync did not. Half a
-                    # run is not a successful run: recording success here would
-                    # let a permanently dead reverse sync — escalations stuck
-                    # pending for rows disposed weeks ago — sit behind a green
-                    # job-health tile indefinitely.
-                    rt.record_job_failure(
-                        "ledger_escalation",
-                        "reverse sync could not read the ledger",
-                    )
-                else:
-                    rt.record_job_success("ledger_escalation")
-                if result["created"] or result["reconciled"]:
-                    logger.info(
-                        "Ledger escalation: created %d, reconciled %d, deferred %d",
-                        result["created"],
-                        result["reconciled"],
-                        result["deferred"],
-                    )
-            except Exception as exc:
-                rt.record_job_failure("ledger_escalation", exc=exc)
-                logger.exception("Ledger escalation sweep failed")
-
-        rt._learning_scheduler.add_job(
-            _ledger_escalation_sweep,
-            CronTrigger(minute=17, timezone=user_timezone()),
-            id="ledger_escalation",
-            max_instances=1,
-            misfire_grace_time=1800,
-        )
+        _wire_ledger_escalation_job(rt._learning_scheduler, rt)
 
         async def _run_recovery() -> None:
             if rt._recovery_orchestrator is not None:
                 try:
                     report = await rt._recovery_orchestrator.run_recovery()
                     rt.record_job_success("recovery_orchestrator")
-                    if report.dead_letters_replayed or report.embeddings_recovered:
+                    if report.embeddings_recovered:
                         logger.info(
-                            "Recovery: replayed=%d embeddings=%d pending=%d",
-                            report.dead_letters_replayed,
+                            "Recovery: embeddings=%d dead_letters_pending=%s pending=%d",
                             report.embeddings_recovered,
+                            report.dead_letters_pending,
                             report.items_pending,
                         )
                 except Exception as exc:
@@ -1074,30 +1161,13 @@ async def init(rt: GenesisRuntime) -> None:
         from genesis.util.tasks import tracked_task as _tt
 
         _tt(_validate_keys(), name="initial_api_key_validation")
-        # Boot kick: run recovery housekeeping (dead-letter replay, stuck-
-        # processing expiry, pending embeddings) immediately instead of
-        # waiting up to 30 min for the first interval fire. The expiry's own
-        # 2h age gate still applies to each row.
+        # Boot kick: run recovery housekeeping (stuck-processing expiry,
+        # pending embeddings) immediately instead of waiting up to 30 min for
+        # the first interval fire. The expiry's own 2h age gate still applies
+        # to each row.
         _tt(_run_recovery(), name="initial_recovery")
 
-        async def _expire_dead_letters() -> None:
-            if rt._dead_letter_queue is not None:
-                try:
-                    expired = await rt._dead_letter_queue.expire_old(max_age_hours=72)
-                    rt.record_job_success("dead_letter_expiry")
-                    if expired:
-                        logger.info("Expired %d dead letter items (>72h)", expired)
-                except Exception as exc:
-                    rt.record_job_failure("dead_letter_expiry", "expiry failed", exc=exc)
-                    logger.exception("Dead letter expiry failed")
-
-        rt._learning_scheduler.add_job(
-            _expire_dead_letters,
-            CronTrigger(hour=1, minute=30, timezone=user_timezone()),
-            id="dead_letter_expiry",
-            max_instances=1,
-            misfire_grace_time=3600,
-        )
+        _wire_dead_letter_expiry_job(rt._learning_scheduler, rt)
 
         async def _expire_stale_messages() -> None:
             try:
@@ -1120,44 +1190,6 @@ async def init(rt: GenesisRuntime) -> None:
             _expire_stale_messages,
             CronTrigger(hour=2, minute=30, timezone=user_timezone()),
             id="message_queue_expiry",
-            max_instances=1,
-            misfire_grace_time=3600,
-        )
-
-        async def _redispatch_dead_letters() -> None:
-            try:
-                if rt.paused:
-                    logger.debug("Dead letter redispatch skipped (Genesis paused)")
-                    return
-            except Exception:
-                logger.warning(
-                    "Pause check failed — skipping redispatch as precaution", exc_info=True
-                )
-                return
-            if rt._dead_letter_queue is not None and rt._router is not None:
-                try:
-                    ok, fail = await rt._dead_letter_queue.redispatch(
-                        rt._router.route_call,
-                    )
-                    rt.record_job_success("dead_letter_redispatch")
-                    if ok or fail:
-                        logger.info(
-                            "Dead letter redispatch: %d succeeded, %d failed",
-                            ok,
-                            fail,
-                        )
-                except Exception as exc:
-                    rt.record_job_failure(
-                        "dead_letter_redispatch",
-                        "redispatch failed",
-                        exc=exc,
-                    )
-                    logger.exception("Dead letter redispatch failed")
-
-        rt._learning_scheduler.add_job(
-            _redispatch_dead_letters,
-            CronTrigger(hour="0,6,12,18", minute=45, timezone=user_timezone()),
-            id="dead_letter_redispatch",
             max_instances=1,
             misfire_grace_time=3600,
         )

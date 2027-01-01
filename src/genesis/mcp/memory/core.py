@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import difflib
 import logging
 import re
 from dataclasses import asdict
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from genesis.memory import graph_expansion
 from genesis.memory.activation import compute_activation
@@ -26,6 +28,9 @@ from genesis.security import immunity_shadow
 
 from ..memory import mcp
 from ._scoring import DEFAULT_KB_FLOOR_RATIO, relative_kb_floor
+
+if TYPE_CHECKING:
+    from genesis.memory.retrieval import RecallDeadlines
 
 
 def _memory_mod():
@@ -158,6 +163,13 @@ async def memory_recall(
         # precisely the silent-empty-result this guard exists to eliminate.
         # A blank/whitespace-only wing means "no filter", not "filter on empty".
         wing = wing.strip() or None
+
+    # Same forwarding rule for `room`: downstream consumers (Qdrant
+    # `MatchValue`, the FTS5 post-filter in `retrieval.py`) compare the raw
+    # string verbatim, so a padded room would pass any check and still match
+    # zero rows. A blank room means "no filter", not "filter on empty".
+    if room is not None:
+        room = room.strip() or None
 
     _t0 = _time.monotonic()
     memory_mod = _memory_mod()
@@ -332,6 +344,42 @@ async def memory_recall(
             score_of=lambda r: r.score,
             is_kb=lambda r: is_external(r.collection),
         )
+
+    # `room` is open-vocabulary (see `_known_rooms`), so it cannot be refused
+    # up front the way `wing`/`life_domain` are: legitimate rooms exist
+    # outside the static taxonomy. But passed straight through, a misspelled
+    # room is a hard filter that matches nothing and reads as "no memories
+    # stored". When the search (and the event boost above) came back empty
+    # AND the room is not a known room for this wing, say so and teach the
+    # known set, matching the wing/life_domain error shape. A KNOWN room
+    # with no query hits falls through to the honest empty list: there the
+    # filter matched stored memories, the query simply matched none of them.
+    # Drift mode is excluded: it ignores wing/room entirely, so an empty
+    # drift result was not caused by the room filter.
+    if room is not None and not results and pipeline_used != "drift":
+        known_rooms = await _known_rooms(memory_mod._db, wing)
+        if room not in known_rooms:
+            scope = f"known rooms for wing {wing!r}: " if wing else "known rooms: "
+            suggestions = difflib.get_close_matches(room, known_rooms, n=3, cutoff=0.6)
+            suggestion_text = f" Did you mean {', '.join(suggestions)}?" if suggestions else ""
+            max_listed = 20
+            if not known_rooms:
+                known_text = "(none stored yet)"
+            elif len(known_rooms) > max_listed:
+                extra = len(known_rooms) - max_listed
+                known_text = f"{', '.join(known_rooms[:max_listed])} (+{extra} more)"
+            else:
+                known_text = ", ".join(known_rooms)
+            return [
+                {
+                    "error": (
+                        f"unknown room {room!r}: no memories matched this room filter"
+                        f"{f' in wing {wing!r}' if wing else ''}.{suggestion_text} "
+                        f"{scope}{known_text}. "
+                        "Check the spelling, or omit `room` to search every room."
+                    )
+                }
+            ]
 
     # MCP-layer instrumentation: exactly ONE recall_fired per logical recall
     # (MEM-003). The standard / auto_drift paths already emitted one inside
@@ -1110,6 +1158,60 @@ async def memory_expand(
     return results
 
 
+async def _known_rooms(db, wing: str | None) -> list[str]:
+    """Rooms that exist for `wing` (or overall when `wing` is None).
+
+    The union of two sources, data first:
+
+    * DISTINCT ``room`` values in ``memory_metadata`` for the wing. Rooms
+      are open-vocabulary (for example, ego prompts use ``room="ego"``
+      outside the static taxonomy), so the stored set, not the taxonomy
+      alone, is what a caller can actually match. This is also what makes
+      the lookup the arbiter in ``memory_recall``: a room present here is
+      known however it got there.
+    * The static ``ROOMS`` taxonomy for the wing. A freshly classified room
+      is always in it, and on an install whose metadata query fails the
+      caller still gets a teachable list instead of no answer. Best-effort
+      throughout: any DB error degrades to the taxonomy alone.
+    """
+    from genesis.memory.taxonomy import ROOMS
+
+    known: list[str] = []
+    seen: set[str] = set()
+
+    def _add(value: object) -> None:
+        if isinstance(value, str) and value and value not in seen:
+            seen.add(value)
+            known.append(value)
+
+    try:
+        if wing:
+            rows = await db.execute_fetchall(
+                "SELECT DISTINCT room FROM memory_metadata "
+                "WHERE wing = ? AND room IS NOT NULL AND room != '' ORDER BY room",
+                (wing,),
+            )
+        else:
+            rows = await db.execute_fetchall(
+                "SELECT DISTINCT room FROM memory_metadata "
+                "WHERE room IS NOT NULL AND room != '' ORDER BY room",
+                (),
+            )
+        for row in rows or []:
+            _add(row[0])
+    except Exception:
+        logger.debug("known-rooms lookup failed; falling back to the taxonomy", exc_info=True)
+
+    if wing:
+        for taxonomy_room in ROOMS.get(wing, []):
+            _add(taxonomy_room)
+    else:
+        for wing_rooms in ROOMS.values():
+            for taxonomy_room in wing_rooms:
+                _add(taxonomy_room)
+    return known
+
+
 def _validate_wing(wing: str | None) -> None:
     """Reject an out-of-vocabulary wing at the AGENT-FACING boundary.
 
@@ -1308,8 +1410,14 @@ async def _proactive_impl(
     defer_side_effects: bool = False,
     trace: dict | None = None,
     prepared: RecallQuery | None = None,
+    deadlines: RecallDeadlines | None = None,
 ) -> list[dict]:
     """Cross-session context injection for prompts — shared engine.
+
+    ``deadlines``: the prompt-time budget, from the proactive endpoint only
+    (``proactive.partial_results`` on). Forwarded to ``recall`` (its lanes run
+    side by side; rerank runs only if its timebox fits) and to graph expansion (the
+    neighbour lookup is cut at ``deadlines.final``). None is today's behaviour.
 
     ``prepared``: the request's decision about ``current_message`` when the
     caller already made it (the proactive endpoint embeds first); ``recall()``
@@ -1378,6 +1486,7 @@ async def _proactive_impl(
         defer_side_effects=defer_side_effects,
         trace=trace,
         prepared=prepared,
+        **({"deadlines": deadlines} if deadlines is not None else {}),
         skip_writeback=lambda r: (
             immunity_shadow.should_enforce_drop(
                 gate="injection",
@@ -1489,6 +1598,7 @@ async def _proactive_impl(
         # tool (defer_side_effects=False) keeps the inline write.
         defer_metric=defer_side_effects,
         stats=stats,
+        **({"deadline": deadlines.final} if deadlines is not None else {}),
     )
     if trace is not None:
         trace["graph_mode"] = graph_expansion.expansion_mode()

@@ -388,6 +388,34 @@ def test_the_runtime_rule_names_the_premise_gates_labels():
     assert frozenset(pg.DESIGN_KINDS) == inv.DESIGN_KINDS
     assert inv.DESIGN_LABEL == pg.DESIGN_LABEL
     assert inv.WAITING_LABEL == pg.MAINTAINERS_ONLY_LABEL
+    assert frozenset(pg.MAINTAINER_AREAS) == inv.MAINTAINER_AREAS == fti.MAINTAINER_AREAS
+
+
+def test_the_maintainer_areas_are_real_area_labels():
+    """A renamed or misspelled area would switch the maintainers-only rule off in silence."""
+    sys.path.insert(0, str(Path(fti.__file__).resolve().parent))
+    import issue_labels  # noqa: PLC0415
+
+    areas = {name.casefold() for name in issue_labels.load().values["area"]}
+    assert fti.MAINTAINER_AREAS and areas >= fti.MAINTAINER_AREAS
+
+
+def test_a_gates_filing_defaults_to_maintainers_only():
+    axes = ("kind:defect", "area:gates", "source:session", "priority:normal")
+    assert fti.validate_labels(*axes, None) == [*axes, "maintainers-only"]
+    assert fti.validate_labels(*axes, "maintainers-only") == [*axes, "maintainers-only"]
+
+
+@pytest.mark.parametrize("invite", sorted(fti.INVITATION_LABELS))
+@pytest.mark.parametrize("kind", ["kind:defect", "kind:docs", "kind:gap"])
+def test_a_gates_filing_refuses_every_invitation(invite, kind):
+    with pytest.raises(fti.Refused, match="review-gate work"):
+        fti.validate_labels(kind, "Area:Gates", "source:session", "priority:normal", invite)
+
+
+def test_another_area_still_takes_an_invitation():
+    axes = ("kind:defect", "area:tooling", "source:session", "priority:normal")
+    assert fti.validate_labels(*axes, "help wanted") == [*axes, "help wanted"]
 
 
 def test_a_gap_filing_without_difficulty_dry_runs_with_maintainers_only(tmp_path, capsys):

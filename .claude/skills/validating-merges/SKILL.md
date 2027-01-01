@@ -268,12 +268,20 @@ Public issues and issue/PR timeline comments go through
 --body-file. Use body files and the canonical shell restrictions, never raw gh
 or API writes. For a new issue, lead with a plain-language summary of the
 finding or remaining acceptance and its impact, then the `## What happens` and
-`## Expected` sections, then the numbered premise section. Every validator
+`## Expected` sections, then the `## Evidence` section (where it was seen, or `no`
+with its reason; `.claude/docs/premise-check.md`), then the numbered premise
+section. A validator's paperwork is not an issue: an acceptance re-run, a
+correction to the PR's text or a note goes on the PR's verification record
+(`pr_verification_close`). A finding below the filing bar (`CLAUDE.md`) is not
+filed either; a validator records it as a tabled private follow-up
+(`work_state="deferred_cold"`) keyed by `request_key`. Every validator
 client passes `--validation-pr <number> --validation-client <client>` (`codex`
 or `claude-code`, whichever measured the finding). The filer adds the public PR
 attribution and makes the source `source:validation`. Every new issue also passes
 `--kind`, `--area` and `--priority` (one each, from `config/issue_labels.yaml`;
-`area:tooling` for hooks, gates, CI and review machinery). A defect
+`area:gates` for the review, merge, push, commit and PR-open gates and the review
+tooling, which is maintainers-only and never takes an invitation; `area:tooling` for
+other hooks, CI and dev scripts). A defect
 whose acceptance requires a running install takes `--difficulty needs-genesis-instance`;
 a gap, hardening or tracking finding gets `maintainers-only` by default. Read back the exact public body, issue URL, kind,
 area, source, priority and difficulty labels alongside the tracking receipt.

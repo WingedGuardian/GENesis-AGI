@@ -177,3 +177,41 @@ async def test_cleanup_restart_uses_preserved_database_locator(executor, repo, d
     assert await restarted._base_for(TASK) == worktree_mgr.BaseRef("main", original)
     assert _git(wt, "rev-parse", "HEAD") == tip
     assert (wt / "TASK_NOTEPAD.md").read_bytes() == b"notes survive restart\n"
+
+
+@pytest.mark.asyncio
+async def test_an_unsearchable_worktree_reaches_the_typed_refusal(
+    executor, repo, db, monkeypatch,
+):
+    """#4746: recovery of a live but unsearchable worktree is a typed refusal.
+
+    The real is_registered_worktree raises StaleWorktreeError for mode 000 (an
+    EACCES on the initial ``.git`` lookup), and the actual recovery method must
+    propagate it before it reconstructs a worktree or writes any output.
+    Skipped as root, which bypasses the permission bits.
+    """
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permission bits")
+    monkeypatch.setattr(engine_mod, "_REPO_ROOT", repo)
+    monkeypatch.setattr(engine_mod, "_WORKTREE_BASE", repo / "tasks")
+    token = await create_intake_token(db)
+    await task_states.create(
+        db, task_id=TASK, description="unsearchable fixture", current_phase="executing",
+        intake_token=token,
+    )
+    wt = await executor._create_worktree(TASK)
+    row = await task_states.get_by_id(db, TASK)
+    outputs_before = row["outputs"]
+    executor._worktree_paths.clear()
+    original = wt.stat().st_mode & 0o777
+    os.chmod(wt, 0)
+    try:
+        with pytest.raises(worktree_mgr.StaleWorktreeError, match="could not be read"):
+            await executor._recover_worktree(TASK, row)
+    finally:
+        os.chmod(wt, original)
+    assert TASK not in executor._worktree_paths
+    assert (await task_states.get_by_id(db, TASK))["outputs"] == outputs_before
+    assert wt.is_dir()

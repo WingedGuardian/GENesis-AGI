@@ -118,8 +118,9 @@ async def test_the_owner_is_told_once_while_it_keeps_failing(monkeypatch):
 
 
 async def test_an_undelivered_alert_is_not_resubmitted_every_cycle(monkeypatch):
-    """The outreach retry queue owns redelivery: a FAILED submission still
-    counts as told, so a long outage does not queue one alert per cycle."""
+    """The outreach retry queue owns redelivery: a FAILED submission whose
+    retry row is open counts as told, so a long outage does not queue one
+    alert per cycle."""
     monkeypatch.setenv("TTS_ENABLED", "false")
     pipeline = MagicMock(
         submit_raw=AsyncMock(return_value=SimpleNamespace(status=OutreachStatus.FAILED)),
@@ -127,7 +128,11 @@ async def test_an_undelivered_alert_is_not_resubmitted_every_cycle(monkeypatch):
     host = _host(pipeline)
     adapter = _Adapter(fail_times=_telegram_startup.ALERT_AFTER + 6)
 
-    await _run_start(host, adapter, _config())
+    with patch(
+        "genesis.db.crud.deferred_work.count_open_by_identity", AsyncMock(return_value=1)
+    ) as counted:
+        await _run_start(host, adapter, _config())
+    assert "telegram_start_failed" in [c.kwargs["signal_type"] for c in counted.await_args_list]
 
     signals = [c.args[1].signal_type for c in pipeline.submit_raw.await_args_list]
     assert signals.count("telegram_start_failed") == 1
@@ -274,3 +279,58 @@ async def test_a_token_rejected_after_the_generic_alert_still_gets_its_own(monke
     assert signals == [
         "telegram_start_failed", "telegram_token_rejected", "telegram_start_recovered",
     ]
+
+
+async def test_a_failed_alert_that_nothing_queued_is_sent_again_next_cycle(monkeypatch):
+    """FAILED with no open retry row: outreach's enqueue failed, so nobody owns
+    the retry; the start loop tells the owner again at its next cycle (#5800)."""
+    monkeypatch.setenv("TTS_ENABLED", "false")
+    pipeline = MagicMock(
+        submit_raw=AsyncMock(return_value=SimpleNamespace(status=OutreachStatus.FAILED)),
+    )
+    host = _host(pipeline)
+    adapter = _Adapter(fail_times=_telegram_startup.ALERT_AFTER + 3)
+
+    with patch(
+        "genesis.db.crud.deferred_work.count_open_by_identity", AsyncMock(return_value=0)
+    ):
+        await _run_start(host, adapter, _config())
+
+    signals = [c.args[1].signal_type for c in pipeline.submit_raw.await_args_list]
+    assert signals.count("telegram_start_failed") >= 2
+
+
+async def test_a_failed_alert_with_no_database_is_not_counted_as_told():
+    pipeline = MagicMock(
+        submit_raw=AsyncMock(return_value=SimpleNamespace(status=OutreachStatus.FAILED)),
+    )
+    host = _host(pipeline)
+    host._runtime._db = None
+    told = await _telegram_startup._tell_owner(
+        host, "msg", topic="t", signal_type="telegram_start_failed"
+    )
+    assert told is False
+
+
+@pytest.mark.parametrize("enqueued", [True, False])
+async def test_the_queue_read_matches_what_outreach_defers(db, enqueued):
+    """The real _defer writes the row and _tell_owner's real read finds it by
+    the same identity; a swallowed enqueue leaves nothing, so it is not told."""
+    from genesis.outreach.pipeline import OutreachPipeline
+    from genesis.resilience.deferred_work import DeferredWorkQueue
+
+    queue = DeferredWorkQueue(db)
+    if not enqueued:
+        queue.enqueue = AsyncMock(return_value=None)  # enqueue logs and swallows
+    real = OutreachPipeline(MagicMock(), MagicMock(), MagicMock(), {}, deferred_queue=queue)
+
+    async def submit_raw(msg, request):
+        await real._defer("o1", "telegram", msg, request, "send failed")
+        return SimpleNamespace(status=OutreachStatus.FAILED)
+
+    host = _host(MagicMock(submit_raw=submit_raw))
+    host._runtime._db = db
+    told = await _telegram_startup._tell_owner(
+        host, "msg", topic="Telegram bot not reading messages", signal_type="telegram_start_failed"
+    )
+    assert told is enqueued

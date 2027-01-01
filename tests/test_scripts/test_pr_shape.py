@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 import random
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 _MODULE_PATH = Path(__file__).resolve().parent.parent.parent / "scripts" / "pr_shape.py"
 _spec = importlib.util.spec_from_file_location("pr_shape", _MODULE_PATH)
@@ -265,6 +269,68 @@ def test_change_lines_after_completed_hunk_unparseable():
     assert ps.count_diff(diff)["excluded"] == {"x.py": "unparseable"}
 
 
+def test_misplaced_file_headers_after_hunk_unparseable():
+    # A `---`/`+++` header after the file's hunk has completed is malformed:
+    # it must diagnose the original file as unparseable, not replace its
+    # path (and with it the exclusion reason) with the fake one.
+    for header in ("+++ b/tests/test_fake.py", "--- a/tests/test_fake.py"):
+        diff = (
+            "diff --git a/src/x.py b/src/x.py\n"
+            "--- a/src/x.py\n"
+            "+++ b/src/x.py\n"
+            "@@ -0,0 +1,1 @@\n"
+            "+code\n"
+            f"{header}\n"
+        )
+        result = ps.count_diff(diff)
+        assert result["counted"] == 0, header
+        assert result["excluded"] == {"src/x.py": "unparseable"}, header
+
+
+def test_header_looking_lines_inside_hunk_are_content():
+    # The valid opposite: header-looking lines while the hunk counts still
+    # run are ordinary added/removed content under the original path.
+    added = (
+        "diff --git a/src/x.py b/src/x.py\n"
+        "--- a/src/x.py\n"
+        "+++ b/src/x.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+code\n"
+        "+++ b/tests/test_fake.py\n"
+    )
+    result = ps.count_diff(added)
+    assert result["excluded"] == {}
+    assert result["by_file"] == {"src/x.py": 2}
+    removed = (
+        "diff --git a/src/x.py b/src/x.py\n"
+        "--- a/src/x.py\n"
+        "+++ b/src/x.py\n"
+        "@@ -1,2 +0,0 @@\n"
+        "-code\n"
+        "--- a/tests/test_fake.py\n"
+    )
+    result = ps.count_diff(removed)
+    assert result["excluded"] == {}
+    assert result["by_file"] == {"src/x.py": 2}
+
+
+def test_excessive_hunk_counts_unparseable():
+    # 5,000 digits exceeds Python's default integer-conversion limit (4,300):
+    # both count positions must land on the unparseable path, not raise, and
+    # the interpreter-global limit must be left as found.
+    huge = "9" * 5000
+    limit_before = sys.get_int_max_str_digits()
+    for header in (f"@@ -1,{huge} +1,1 @@", f"@@ -1,1 +1,{huge} @@"):
+        result = ps.count_diff(_diff("x.py", [header, "+a = 1"]))
+        assert result["counted"] == 0, header[:20]
+        assert result["excluded"] == {"x.py": "unparseable"}, header[:20]
+    assert sys.get_int_max_str_digits() == limit_before
+    # Valid opposite: an ordinary one-line hunk still counts.
+    result = ps.count_diff(_diff("x.py", ["@@ -1,1 +1,1 @@", "-a = 1", "+b = 2"]))
+    assert result["counted"] == 2
+    assert result["excluded"] == {}
+
+
 def test_unquote_decodes_c_escapes():
     for esc, byte in (("a", 7), ("b", 8), ("v", 11), ("f", 12), ("r", 13), ("n", 10), ("t", 9)):
         out = ps._unquote(f'"a/x\\{esc}y"')
@@ -447,6 +513,98 @@ def test_rename_with_both_sides_counted_unchanged():
     assert result["excluded"] == {}
 
 
+def test_repeated_result_path_accumulates_by_file():
+    # Handwritten form of the git -M -B fixture below: the counted side of a
+    # code->test rename and both sides of another rename into the same path
+    # all contribute under src/old.py, and none may overwrite the others.
+    diff = (
+        "diff --git a/src/other.py b/src/old.py\n"
+        "similarity index 50%\n"
+        "rename from src/other.py\n"
+        "rename to src/old.py\n"
+        "--- a/src/other.py\n"
+        "+++ b/src/old.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-b0 = 0\n"
+        "+b0 = 999\n"
+        "diff --git a/src/old.py b/tests/test_old.py\n"
+        "similarity index 50%\n"
+        "rename from src/old.py\n"
+        "rename to tests/test_old.py\n"
+        "--- a/src/old.py\n"
+        "+++ b/tests/test_old.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-a0 = 0\n"
+        "+a0 = 999\n"
+    )
+    result = ps.count_diff(diff)
+    assert result["counted"] == 3
+    assert result["by_file"] == {"src/old.py": 3}
+    assert sum(result["by_file"].values()) == result["counted"]
+    assert result["excluded"] == {"tests/test_old.py": "test"}
+    assert result["moved"] == 0
+
+
+def test_duplicate_moved_lines_stay_multiset():
+    diff = _diff("a.py", _hunk(["-same = 1", "-same = 1", "-unique = 2"])) + _diff(
+        "b.py", _hunk(["+same = 1"])
+    )
+    result = ps.count_diff(diff)
+    # One duplicate pairs with the addition (a move); the other, and the
+    # unique removal, still count where they were removed.
+    assert result["counted"] == 3
+    assert result["moved"] == 1
+    assert result["by_file"] == {"a.py": 2, "b.py": 1}
+    assert sum(result["by_file"].values()) == result["counted"]
+
+
+def test_real_git_rename_reuse_accumulates_by_file(tmp_path):
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args], check=True, capture_output=True, text=True
+        ).stdout
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "t")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    old_lines = [f"a{i} = {i}" for i in range(100)]
+    other_lines = [f"b{i} = {i}" for i in range(100)]
+    (tmp_path / "src" / "old.py").write_text("\n".join(old_lines) + "\n")
+    (tmp_path / "src" / "other.py").write_text("\n".join(other_lines) + "\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    # Move old's contents to a test path (one line changed), then reuse
+    # src/old.py for other's contents (one line changed).
+    moved_old = list(old_lines)
+    moved_old[0] = "a0 = 999"
+    (tmp_path / "tests" / "test_old.py").write_text("\n".join(moved_old) + "\n")
+    moved_other = list(other_lines)
+    moved_other[0] = "b0 = 999"
+    (tmp_path / "src" / "old.py").write_text("\n".join(moved_other) + "\n")
+    (tmp_path / "src" / "other.py").unlink()
+    git("add", "-A")
+    git("commit", "-q", "-m", "work")
+
+    # -B breaks the rewrites apart so -M finds both renames: the excluded
+    # test destination's counted old side (1 line) and the other rename
+    # into src/old.py (2 lines) share one result path.
+    result_mb = ps.count_diff(git("diff", "-M", "-B", "HEAD^", "HEAD"))
+    assert result_mb["counted"] == 3
+    assert result_mb["by_file"] == {"src/old.py": 3}
+    assert sum(result_mb["by_file"].values()) == result_mb["counted"] == 3
+    assert result_mb["excluded"] == {"tests/test_old.py": "test"}
+    assert result_mb["moved"] == 0
+    assert result_mb["plain"] == 3
+
+    # Normal -M finds no renames here; its metric is its own (201), not the
+    # -B metric, but its per-file map must still reconcile with its total.
+    result_m = ps.count_diff(git("diff", "-M", "HEAD^", "HEAD"))
+    assert result_m["counted"] == 201
+    assert sum(result_m["by_file"].values()) == result_m["counted"] == 201
+
+
 def test_non_utf8_quoted_paths_stay_distinct():
     diff = (
         'diff --git "a/x\\376.py" "b/x\\376.py"\n'
@@ -493,3 +651,396 @@ def test_random_diffs_never_raise_and_count_nonnegative():
         diff = "\n".join(rng.choice(fragments) for _ in range(rng.randint(0, 40)))
         result = ps.count_diff(diff)
         assert result["counted"] >= 0
+
+
+# --- --diff-file: size a diff GitHub produced, with no local copy of the commits ---
+
+
+def test_diff_file_counts_the_saved_diff(tmp_path, capsys):
+    diff = _diff_with_adds("src/genesis/x.py", 7)
+    saved = tmp_path / "pr.diff"
+    saved.write_text(diff)
+    assert ps.main(["--diff-file", str(saved)]) == 0
+    assert (
+        capsys.readouterr().out.strip()
+        == f"{ps.count_diff(diff)['counted']} {ps.count_diff(diff)['band']}"
+    )
+
+
+def test_diff_file_from_stdin(monkeypatch, capsys):
+    import io
+
+    diff = _diff_with_adds("src/genesis/x.py", 3)
+    monkeypatch.setattr("sys.stdin", io.StringIO(diff))
+    assert ps.main(["--diff-file", "-"]) == 0
+    assert capsys.readouterr().out.strip().startswith("3 ")
+
+
+def test_diff_file_that_is_empty_or_not_a_diff_exits_2(tmp_path, capsys):
+    """An empty file is what a failed `gh pr diff > file` leaves; reading it as
+    `0 ok` would report a broken read as a small change."""
+    for text in ("", "   \n", "HTTP 406: diff exceeded the maximum\n"):
+        saved = tmp_path / "pr.diff"
+        saved.write_text(text)
+        assert ps.main(["--diff-file", str(saved)]) == 2
+        assert "not a unified diff" in capsys.readouterr().err
+
+
+def test_diff_file_missing_exits_2(tmp_path, capsys):
+    assert ps.main(["--diff-file", str(tmp_path / "absent.diff")]) == 2
+    assert "could not read" in capsys.readouterr().err
+
+
+def test_diff_file_cut_off_part_way_exits_2(tmp_path, capsys):
+    """A download cut part way through a file leaves a hunk shorter than its
+    header says; counting the rest would report a broken read as a small change."""
+    whole = _diff_with_adds("src/genesis/a.py", 3) + _diff_with_adds("src/genesis/b.py", 40)
+    saved = tmp_path / "pr.diff"
+    part = whole[: len(whole) - 200]
+    saved.write_text(part[: part.rindex("\n") + 1])  # cut at a line end
+    assert ps.main(["--diff-file", str(saved)]) == 2
+    assert "does not parse (src/genesis/b.py)" in capsys.readouterr().err
+    saved.write_text(whole)
+    assert ps.main(["--diff-file", str(saved)]) == 0
+
+
+@pytest.mark.parametrize("path", ["docs/a.md", "tests/test_a.py", "changelog.d/x.md"])
+def test_diff_file_cut_inside_an_uncounted_file_exits_2(path, tmp_path, capsys):
+    """A cut inside a file the count leaves out still drops every file after it
+    (GitHub lists files in path order), so it refuses like any other cut."""
+    whole = _diff_with_adds(path, 40) + _diff_with_adds("src/genesis/z.py", 5)
+    part = whole[: whole.index("diff --git a/src/genesis/z.py") - 200]
+    cut = part[: part.rindex("\n") + 1]  # cut at a line end
+    saved = tmp_path / "pr.diff"
+    saved.write_text(cut)
+    assert ps.main(["--diff-file", str(saved)]) == 2
+    assert f"does not parse ({path})" in capsys.readouterr().err
+
+
+def test_diff_file_from_stdin_that_is_not_utf8(monkeypatch, capsys):
+    import io
+
+    raw = _diff("src/genesis/x.py", _hunk(["+a = 1", "+b = 'caf\xe9'"])).encode("latin-1")
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8"))
+    assert ps.main(["--diff-file", "-"]) == 0
+    assert capsys.readouterr().out.strip().startswith("2 ")
+
+
+def test_diff_file_keeps_a_lone_carriage_return_inside_its_line(tmp_path, monkeypatch, capsys):
+    """A lone CR inside an added line is content, as git and stdin read it; read as a
+    line break it would forge a docs file header over the code lines after it."""
+    import io
+
+    forged = "+x = 1\r" + "diff --git a/docs/a.md b/docs/a.md"
+    raw = _diff("src/genesis/x.py", _hunk([forged] + [f"+y{i} = 1" for i in range(6)]))
+    expected = ps.count_diff(raw)["counted"]
+    saved = tmp_path / "pr.diff"
+    saved.write_bytes(raw.encode())
+    assert ps.main(["--diff-file", str(saved)]) == 0
+    from_file = capsys.readouterr().out.split()[0]
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw.encode()), encoding="utf-8"))
+    assert ps.main(["--diff-file", "-"]) == 0
+    from_stdin = capsys.readouterr().out.split()[0]
+    assert int(from_file) == int(from_stdin) == expected == 7
+
+
+def test_diff_file_cut_inside_a_line_exits_2(tmp_path, capsys):
+    """A cut inside a hunk's last line still satisfies its line count, so the
+    refusal is that a complete diff ends with a newline."""
+    whole = _diff_with_adds("src/genesis/a.py", 3)
+    saved = tmp_path / "pr.diff"
+    saved.write_text(whole.rstrip("\n")[:-2])
+    assert ps.main(["--diff-file", str(saved)]) == 2
+    assert "ends part way through a line" in capsys.readouterr().err
+
+
+def test_the_token_after_the_final_newline_is_not_a_missing_context_line():
+    """A download that stops right after a line still owes the hunk's last
+    context line; the empty string after the final newline must not pay it."""
+    diff = (
+        "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+        "@@ -1,2 +1,3 @@\n ctx\n+added = 1\n"
+    )
+    assert ps.count_diff(diff)["unparseable"] == ["src/a.py"]
+    complete = diff + " last\n"
+    assert ps.count_diff(complete)["unparseable"] == []
+    assert ps.count_diff(complete)["counted"] == 1
+
+
+def test_a_complete_hunk_ending_in_a_blank_context_line_still_parses():
+    """The dropped token is only the one after the final newline: a real blank
+    context line at the end of the last hunk, as " " or as a bare empty line,
+    still pays its count."""
+    head = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,2 +1,3 @@\n a\n+b = 1\n"
+    for ending in (" \n", "\n"):
+        result = ps.count_diff(head + ending)
+        assert result["unparseable"] == [], repr(ending)
+        assert result["counted"] == 1
+
+
+def test_headers_that_reach_no_hunk_are_a_cut():
+    cut = "diff --git a/src/a.py b/src/a.py\nindex 1..2 100644\n--- a/src/a.py\n+++ b/src/a.py\n"
+    assert ps.count_diff(cut)["unparseable"] == ["src/a.py"]
+    tail = cut + _diff_with_adds("src/b.py", 2)
+    assert ps.count_diff(tail)["unparseable"] == ["src/a.py"]
+    # Files git writes with no headers and no hunk are complete.
+    for whole in (
+        "diff --git a/x b/x\nnew file mode 100644\nindex 0000000..e69de29\n",
+        "diff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to y\n",
+        "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n",
+        "diff --git a/x.png b/x.png\nindex 1..2 100644\nBinary files a/x.png and b/x.png differ\n",
+    ):
+        assert ps.count_diff(whole)["unparseable"] == [], whole
+
+
+def test_diff_file_keeps_distinct_invalid_bytes_distinct(tmp_path, capsys):
+    """Two lines that differ only in invalid UTF-8 bytes are a change, not a move:
+    a lossy decode would make them equal and the move pairing would drop them."""
+    import json
+
+    hunk = _hunk(["-const x = 'caf\xe9';", "+const x = 'caf\xea';"])
+    raw = _diff("src/genesis/x.js", hunk).encode("latin-1")
+    saved = tmp_path / "pr.diff"
+    saved.write_bytes(raw)
+    assert ps.main(["--diff-file", str(saved), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["moved"] == 0
+    assert result["counted"] == ps.count_diff(raw.decode("latin-1"))["counted"]
+
+
+def test_diff_file_reads_no_git(tmp_path, monkeypatch):
+    def no_git(*_a, **_kw):
+        raise AssertionError("--diff-file must not read the local repository")
+
+    monkeypatch.setattr(ps, "branch_diff", no_git)
+    saved = tmp_path / "pr.diff"
+    saved.write_text(_diff_with_adds("src/genesis/x.py", 1))
+    assert ps.main(["--diff-file", str(saved)]) == 0
+
+
+# The parser accepts only the lines git writes outside a hunk, in git's order; each
+# case below is a shape git never writes, and before this rule each counted small.
+_HEAD_A = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        # a header line after a completed hunk rewrites the path (the round-2 finding)
+        _HEAD_A + "@@ -0,0 +1 @@\n+x = 1\n+++ b/docs/a.md\n",
+        _HEAD_A + "@@ -1 +1 @@\n-x = 1\n+x = 2\n--- a/docs/z.md\n",
+        _HEAD_A + "@@ -0,0 +1 @@\n+x = 1\nBinary files a/src/a.py and b/src/a.py differ\n",
+        _HEAD_A + "@@ -0,0 +1 @@\n+x = 1\nGIT binary patch\n",
+        _HEAD_A + "@@ -0,0 +1 @@\n+x = 1\nrename to docs/x.md\n",
+        _HEAD_A + "@@ -0,0 +1 @@\n+x = 1\n ctx\n",
+        _HEAD_A + "@@ -0,0 +1 @@\n+x = 1\n\n",
+        # header lines out of git's order
+        "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n+++ b/docs/a.md\n@@ -0,0 +1 @@\n+x = 1\n",
+        "diff --git a/src/a.py b/src/a.py\n+++ b/docs/a.md\n--- a/src/a.py\n@@ -0,0 +1 @@\n+x = 1\n",
+        "diff --git a/src/a.py b/src/a.py\nBinary files a/x and b/x differ\n--- a/src/a.py\n+++ b/src/a.py\n@@ -0,0 +1 @@\n+x = 1\n",
+        "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\nrename to docs/x.md\n@@ -0,0 +1 @@\n+x = 1\n",
+        "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\nindex 1..2 100644\n+++ b/src/a.py\n@@ -0,0 +1 @@\n+x = 1\n",
+        # one rule each: `+++` needs `---` just before it, `---` comes once, `@@`
+        # needs `+++`, nothing follows `Binary files`, a binary patch body is letters
+        "diff --git a/src/a.py b/src/a.py\n+++ b/src/a.py\n@@ -0,0 +1 @@\n+x = 1\n",
+        _HEAD_A + "--- a/src/a.py\n+++ b/src/a.py\n@@ -0,0 +1 @@\n+x = 1\n",
+        "diff --git a/src/a.py b/src/a.py\nindex 1..2 100644\n@@ -0,0 +1 @@\n+x = 1\n",
+        "diff --git a/x.bin b/x.bin\nindex 1..2\nBinary files a/x.bin and b/x.bin differ\nrename to y\n",
+        "diff --git a/x.bin b/x.bin\nindex 1..2\nGIT binary patch\nliteral 5\n+x = 1\n",
+        # `@@` right after `---`; `Binary files` or `GIT binary patch` after `+++`;
+        # an unknown line among the extended headers; a malformed later `@@`
+        "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n@@ -0,0 +1 @@\n+x = 1\n",
+        _HEAD_A + "Binary files a/src/a.py and b/src/a.py differ\n",
+        _HEAD_A + "GIT binary patch\nliteral 0\n",
+        "diff --git a/src/a.py b/src/a.py\nindex 1..2 100644\nsomething else\n"
+        + _HEAD_A[33:]
+        + "@@ -0,0 +1 @@\n+x = 1\n",
+        _HEAD_A + "@@ -0,0 +1 @@\n+x = 1\n@@ nonsense @@\n",
+        # change lines with no hunk header
+        "diff --git a/src/a.py b/src/a.py\nnew file mode 100644\nindex 0..1\n+x = 1\n+y = 2\n",
+        # a record with no header line at all
+        "diff --git a/src/big.py b/src/big.py\n",
+        "diff --git a/src/big.py b/src/big.py\n" + _HEAD_A + "@@ -0,0 +1 @@\n+x = 1\n",
+    ],
+)
+def test_a_line_git_never_writes_in_that_position_is_unparseable(diff):
+    assert ps.count_diff(diff)["unparseable"], diff
+
+
+def test_text_before_the_first_record_is_unparseable(tmp_path, capsys):
+    diff = "+x = 1\n+y = 2\n" + _HEAD_A + "@@ -0,0 +1 @@\n+z = 1\n"
+    assert ps.count_diff(diff)["unparseable"] == [ps.PREAMBLE]
+    saved = tmp_path / "pr.diff"
+    saved.write_text(diff)
+    assert ps.main(["--diff-file", str(saved)]) == 2
+    assert ps.PREAMBLE in capsys.readouterr().err
+
+
+def test_every_shape_git_writes_still_parses(tmp_path):
+    """Binary (with and without --binary), rename with and without an edit, copy,
+    mode-only, new and deleted empty files, no newline at end of file, -U0, and
+    content lines that look like headers: real git output, all parsing."""
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args], check=True, capture_output=True
+        ).stdout.decode("utf-8", errors="surrogateescape")
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "t")
+    (tmp_path / "src").mkdir()
+    body = "\n".join(f"v{i} = {i}" for i in range(40)) + "\n"
+    (tmp_path / "src" / "keep.py").write_text(body)
+    (tmp_path / "src" / "move.py").write_text(body.replace("v", "m"))
+    (tmp_path / "src" / "edit.py").write_text(body.replace("v", "e"))
+    (tmp_path / "src" / "mode.sh").write_text("echo hi\n")
+    (tmp_path / "src" / "gone.txt").write_text("")
+    (tmp_path / "blob.bin").write_bytes(bytes(range(256)))
+    (tmp_path / "src" / "tail.py").write_text("a = 1\nb = 2")
+    (tmp_path / "src" / "rewrite.py").write_text(body.replace("v", "r"))
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    (tmp_path / "src" / "move.py").rename(tmp_path / "src" / "moved.py")
+    (tmp_path / "src" / "edit.py").write_text(
+        body.replace("v", "e").replace("e3 = 3", "e3 = 33")
+        + "+++ b/docs/a.md\n--- a/docs/b.md\ndiff --git a/q b/q\n@@ -1 +1 @@\n"
+    )
+    (tmp_path / "src" / "copy.py").write_text(body)
+    (tmp_path / "src" / "mode.sh").chmod(0o755)
+    (tmp_path / "src" / "gone.txt").unlink()
+    (tmp_path / "src" / "empty.txt").write_text("")
+    (tmp_path / "blob.bin").write_bytes(bytes(range(255, -1, -1)))
+    (tmp_path / "src" / "tail.py").write_text("a = 1\nb = 3")
+    (tmp_path / "src" / "rewrite.py").write_text(
+        "\n".join(f"w{i} = {i * 7}" for i in range(40)) + "\n"
+    )
+    git("add", "-A")
+    git("commit", "-q", "-m", "work")
+    for flags in (
+        ["-M"],
+        ["-M", "--binary"],
+        ["-M", "-C", "--find-copies-harder"],
+        ["-B", "-M"],
+        ["-U0"],
+        [],
+    ):
+        result = ps.count_diff(git("diff", "--no-color", *flags, "HEAD^", "HEAD"))
+        assert result["unparseable"] == [], flags
+        assert result["counted"] > 0, flags
+
+
+def test_dissimilarity_index_is_a_header_git_writes(tmp_path):
+    diff = (
+        "diff --git a/src/r.py b/src/r.py\ndissimilarity index 100%\nindex 1..2 100644\n"
+        "--- a/src/r.py\n+++ b/src/r.py\n@@ -1 +1 @@\n-a = 1\n+b = 2\n"
+    )
+    assert ps.count_diff(diff)["unparseable"] == []
+
+
+def test_the_git_route_pins_the_submodule_format(monkeypatch):
+    """A `diff.submodule=log` setting writes lines the parser refuses, so the
+    git route asks for the short form whatever the config says."""
+    seen = []
+
+    class _Scope:
+        @staticmethod
+        def _git(args, cwd):
+            seen.append(args)
+            return ""
+
+    monkeypatch.setattr(ps, "_load_sibling", lambda *_a: _Scope)
+    ps.branch_diff("origin/main", "HEAD", "/x")
+    assert "--submodule=short" in seen[0]
+
+
+_TWO = _diff_with_adds("src/a.py", 3) + _diff_with_adds("src/b.py", 2)
+
+
+def test_expect_accepts_a_diff_whose_totals_match(tmp_path, capsys):
+    saved = tmp_path / "pr.diff"
+    saved.write_text(_TWO)
+    assert (
+        ps.main(
+            [
+                "--diff-file",
+                str(saved),
+                "--expect",
+                '{"additions":5,"changedFiles":2,"deletions":0}',
+            ]
+        )
+        == 0
+    )
+    assert ps.count_diff(_TWO)["totals"] == {"additions": 5, "deletions": 0, "files": 2}
+
+
+def test_expect_refuses_a_download_cut_between_two_files(tmp_path, capsys):
+    saved = tmp_path / "pr.diff"
+    saved.write_text(_diff_with_adds("src/a.py", 3))
+    assert ps.main(["--diff-file", str(saved)]) == 0, "without --expect the cut parses"
+    capsys.readouterr()
+    assert (
+        ps.main(
+            [
+                "--diff-file",
+                str(saved),
+                "--expect",
+                '{"additions":5,"changedFiles":2,"deletions":0}',
+            ]
+        )
+        == 2
+    )
+    assert "cut between two files" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "5,0,2",
+        "",
+        "[5, 0, 2]",
+        '{"additions": 5, "deletions": 0}',
+        '{"additions": 5, "deletions": 0, "changedFiles": -1}',
+        '{"additions": true, "deletions": 0, "changedFiles": 2}',
+        '{"additions": 5.0, "deletions": 0, "changedFiles": 2}',
+        '{"additions": "5", "deletions": 0, "changedFiles": 2}',
+    ],
+)
+def test_expect_refuses_a_malformed_value(tmp_path, value):
+    saved = tmp_path / "pr.diff"
+    saved.write_text(_TWO)
+    with pytest.raises(SystemExit) as exc:
+        ps.main(["--diff-file", str(saved), "--expect", value])
+    assert exc.value.code == 2
+
+
+def test_expect_needs_a_saved_diff():
+    with pytest.raises(SystemExit) as exc:
+        ps.main(["--expect", '{"additions":5,"changedFiles":2,"deletions":0}'])
+    assert exc.value.code == 2
+
+
+def test_totals_count_every_added_and_removed_line_and_every_file():
+    """GitHub counts blank and comment lines too, so the totals do as well."""
+    diff = (
+        "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+        "@@ -1,3 +1,2 @@\n-a = 1\n-\n-# old\n+b = 2\n+\n"
+        "diff --git a/x.bin b/x.bin\nindex 1..2\nBinary files a/x.bin and b/x.bin differ\n"
+    )
+    assert ps.count_diff(diff)["totals"] == {"additions": 2, "deletions": 3, "files": 2}
+
+
+def test_expect_reads_the_totals_by_key_in_any_order(tmp_path):
+    """gh prints its keys sorted; the totals are read by name, never by position."""
+    saved = tmp_path / "pr.diff"
+    saved.write_text(_TWO)
+    for value in (
+        '{"additions":5,"changedFiles":2,"deletions":0}',
+        '{"changedFiles": 2, "deletions": 0, "additions": 5, "headRefOid": "abc"}',
+    ):
+        assert ps.main(["--diff-file", str(saved), "--expect", value]) == 0, value
+
+
+def test_the_study_pins_the_submodule_format_too():
+    study = (Path(ps.__file__).parent / "pr_shape_study.py").read_text(encoding="utf-8")
+    assert '"--submodule=short"' in study

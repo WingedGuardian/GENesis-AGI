@@ -38,12 +38,12 @@ rejected before configuration changes. Startup also checks the actual native exp
 refuses any configuration that reintroduces project or mode switching.
 Enable/disable transitions take one per-user process lock, including preflight
 and final publication. Shared launchers hold a shared lock from settings read
-through the native Terse process lifetime and check the running provider’s
+through the lifetime of the selected relay and check the running provider’s
 checkout before attaching. A stale marker in another configuration root refuses.
 Configure refuses while shared clients or another configuration are active;
 close shared MCP connections before enabling, disabling or changing snapshots.
 Native stdio/worktree clients release this lock before starting their provider.
-Revalidate inherited lock ownership when upgrading the native Terse transport. Version
+Revalidate inherited lock ownership when upgrading either transport. Version
 2.1.0 is checked before changing configuration and again at service startup;
 Automatic upgrades skip immediately if that lock is busy; otherwise they take it and require both managed services to be
 stopped and disabled (or persistently masked), regardless of `GENESIS_HOME`.
@@ -55,10 +55,51 @@ services before deliberately refreshing snapshots with another configure run.
 
 Configure clients to execute `.claude/mcp/run-serena --context claude-code`
 or `.claude/mcp/run-serena --context codex`. Bootstrap and install register the
-Claude launcher. Codex registration remains an install-local choice. The
-launcher uses Terse's existing URL transport for main; it does not implement
-MCP or Serena tools. Existing stdio sessions stay alive until their clients
-reconnect using the updated configuration.
+Claude launcher. Codex registration remains an install-local choice.
+Existing sessions keep their transport until they reconnect.
+
+### Claude transport and rollback
+
+On a verified shared main checkout Claude uses the Serena provider's SDK
+by default. Codex uses Terse. Linked worktrees and installations without
+sharing continue to use native stdio.
+
+To roll back for new shared Claude connections, launch with
+`GENESIS_SERENA_SDK_STDIO=0 claude`. Only the literal `0` selects Terse.
+Remove the setting and reconnect to restore the SDK. The previous explicit
+`1` still selects the SDK. Neither change requires a provider restart.
+Check the environment passed to the launcher if the client filters variables.
+
+For shared Claude, the launcher uses the interpreter of the active systemd
+service. It checks the provider arguments, executable, shebang and main PID
+through Linux procfs. The client still needs `systemctl` on PATH. It can
+omit Serena or have a different Serena installed. Native launches still
+need Serena and the Terse route still needs Terse. The service interpreter
+needs MCP 2.2.0. If the provider changed or its identity cannot be checked,
+verify the service before reconnecting or using the explicit rollback.
+The relay runs in the provider's isolated interpreter.
+It forwards the SDK's stdio and HTTP streams without Terse transformations.
+The relay tracks the response to the client's initialization request. It
+sends the server-selected handshake version on subsequent HTTP requests,
+including the standing GET and session DELETE. Start a fresh relay for a new
+handshake. Unsupported handshake versions close the connection.
+An open GET suspends this server's 30-minute idle timer. The SDK also
+correlates a session-lost HTTP error with the pending request, forwards
+cancellation alongside pending requests and requests cleanup on EOF.
+The two-second cleanup budget starts when the pipe reports EOF or forwarding
+ends, whichever occurs first. A blocked notification can exhaust that budget
+before the relay can send DELETE. An input frame over 128 MiB
+closes the relay connection without forwarding a partial message.
+Cancellation delivery does not establish that a running language-server
+operation stopped. On a service restart, reconnect the client and verify
+any pending edit against source before retrying. The relay never replays it.
+An incompatible SDK fails startup. Do not install a second provider as fallback.
+
+Use Serena's Python to run `scripts/ci/serena_expiry_smoke.py` for a disposable
+loopback test of version negotiation, cancellation, expiry, request IDs,
+backpressure and cleanup. Run
+`scripts/ci/serena_native_smoke.py --root "$PWD" --provider "$(readlink -f "$(command -v serena)")" --proxy "$(command -v terse)"`
+with the same interpreter for the disposable two-profile provider test.
 
 ## Upgrade from 1.7.0
 
@@ -94,7 +135,7 @@ limits are based on the measured main-checkout experiment, not a guarantee for
 arbitrary repository growth. Measure again before provider upgrades; service
 startup refuses versions other than 2.1.0. Shared queries serialize through
 Serena's native task executor.
-Terse's native HTTP forwarding waits for each response before forwarding the
+The default Terse HTTP forwarding waits for each response before forwarding the
 next message from that client. Cancellation therefore does not promptly
 interrupt an outstanding provider call; this integration preserves that stock
 behavior. Another client's connection remains usable.

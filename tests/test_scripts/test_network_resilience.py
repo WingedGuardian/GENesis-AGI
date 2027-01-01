@@ -674,6 +674,8 @@ def test_tailscale_watchdog_installs_where_tailscaled_exists(tmp_path):
     )
     assert "OnUnitActiveSec=2min" in p["timer"].read_text()
     calls = Path(env["SYSTEMCTL_LOG"]).read_text()
+    assert f"Tailscale watchdog installed ({p['script']})." in result.stdout
+    assert "Tailscale watchdog NOT fully installed" not in result.stdout
     assert "enable genesis-tailscale-watchdog.timer" in calls
     assert "start genesis-tailscale-watchdog.timer" in calls
 
@@ -733,6 +735,108 @@ def test_tailscale_watchdog_not_installed_without_a_usable_python(tmp_path):
     assert "needs /bin/false (3.8+)" in result.stdout
     assert "NOT fully applied" in result.stdout
     assert not _ts_paths(env)["script"].exists()
+
+
+def _fail_tailscale_tee(env: dict, *paths: Path) -> None:
+    """Fail sudo tee after a partial write to the named owned destinations."""
+    sudo = Path(env["PATH"].split(":")[0]) / "sudo"
+    targets = "|".join(f'"{path}"' for path in paths)
+    hook = (
+        f'if [ "$1" = "tee" ]; then case "$2" in {targets}) '
+        'head -c 7 > "$2" 2>/dev/null; exit 1 ;; esac; fi\n'
+        'exec "$@"'
+    )
+    sudo.write_text(_SUDO_STUB.replace('exec "$@"', hook))
+    sudo.chmod(0o755)
+
+
+def _fail_tailscale_inspect(env: dict, path: Path) -> None:
+    """Make genesis_etc_put's kind probe for one owned destination fail."""
+    sudo = Path(env["PATH"].split(":")[0]) / "sudo"
+    hook = (
+        f'if [ "$1" = "/bin/sh" ] && [ "$5" = "{path}" ]; then exit 1; fi\n'
+        'exec "$@"'
+    )
+    sudo.write_text(_SUDO_STUB.replace('exec "$@"', hook))
+    sudo.chmod(0o755)
+
+
+@pytest.mark.parametrize("component", ["script", "service", "timer"])
+def test_tailscale_watchdog_partial_failure_does_not_claim_installed(tmp_path, component):
+    env = {**_stage(tmp_path), "TAILSCALED_CAT_RC": "0"}
+    p = _ts_paths(env)
+    _fail_tailscale_tee(env, p[component])
+    result = _run_apply(env)
+    assert result.returncode == 0, result.stderr
+    assert "Tailscale watchdog installed" not in result.stdout
+    assert "Tailscale watchdog NOT fully installed" in result.stdout
+    assert "NOT fully applied" in result.stdout
+    for name, path in p.items():
+        if name != component:
+            assert path.exists(), name
+
+
+def test_tailscale_watchdog_all_three_write_failures_do_not_claim_installed(tmp_path):
+    env = {**_stage(tmp_path), "TAILSCALED_CAT_RC": "0"}
+    p = _ts_paths(env)
+    _fail_tailscale_tee(env, *p.values())
+    result = _run_apply(env)
+    assert result.returncode == 0, result.stderr
+    assert "Tailscale watchdog installed" not in result.stdout
+    assert "Tailscale watchdog NOT fully installed" not in result.stdout
+    assert "NOT fully applied" in result.stdout
+
+
+def test_tailscale_watchdog_symlinked_helper_qualifies_installed_message(tmp_path):
+    env = {**_stage(tmp_path), "TAILSCALED_CAT_RC": "0"}
+    p = _ts_paths(env)
+    p["script"].parent.mkdir(parents=True)
+    target = tmp_path / "helper-target"
+    target.write_text("keep")
+    p["script"].symlink_to(target)
+    result = _run_apply(env)
+    assert result.returncode == 0, result.stderr
+    assert "Tailscale watchdog installed" not in result.stdout
+    assert "Tailscale watchdog NOT fully installed" in result.stdout
+    assert p["script"].is_symlink()
+    assert target.read_text() == "keep"
+    assert p["service"].exists() and p["timer"].exists()
+
+
+def test_tailscale_watchdog_uninspected_component_qualifies_installed_message(tmp_path):
+    env = {**_stage(tmp_path), "TAILSCALED_CAT_RC": "0"}
+    p = _ts_paths(env)
+    _fail_tailscale_inspect(env, p["service"])
+    result = _run_apply(env)
+    assert result.returncode == 0, result.stderr
+    assert "Tailscale watchdog installed" not in result.stdout
+    assert "Tailscale watchdog NOT fully installed" in result.stdout
+    assert "NOT fully applied" in result.stdout
+    assert p["script"].exists() and p["timer"].exists()
+    assert not p["service"].exists()
+
+
+def test_tailscale_watchdog_success_is_not_hidden_by_earlier_unrelated_failure(tmp_path):
+    env = {**_stage(tmp_path), "TAILSCALED_CAT_RC": "0"}
+    program = (
+        f'set -euo pipefail; source "{LIB}"; '
+        '_NETRES_FAILED=1; _NETRES_WROTE=2; _NETRES_STAMPED=0; '
+        '_NETRES_KEPT=""; _NETRES_HEALED=""; '
+        '_netres_install_tailscale_watchdog; '
+        'printf "FAILED=%s WROTE=%s\\n" "$_NETRES_FAILED" "$_NETRES_WROTE"'
+    )
+    result = subprocess.run(
+        ["/bin/bash", "-c", program],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"HOME": env["NETRES_ETC_ROOT"], **env},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Tailscale watchdog installed" in result.stdout
+    assert "Tailscale watchdog NOT fully installed" not in result.stdout
+    assert "FAILED=1 WROTE=5" in result.stdout
+    assert all(path.exists() for path in _ts_paths(env).values())
 
 
 # ── round 2: never write through a symlink (a masked unit) ───────────────

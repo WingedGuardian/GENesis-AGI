@@ -109,9 +109,9 @@ KNOWN_RECALL_SITES: dict[str, tuple[str, str]] = {
         "the result is discarded (never rendered, reaches no prompt) and "
         "skip_writeback drops all write-backs — no injection sink",
     ),
-    "memory/recall_probe.py::run_recall_probe": (
+    "memory/recall_probe.py::_recall_with_retry": (
         "pipeline-internal",
-        "memory-integrity recall-health probe: reads ONLY result memory_ids to "
+        "both attempts return to run_recall_probe, which reads ONLY result memory_ids to "
         "compute hit-rate/rank against a curated install-local golden set; result "
         "CONTENT never reaches a prompt, and skip_writeback drops all "
         "write-backs — no injection sink",
@@ -361,6 +361,12 @@ KNOWN_QDRANT_READ_SITES: dict[str, tuple[str, str]] = {
         "infra",
         "one-time reconcile migration; retrieves orphaned ghost payloads to export "
         "before deletion — never prompted",
+    ),
+    "db/data_migrations/d20261215064530_repair_alias_rewritten_text.py::_retrieve": (
+        "infra",
+        "alias-text repair migration; retrieves point payload content and vectors to "
+        "back up, compare with the stored text and update the point — the content is "
+        "compared, never sent to an LLM prompt",
     ),
     "memory/integrity_repair.py::_export_ghosts": (
         "infra",

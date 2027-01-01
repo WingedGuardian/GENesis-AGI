@@ -177,9 +177,12 @@ async def retry_start(host: Any, adapter: Any, config: dict) -> None:
 
 
 async def _tell_owner(host: Any, msg: str, *, topic: str, signal_type: str) -> bool:
-    """One BLOCKER message. True once handed to outreach (anything but a
-    REJECTED refusal, which queued nothing): the outreach retry queue owns
-    redelivery, so a failed send is not re-submitted every cycle."""
+    """One BLOCKER message. True once the owner has it or outreach owns its
+    redelivery. A FAILED send counts only when the deferred queue holds an open
+    row for it: outreach logs and swallows a failed enqueue, so FAILED alone
+    does not say a retry was queued (#5800). Without that row the next cycle
+    sends it again; a queued one is not sent again. REJECTED queued
+    nothing, so it is not told either."""
     rt = host._runtime
     pipeline = getattr(rt, "outreach_pipeline", None) if rt else None
     if pipeline is None:
@@ -199,8 +202,25 @@ async def _tell_owner(host: Any, msg: str, *, topic: str, signal_type: str) -> b
                 source_id=f"{signal_type}:{int(time.time())}",
             ),
         )
+        status = getattr(result, "status", None)
+        if status == OutreachStatus.FAILED:
+            db = getattr(rt, "_db", None)
+            if db is None:
+                return False
+            from genesis.db.crud import deferred_work
+
+            return (
+                await deferred_work.count_open_by_identity(
+                    db,
+                    work_type="outreach_delivery",
+                    topic=topic,
+                    category=OutreachCategory.BLOCKER.value,
+                    signal_type=signal_type,
+                )
+                > 0
+            )
         # REJECTED queued nothing (a dedup refusal): the owner was not told.
-        return getattr(result, "status", None) != OutreachStatus.REJECTED
+        return status != OutreachStatus.REJECTED
     except Exception:
         logger.error("Telegram start message to the owner failed", exc_info=True)
         return False

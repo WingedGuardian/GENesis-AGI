@@ -33,6 +33,7 @@ from genesis.autonomy.executor.types import (
     ExecutionTrace,
     InvalidTransitionError,
     StepResult,
+    TaskCancelledInStoreError,
     TaskPhase,
     validate_transition,
 )
@@ -92,6 +93,42 @@ async def _run_git_push(wt_path: Path, branch: str) -> tuple[int, str]:
         await reap_bounded(proc)
         raise
     return proc.returncode or 0, stderr.decode(errors="replace")
+
+
+#: How much of a blocked step's own result its blocker text carries.
+_BLOCKER_RESULT_CAP = 1000
+
+
+def _with_step_output(description: str, result: StepResult) -> str:
+    """The blocker text, plus the step's own result and artifact names.
+
+    A review fixup has no saved step row, so the blocker is the only place the
+    owner's card and the task's detail can show what the fixup did. The fields
+    come from the model's JSON, so none is trusted to be a string or a list,
+    and the added text leaves the box on the card, so credential-shaped spans
+    are redacted before it is cut to its cap.
+    """
+    from genesis.security.output_scanner import redact_credentials
+
+    def as_text(value: object) -> str:
+        # JSON for anything not already text, so the redactor's JSON-member
+        # rule sees a credential held in a nested object.
+        if isinstance(value, str):
+            return value
+        return json.dumps(value, ensure_ascii=False, default=str)
+
+    description = str(description)
+    parts = [description]
+    text = as_text(result.result or "").strip()
+    if text and text != description.strip():
+        parts.append(f"Step result: {redact_credentials(text)[0][:_BLOCKER_RESULT_CAP]}")
+    artifacts = result.artifacts
+    if artifacts and not isinstance(artifacts, list | tuple):
+        artifacts = [artifacts]
+    if artifacts:
+        names = ", ".join(as_text(a) for a in artifacts[:20])
+        parts.append("Artifacts: " + redact_credentials(names)[0])
+    return "\n\n".join(parts)
 
 
 class CCSessionExecutor:
@@ -395,6 +432,7 @@ class CCSessionExecutor:
                         task_id,
                         f"Plan review found gaps: {gap_text}",
                         TaskPhase.REVIEWING,
+                        kind="gate",
                     )
                     return False
 
@@ -419,6 +457,7 @@ class CCSessionExecutor:
                             f"Pre-mortem confidence {pm.confidence}% "
                             f"(threshold {_PM_BLOCK_THRESHOLD}%): {modes}",
                             TaskPhase.REVIEWING,
+                            kind="gate",
                         )
                         return False
 
@@ -535,6 +574,7 @@ class CCSessionExecutor:
                         result.blocker_description or "Step blocked",
                         TaskPhase.EXECUTING,
                         step_idx=step["idx"],
+                        kind=result.block_kind or "question",
                     )
                     return False
 
@@ -554,6 +594,15 @@ class CCSessionExecutor:
                         step_results[-1] = recovered
                         if trace:
                             self._tracer.record_step(trace, recovered)
+                        if recovered.status == "blocked":
+                            await self._persist_blocker(
+                                task_id,
+                                recovered.blocker_description or "Blocked during workaround retry",
+                                TaskPhase.EXECUTING,
+                                step_idx=step["idx"],
+                                kind=recovered.block_kind or "question",
+                            )
+                            return False
                         continue
 
                     # Layer 2: inline due diligence (quick web+memory)
@@ -580,6 +629,7 @@ class CCSessionExecutor:
                                 dd_retry.blocker_description or "Blocked during due diligence retry",
                                 TaskPhase.EXECUTING,
                                 step_idx=step["idx"],
+                                kind=dd_retry.block_kind or "question",
                             )
                             return False
 
@@ -598,6 +648,15 @@ class CCSessionExecutor:
                         step_results[-1] = researched
                         if trace:
                             self._tracer.record_step(trace, researched)
+                        if researched.status == "blocked":
+                            await self._persist_blocker(
+                                task_id,
+                                researched.blocker_description or "Blocked during research retry",
+                                TaskPhase.EXECUTING,
+                                step_idx=step["idx"],
+                                kind=researched.block_kind or "question",
+                            )
+                            return False
                         continue
 
                     # Layer 4: exit gate loop (cap 10 — safety net only)
@@ -633,6 +692,7 @@ class CCSessionExecutor:
                                     retry.blocker_description or "Blocked during exit gate retry",
                                     TaskPhase.EXECUTING,
                                     step_idx=step["idx"],
+                                    kind=retry.block_kind or "question",
                                 )
                                 return False
                             # Update result for next gate cycle so it judges fresh evidence
@@ -693,6 +753,7 @@ class CCSessionExecutor:
                 if verify.review_error:
                     await self._persist_blocker(
                         task_id, verify.review_error, TaskPhase.VERIFYING,
+                        kind="review_error",
                     )
                     return False
 
@@ -714,6 +775,22 @@ class CCSessionExecutor:
                         task_description=description,
                         planned_step_count=len(steps),
                     )
+                    if fixup_result.status == "blocked":
+                        # A fixup has no saved step row, so a resume runs the
+                        # review again rather than this step: its card is the
+                        # review's (Resume), unless it reported a failure
+                        # (step_failed, Cancel only).
+                        await self._persist_blocker(
+                            task_id,
+                            _with_step_output(
+                                fixup_result.blocker_description or "Blocked during review fixup",
+                                fixup_result,
+                            ),
+                            TaskPhase.EXECUTING,
+                            kind=fixup_result.block_kind or "review_error",
+                            step_idx=fixup["idx"],
+                        )
+                        return False
                     step_results.append(fixup_result)
                     deliverable = _dispatch.synthesize_deliverable(step_results)
 
@@ -737,7 +814,7 @@ class CCSessionExecutor:
                     f"BLOCKED after {MAX_REVIEW_ITERATIONS} iterations.",
                 )
                 await self._persist_blocker(
-                    task_id, escalation, TaskPhase.VERIFYING,
+                    task_id, escalation, TaskPhase.VERIFYING, kind="gate",
                 )
                 return False
 
@@ -770,7 +847,7 @@ class CCSessionExecutor:
                     f"BLOCKED: {len(incomplete)} incomplete step(s).",
                 )
                 await self._persist_blocker(
-                    task_id, blocker_msg, TaskPhase.VERIFYING,
+                    task_id, blocker_msg, TaskPhase.VERIFYING, kind="gate",
                 )
                 return False
 
@@ -831,6 +908,9 @@ class CCSessionExecutor:
             with contextlib.suppress(InvalidTransitionError):
                 await self._transition(task_id, TaskPhase.CANCELLED)
             return False
+        except TaskCancelledInStoreError:
+            logger.info("Task %s was cancelled while its run started; stopped", task_id)
+            return False
         except InvalidTransitionError:
             logger.error(
                 "Task %s hit invalid state transition (internal bug)",
@@ -885,11 +965,24 @@ class CCSessionExecutor:
         current = self._active_tasks.get(task_id, TaskPhase.PENDING)
         validate_transition(current, to_phase)
 
+        now = datetime.now(UTC).isoformat()
+        if to_phase is TaskPhase.CANCELLED:
+            await task_states.update(
+                self._db, task_id, current_phase=to_phase.value, updated_at=now,
+            )
+        elif not await task_states.set_phase_unless_cancelled(
+            self._db, task_id, to_phase.value, now,
+        ):
+            row = await task_states.get_by_id(self._db, task_id)
+            if row is not None and row.get("current_phase") == TaskPhase.CANCELLED.value:
+                # A cancel written outside this run (cancel_blocked) landed
+                # after the run read the task: it stands, and the run stops.
+                self._active_tasks[task_id] = TaskPhase.CANCELLED
+                raise TaskCancelledInStoreError(
+                    f"Task {task_id} was cancelled; refusing {current.value} -> "
+                    f"{to_phase.value}",
+                )
         self._active_tasks[task_id] = to_phase
-        await task_states.update(
-            self._db, task_id, current_phase=to_phase.value,
-            updated_at=datetime.now(UTC).isoformat(),
-        )
 
         if self._event_bus:
             from genesis.observability.types import Severity, Subsystem
@@ -1127,14 +1220,22 @@ class CCSessionExecutor:
         description: str,
         resume_phase: TaskPhase,
         *,
+        kind: str,
         step_idx: int | None = None,
     ) -> None:
-        """Persist blocked state to DB BEFORE sending notification.
+        """Persist blocked state to DB BEFORE sending the owner's card.
 
         This ordering is critical: if the process crashes between
-        DB write and notification, recovery can re-send the notification.
-        The reverse (notify then crash before DB write) would lose
-        the blocker state entirely.
+        DB write and notification, the dispatcher's scan makes the card on
+        its next cycle or at boot (``task_unblock.ensure_card``). The reverse
+        (notify then crash before DB write) would lose the blocker state
+        entirely.
+
+        ``kind`` picks the card's choices (``task_unblock.choices_for``):
+        ``question`` (a step reported blocked), ``step_failed`` (a step's
+        session reported failed), ``review_error`` (the verify-phase reviewer
+        errored, or a review fixup blocked: either way a resume runs the review
+        again) or ``gate`` (a quality gate failed).
         """
         from genesis.db.crud import task_states
 
@@ -1143,20 +1244,38 @@ class CCSessionExecutor:
             "resume_phase": resume_phase.value,
             "step_idx": step_idx,
             "blocked_at": datetime.now(UTC).isoformat(),
+            "kind": kind,
         })
 
         # 1. Persist to DB first
         await task_states.update(self._db, task_id, blockers=blocker_json)
 
         # 2. Transition to BLOCKED
-        with contextlib.suppress(InvalidTransitionError):
+        try:
             await self._transition(task_id, TaskPhase.BLOCKED)
+        except TaskCancelledInStoreError:
+            logger.info("Task %s was cancelled while it ran; not blocking it", task_id)
+        except InvalidTransitionError:
+            pass
 
-        # 3. THEN notify
-        await self._notify(
-            task_id, f"Blocked: {description}", "blocked",
-            voice_text="A task is blocked and needs your input.",
-        )
+        # 3. THEN send the card (it carries the spoken line). A failure here
+        # never undoes the block: the dispatcher's scan retries the card.
+        if not self._outreach:
+            logger.debug("No outreach pipeline, no card for blocked task %s", task_id)
+            return
+        from genesis.autonomy import task_unblock
+
+        try:
+            task_row = await task_states.get_by_id(self._db, task_id)
+            if task_row is not None:
+                await task_unblock.ensure_card(
+                    self._db, self._outreach, task_row, executor=self,
+                )
+        except Exception:
+            logger.error(
+                "Failed to send the card for blocked task %s; the dispatcher "
+                "retries it", task_id, exc_info=True,
+            )
 
     # =================================================================
     # Checkpoint (Amendment #13: global pause)
@@ -1838,6 +1957,53 @@ class CCSessionExecutor:
             return False
         event.set()
         return True
+
+    async def cancel_blocked(
+        self,
+        task_id: str,
+        *,
+        while_pending: str | None = None,
+        blocked_at: str | None = None,
+    ) -> bool:
+        """Cancel a BLOCKED task that has no run in this process.
+
+        ``cancel_task`` only signals a running task, and a blocked task has
+        none, so this is the cancel for one: the owner's card, and the
+        dashboard and MCP cancel when ``cancel_task`` finds no run. Refused
+        while the task is in ``_active_tasks`` (a resume in flight, or the
+        run that blocked it still sending its card: ``has_run``); the write
+        itself is guarded on the phase still being ``blocked`` and, with
+        ``while_pending`` and ``blocked_at``, on that card's request still
+        being pending and the task still being blocked on that card's block.
+        """
+        from genesis.db.crud import task_states
+
+        if task_id in self._active_tasks:
+            return False
+        if not await task_states.cancel_if_blocked(
+            self._db, task_id, datetime.now(UTC).isoformat(),
+            while_pending=while_pending, blocked_at=blocked_at,
+        ):
+            return False
+        if self._event_bus:
+            from genesis.observability.types import Severity, Subsystem
+
+            with contextlib.suppress(Exception):
+                await self._event_bus.emit(
+                    Subsystem.AUTONOMY,
+                    Severity.INFO,
+                    "task.phase_changed",
+                    f"Task {task_id[:8]}: blocked -> cancelled",
+                    task_id=task_id,
+                    from_phase=TaskPhase.BLOCKED.value,
+                    to_phase=TaskPhase.CANCELLED.value,
+                )
+        logger.info("Task %s: blocked -> cancelled", task_id)
+        return True
+
+    def has_run(self, task_id: str) -> bool:
+        """True while a run of the task is in flight in this process."""
+        return task_id in self._active_tasks
 
     def resume_task(self, task_id: str) -> bool:
         """Resume a paused task."""

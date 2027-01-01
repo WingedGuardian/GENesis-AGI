@@ -494,9 +494,8 @@ async def _call_and_parse_list(router: object, prompt: str) -> list[dict]:
                 messages=[{"role": "user", "content": prompt}],
                 # This builder path owns its own durable retry (the extraction
                 # job re-queues the source session on failure), so do NOT also
-                # dead-letter — the DLQ replay only re-issues the transport and
-                # discards the parsed procedures, doubling the LLM cost and
-                # inflating the queue for zero recovery.
+                # dead-letter: a dead-letter row is only a failure record (nothing
+                # replays it), so it would inflate the queue for zero recovery.
                 suppress_dead_letter=True,
             )
         except Exception as exc:

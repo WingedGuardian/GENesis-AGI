@@ -9,6 +9,7 @@ we own — see the process_kill_safety procedure).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import subprocess
@@ -148,3 +149,42 @@ def test_process_group_alive_guards(monkeypatch):
     bad2 = MagicMock()  # non-int mock pid
     assert process_group_alive(bad2) is False
     assert probes == []  # guard refused the probe both times
+
+
+async def test_spawn_owned_confirms_a_cancelled_start_within_the_callers_bound(monkeypatch):
+    """A caller's own confirm_timeout_s bounds the drain after a cancel during
+    creation: an unknowable group is reported uncertain at that bound, not 30 s."""
+    from genesis.util import proc_kill
+
+    release = asyncio.Event()
+    real_exec = asyncio.create_subprocess_exec
+
+    async def slow_exec(*args, **kwargs):
+        await release.wait()
+        return await real_exec(*args, **kwargs)
+
+    real_killpg = os.killpg
+
+    def killpg(pgid, sig):
+        if sig == 0:
+            raise PermissionError  # liveness unknown: confirmation cannot succeed
+        return real_killpg(pgid, sig)
+
+    monkeypatch.setattr(proc_kill.asyncio, "create_subprocess_exec", slow_exec)
+    monkeypatch.setattr(proc_kill.os, "killpg", killpg)
+    task = asyncio.create_task(
+        proc_kill.spawn_owned("sleep", "30", start_new_session=True, confirm_timeout_s=0.3)
+    )
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    started = time.monotonic()
+    release.set()
+    with pytest.raises(proc_kill.ProcessCleanupUncertain) as raised:
+        await task
+    assert time.monotonic() - started < 5
+    proc = raised.value.process
+    with contextlib.suppress(ProcessLookupError):  # the drain's kill already ended it
+        real_killpg(proc.pid, signal.SIGKILL)
+    await reap_bounded(proc, 5)
+    assert proc.returncode is not None

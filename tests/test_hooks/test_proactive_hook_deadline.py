@@ -503,7 +503,12 @@ def test_hard_stop_notice_is_owed_only_before_output_is_final(
     monkeypatch.setattr(hook, "_HOOK_MODE", "server")
     monkeypatch.setattr(hook, "_FLUSHED", False)
     monkeypatch.setattr(hook, "_RECALL_LANDED", False)
+    monkeypatch.setattr(hook, "_TURN_SKIPPED", False)
     assert hook._hard_stop_notice() == hook._out_of_time_notice(0.0)
+
+    monkeypatch.setattr(hook, "_TURN_SKIPPED", True)
+    assert hook._hard_stop_notice() is None  # a notification turn: no recall was due
+    monkeypatch.setattr(hook, "_TURN_SKIPPED", False)
 
     monkeypatch.setattr(hook, "_FLUSHED", True)
     assert hook._hard_stop_notice() is None  # output already final
@@ -995,3 +1000,197 @@ async def test_a_timed_out_run_books_its_closing_flush_before_finish(
     assert names[-3:] == ["server", "flush", "finish"]
     assert line["timed_out"] is True
     assert line["deadline_hit"] is True
+
+
+# ── A task notification skips recall (recall-trigger plan, 2026-12-25) ───────
+
+_NOTE = "<task-notification><task-id>abc</task-id><status>completed</status></task-notification>"
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_turn_that_runs_late_owes_no_notice(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The budget runs out before the skip gate: nothing was going to be recalled,
+    so "recall may be missing" would be false."""
+    writer = _RecordingWriter()
+    _quiet_run_body(monkeypatch, tmp_path, writer)
+    monkeypatch.setattr(hook, "_RECALL_ON_NOTIFICATIONS", False)
+
+    def _slow_heartbeat(*_a, **_k) -> float:
+        time.sleep(0.2)
+        return 0.0
+
+    monkeypatch.setattr(hook, "_heartbeat_write", _slow_heartbeat)
+    age = hook._RUN_DEADLINE_S - 0.05
+    await hook._run(_NOTE, session_id="late-note", process_age_s=age)
+    assert not [line for line in writer.lines if line[1] == "final"]
+
+    # Control: the same late run on a typed prompt still owes the notice.
+    writer.lines.clear()
+    await hook._run("why did recall stall", session_id="late-typed", process_age_s=age)
+    assert writer.lines == [(hook._out_of_time_notice(age), "final")]
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_turn_calls_nothing_and_records_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    writer = _RecordingWriter()
+    _quiet_run_body(monkeypatch, tmp_path, writer)
+    monkeypatch.setattr(hook, "_RECALL_ON_NOTIFICATIONS", False)
+    called: list[str] = []
+
+    async def _server(*_a, **_k):
+        called.append("server")
+        return None, "down"
+
+    monkeypatch.setattr(hook, "_call_server", _server)
+    monkeypatch.setattr(hook, "_search_fts5", lambda *_a, **_k: called.append("fts5") or [])
+    monkeypatch.setattr(hook, "_record_detail", lambda *_a, **_k: called.append("metrics"))
+    monkeypatch.setattr(hook, "_record_activity", lambda *_a, **_k: called.append("activity"))
+    await hook._run(_NOTE, session_id="note")
+    assert called == []
+    assert writer.lines == []
+
+    # With the setting on, the same turn recalls, and says what kind it was.
+    monkeypatch.setattr(hook, "_RECALL_ON_NOTIFICATIONS", True)
+    seen: dict = {}
+
+    async def _server_kw(*_a, **kw):
+        seen.update(kw)
+        return None, "down"
+
+    monkeypatch.setattr(hook, "_call_server", _server_kw)
+    await hook._run(_NOTE, session_id="note-on")
+    assert seen == {"trigger": "task_notification"}
+
+
+@pytest.mark.asyncio
+async def test_peer_label_shares_the_first_recall_emit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Joined to the first line, the label lands or is cut WITH the recall it
+    describes; as its own emit it could land alone after a cut."""
+    writer = _RecordingWriter()
+    writer.closed = False  # type: ignore[attr-defined]
+    _quiet_run_body(monkeypatch, tmp_path, writer)
+    emitted: list[str] = []
+    real_emit = hook._emit_tracked
+
+    def _spy(out, text, block):  # type: ignore[no-untyped-def]
+        emitted.append(text)
+        return real_emit(out, text, block)
+
+    monkeypatch.setattr(hook, "_emit_tracked", _spy)
+
+    async def _ok_server(*_a, **_k):
+        lines = ["[Memory | id:abc] first", "[Memory | id:def] second"]
+        return {"lines": lines, "results": [{"memory_id": "abc"}, {"memory_id": "def"}]}, None
+
+    monkeypatch.setattr(hook, "_call_server", _ok_server)
+    peer = '<cross-session-message from-name="b-7">recall reranker</cross-session-message>'
+    await hook._run(peer, session_id="peer-label")
+    assert len(emitted) == 2
+    assert emitted[0] == hook._peer_label(peer) + "\n[Memory | id:abc] first"
+    assert emitted[1] == "[Memory | id:def] second"
+
+
+_PEER = '<cross-session-message from-name="b-7">recall reranker</cross-session-message>'
+
+
+@pytest.mark.asyncio
+async def test_no_label_when_the_reply_recalled_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A reply whose only line is the partial-results notice has nothing to label."""
+    writer = _RecordingWriter()
+    writer.closed = False  # type: ignore[attr-defined]
+    _quiet_run_body(monkeypatch, tmp_path, writer)
+
+    async def _notice_only(*_a, **_k):
+        notice = "[Recall partial — skipped: semantic search (ran out of time)]"
+        return {"lines": [notice], "results": []}, None
+
+    monkeypatch.setattr(hook, "_call_server", _notice_only)
+    await hook._run(_PEER, session_id="peer-empty")
+    assert writer.lines, "the notice itself is still printed"
+    assert not any("Recall below" in text for text, _ in writer.lines)
+
+
+@pytest.mark.asyncio
+async def test_no_label_reaches_a_closed_writer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """After a cut the writer is closed: nothing, label included, is written."""
+    writer = _RecordingWriter()
+    writer.closed = True  # type: ignore[attr-defined]
+    _quiet_run_body(monkeypatch, tmp_path, writer)
+
+    async def _ok(*_a, **_k):
+        return {"lines": ["[Memory | id:abc] first"], "results": [{"memory_id": "abc"}]}, None
+
+    monkeypatch.setattr(hook, "_call_server", _ok)
+    await hook._run(_PEER, session_id="peer-closed")
+    assert not any("Recall below" in text for text, _ in writer.lines)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "kind"),
+    [
+        ("why did recall stall", "human"),
+        (_PEER, "peer_message"),
+        ("<system-reminder>recall reranker</system-reminder>", "harness"),
+        ("Here is a note offered by a side agent:\n\nrecall reranker", "side_agent_note"),
+        ("Your claude.ai usage limit has reset. recall reranker", "auto_continuation"),
+        (_NOTE, "task_notification"),
+    ],
+)
+async def test_the_request_names_the_turn_kind(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prompt: str, kind: str
+) -> None:
+    writer = _RecordingWriter()
+    _quiet_run_body(monkeypatch, tmp_path, writer)
+    monkeypatch.setattr(hook, "_RECALL_ON_NOTIFICATIONS", True)
+    monkeypatch.setattr(hook, "_search_fts5", lambda *_a, **_k: [])
+    seen: list[str] = []
+
+    async def _server(*_a, **kw):
+        seen.append(kw["trigger"])
+        return None, "down"
+
+    monkeypatch.setattr(hook, "_call_server", _server)
+    await hook._run(prompt, session_id=f"kind-{kind}")
+    assert seen == [kind]
+
+
+def test_main_resets_the_skip_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stale True from an earlier run in the same process would silence the
+    hard stop's notice for the next one."""
+    import io
+
+    monkeypatch.setattr(hook, "_TURN_SKIPPED", True)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    hook.main()
+    assert hook._TURN_SKIPPED is False
+
+
+@pytest.mark.asyncio
+async def test_a_procedure_only_reply_is_labelled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The server surfaces a procedure whenever it embedded the prompt, with or
+    without memory results; that line was fired by the peer's message too."""
+    writer = _RecordingWriter()
+    writer.closed = False  # type: ignore[attr-defined]
+    _quiet_run_body(monkeypatch, tmp_path, writer)
+
+    async def _procedure_only(*_a, **_k):
+        line = "[Procedure | id:abc] a learned procedure"
+        return {"lines": [line], "results": [], "procedure": {"id": "abc"}}, None
+
+    monkeypatch.setattr(hook, "_call_server", _procedure_only)
+    await hook._run(_PEER, session_id="peer-proc")
+    labelled = [text for text, _ in writer.lines if "Recall below" in text]
+    assert labelled == [hook._peer_label(_PEER) + "\n[Procedure | id:abc] a learned procedure"]

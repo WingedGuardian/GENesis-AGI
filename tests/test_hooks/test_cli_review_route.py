@@ -421,6 +421,32 @@ def test_a_file_owned_by_someone_else_is_refused(monkeypatch):
     assert evidence is None and "is not owned by this user" in why
 
 
+#: The old parent's tip in a stacked-PR retarget: an ancestor of the head that the
+#: new base (main) does not contain, because the parent closed unmerged or was
+#: squash-merged.
+PARENT_TIP = "2222222222222222222222222222222222222222"
+
+
+def test_a_review_of_the_old_parent_stops_standing_in_after_a_retarget(monkeypatch):
+    """A stacked PR's CLI review is scoped from its parent's tip. Retargeted to main,
+    GitHub lists the parent's commits as the PR's own (MEASURED 2026-12-15 on a PR
+    retargeted after its parent closed: the parent's head was in its commit list),
+    so the same file is refused: it never reviewed the diff against main. Pins that
+    the own-commit check is what closes the retarget case for '# cli-review'; #5746
+    closes it for Codex and substitute reviews by time instead."""
+    _write_evidence(_report_text(scope=f"Scope: full diff {PARENT_TIP[:12]}..{HEAD[:12]}"))
+    stacked = [{"sha": OTHER, "parents": 1, "message": MESSAGES[0]},
+               {"sha": HEAD, "parents": 1, "message": MESSAGES[1]}]
+    monkeypatch.setenv("_TEST_GH_PR_COMMITS", "\n".join(json.dumps(r) for r in stacked))
+    evidence, why = _mod._cli_review_evidence("5", HEAD, "o/r")
+    assert evidence is not None, why  # the control: on the parent, the file stands in
+    retargeted = [{"sha": PARENT_TIP, "parents": 1, "message": "feat: parent\n"}, *stacked]
+    monkeypatch.setenv("_TEST_GH_PR_COMMITS", "\n".join(json.dumps(r) for r in retargeted))
+    evidence, why = _mod._cli_review_evidence("5", HEAD, "o/r")
+    assert evidence is None
+    assert f"the Scope base {PARENT_TIP[:12]} is one of the PR's own commits" in why
+
+
 def test_an_unreadable_commit_list_blocks(monkeypatch, capsys):
     _write_evidence()
     monkeypatch.setattr(_mod, "_pr_commit_list", lambda n, repo=None: (None, "gh error"))

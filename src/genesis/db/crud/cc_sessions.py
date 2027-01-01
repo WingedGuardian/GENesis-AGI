@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from datetime import UTC, datetime
@@ -116,11 +117,22 @@ async def get_active_foreground(
 #: How a session ENDED. ``unreported`` = it exited cleanly and nothing said
 #: whether it did its job; ``parked`` = stopped for a rate limit, resumed later.
 OUTCOMES = frozenset(
-    {"finished", "blocked", "failed", "partial", "unreported", "expired", "parked"}
+    {
+        "finished",
+        "blocked",
+        "failed",
+        "partial",
+        "unreported",
+        "expired",
+        "parked",
+        "refused",
+    }
 )
 #: The outcome a terminal status implies when the writer judged nothing, so a
 #: terminal row can never be left unjudged by a writer that forgot the field.
 _DEFAULT_OUTCOME = {"completed": "unreported", "failed": "failed", "expired": "expired"}
+#: Every status in which a session has ended.
+TERMINAL_STATUSES = frozenset(_DEFAULT_OUTCOME)
 
 
 async def update_status(
@@ -172,7 +184,7 @@ async def update_status(
         outcome_reason = outcome_reason or f"invalid_outcome:{outcome}"
         outcome = None
     guard = " AND status = 'active'" if only_if_active else ""
-    if status in ("completed", "failed", "expired"):
+    if status in TERMINAL_STATUSES:
         cursor = await db.execute(
             "UPDATE cc_sessions SET status = ?, completed_at = ?, outcome = ?,"
             " outcome_reason = ? WHERE id = ?" + guard,
@@ -364,8 +376,9 @@ async def query_active(db: aiosqlite.Connection) -> list[dict]:
 
 #: Outcomes that mean a background session STOPPED without doing its job.
 #: ``parked`` resumes on its own and ``unreported`` is a clean exit with no
-#: verdict, so neither is a stop.
-STOP_OUTCOMES = ("failed", "partial", "blocked", "expired")
+#: verdict, so neither is a stop. ``refused`` is one: the model declined the
+#: ask and its refusal text is not a deliverable.
+STOP_OUTCOMES = ("failed", "partial", "blocked", "expired", "refused")
 
 
 async def list_unpaged_stops(
@@ -655,17 +668,74 @@ async def set_turn_totals(
     db: aiosqlite.Connection,
     id: str,
     *,
-    cost_usd: float,
+    cost_usd: float | None,
     input_tokens: int,
     output_tokens: int,
 ) -> bool:
-    """Write absolute totals, so a retried finalization never counts twice."""
-    cursor = await db.execute(
-        "UPDATE cc_sessions SET cost_usd = ?, input_tokens = ?, output_tokens = ? WHERE id = ?",
-        (cost_usd, input_tokens, output_tokens, id),
-    )
+    """Write absolute totals, so a retried finalization never counts twice.
+
+    ``cost_usd=None`` leaves the cost column as it is: a cancelled run never got
+    the result event that reports cost, so its cost is unknown, not zero.
+    """
+    if cost_usd is None:
+        cursor = await db.execute(
+            "UPDATE cc_sessions SET input_tokens = ?, output_tokens = ? WHERE id = ?",
+            (input_tokens, output_tokens, id),
+        )
+    else:
+        cursor = await db.execute(
+            "UPDATE cc_sessions SET cost_usd = ?, input_tokens = ?, output_tokens = ? WHERE id = ?",
+            (cost_usd, input_tokens, output_tokens, id),
+        )
     await db.commit()
     return cursor.rowcount > 0
+
+
+async def record_launch(
+    db: aiosqlite.Connection,
+    id: str,
+    *,
+    cc_session_id: str,
+    meta_patch: dict,
+) -> bool:
+    """Record a running session's CC id on the column and in metadata, in one
+    transaction (#5933, D7).
+
+    ``BEGIN IMMEDIATE`` comes first, so a caller that cancels this while it waits
+    for the write lock cancels it before any change: MEASURED on aiosqlite, a
+    write cancelled while blocked there never ran its UPDATE, and the connection's
+    close rolled the transaction back. Use an owned connection (it runs beside the
+    runtime connection's own writes).
+    """
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        cursor = await db.execute("SELECT metadata FROM cc_sessions WHERE id = ?", (id,))
+        row = await cursor.fetchone()
+        if row is None:
+            await db.rollback()
+            return False
+        existing: dict | None = {}
+        if row[0]:
+            existing = None
+            with contextlib.suppress(json.JSONDecodeError, TypeError):
+                loaded = json.loads(row[0])
+                if isinstance(loaded, dict):
+                    existing = loaded
+        if existing is None:
+            # Metadata it cannot read is left whole; finalize records the id.
+            await db.rollback()
+            return False
+        existing.update(meta_patch)
+        await db.execute(
+            "UPDATE cc_sessions SET metadata = ?, cc_session_id = ? WHERE id = ?",
+            (json.dumps(existing), cc_session_id, id),
+        )
+        await db.commit()
+        return True
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await db.rollback()
+        raise
 
 
 async def _per_model_effort(db: aiosqlite.Connection, id: str, model: str) -> str | None:

@@ -4,8 +4,9 @@
 a pinned provider and publishes immutable settings; `status` diagnoses settings
 and native service state. The ordinary install/bootstrap loops render disabled
 query service/client slice templates on every install and do not automatically
-install, upgrade or version-probe a PATH Codebase binary. Registration always
-uses the managed launcher, including when no PATH provider exists. The existing
+install, upgrade or version-probe a PATH Codebase binary. They leave the
+managed backend separate from client startup. Use the managed launcher
+`.claude/mcp/run-codebase-memory` for an explicit investigation. The existing
 index queue now uses managed admission and the contained native worker described
 under "Queued indexing" below.
 Staging and rendering alone do not make Codebase available.
@@ -19,6 +20,34 @@ lets bootstrap back up and replace that link; `--take-templates` keeps masks.
 Install always keeps existing links. Directories and FIFOs at these two
 destinations remain errors. Use the configured disablement sentinel for the
 runtime off-switch; masking may refuse when a local regular unit already exists.
+
+## Retire legacy graph clients
+
+Fresh installations omit Codebase Memory and GitNexus from Claude startup.
+Repeated setup removes the formerly template-owned `codebase-memory-mcp`
+entry from the checkout's `.mcp.json` with the normal deploy backup. Codex's
+project GitNexus profile is disabled. No graph binary or database is deleted.
+
+Account and project-local overrides can still launch clients. The installer
+checks `~/.claude.json` for Claude user and project-local entries and warns
+about them even when `claude` is missing from the installer's `PATH`.
+Bootstrap includes those warnings in the update summary. Operators migrating
+an existing account should back up its configuration privately, then review
+each scope.
+
+1. Check `~/.claude.json` for both user and per-project `mcpServers`. Remove
+   stale `gitnexus` and `codebase-memory-mcp` entries, including direct
+   commands and proxy wrappers. Inspect other projects' `.mcp.json` files too.
+2. Inspect user, project and local Claude settings. Remove legacy GitNexus
+   search augmentation and Codebase reminder and discovery hooks. Preserve
+   unrelated hook commands in mixed groups.
+3. Disable the same servers in Codex user and trusted project configurations.
+   Restart clients in fresh sessions and verify no graph tools connect or
+   reader processes start, including after another bootstrap.
+4. Keep the managed Codebase service and its index in place. For rollback,
+   restore only the selected, reviewed settings from backup and reconnect.
+   Use the [pinned GitNexus launcher](codex-gitnexus.md) and the managed
+   Codebase launcher. A raw binary can bypass managed resource controls.
 
 ## If you see the 'registered but unconfigured' alert
 
@@ -407,6 +436,22 @@ Failed staging is not an exemption from whole-install uninstall. Existing
 documented deletion roots can still contain it. State outside those roots is
 not automatically deleted merely because a settings file names it.
 
+### Indexing runner filesystem sandbox notice
+
+Install, bootstrap, and update warn that the indexing runner's filesystem
+sandbox may be ineffective if systemd logged a user namespace setup failure.
+The check uses the observed `genesis-code-intel.service` invocation in this
+boot. Run the same diagnostic from the deployed checkout.
+
+```bash
+.venv/bin/python -m genesis.infra_profile.codebase_mcp --repo "$PWD"
+```
+
+With `ProtectSystem=strict` and no usable invocation ID, the installer reports
+that the sandbox is unverified. Rerun the diagnostic after the next timer tick.
+Verify filesystem protection with a disposable write probe under the same unit
+settings.
+
 ## Whole-install removal
 
 Run the ordinary `scripts/uninstall.sh` entry point. Real container cleanup
@@ -486,6 +531,31 @@ perform the native binary hash/launch acceptance used by the installed query
 runtime. Current-install tests are not a separate Python 3.10 runtime qualification.
 
 ## Queued indexing
+
+### GitNexus retirement and rollback
+
+Installation, Claude setup, post-commit, code-only deploys that advance
+the checkout and last-resort cache reclaim request only Codebase Memory.
+The surplus scheduler no longer requests GitNexus reindexes. The hourly
+and startup marker cleanup remains available for older installations and
+does not invoke GitNexus. Last-resort cache reclaim preserves the GitNexus
+database because the runner no longer rebuilds it automatically.
+
+The runner reconciles previous executions and validates the entire queue
+before skipping pending GitNexus legs. A mixed request can still run its
+Codebase leg. Pending GitNexus work stays visible in `list-legs`, with no
+new attempt, completion or provider-held alert from the skip. An already
+running worker can finish. Inspect `status-recovery` before rollback.
+
+For supervised rollback, the exact setting `GENESIS_GITNEXUS_INDEXING=1`
+in the runner environment permits claiming **all** eligible retained
+GitNexus requests during that run. Review the backlog and provider pin
+first. The setting does not enqueue work, lift safety holds, bypass
+resource checks or change client startup. Leave it unset in normal
+operation. Older deployed runner versions lack this filter, so stop the
+timer before reverting to one and review retained requests before resuming.
+
+### Queue protocol
 
 Schema 3 stores Codebase and GitNexus requests as separate provider legs in the
 existing SQLite queue. A `both` enqueue creates both legs in one transaction.
@@ -967,7 +1037,7 @@ removal; replaced or unreadable visible ancestors cannot.
 The queued observer reports an intent callback's `RuntimeError` as refusal
 before child creation, preserving its type/message in the caller's private
 diagnostics. Errors elsewhere retain their existing behavior. Producers must
-independently bind the actual owner identity and inherited slice, use the
+independently bind the actual owner identity and selected slice, use the
 accepted executable descriptor for the invocation, and close their creation and
 migration paths before cleanup. Descriptor transport alone is not executable
 acceptance; the queue lock does not prevent arbitrary external cgroup migration.
@@ -1196,10 +1266,10 @@ To change any of them for typed runs, set it on the runner unit (a drop-in under
 `~/.config/systemd/user/genesis-code-intel.service.d/`, then
 `systemctl --user daemon-reload`), not in the calling shell. A grant issued
 before such a change refuses acceptance afterwards, as any other changed input
-does. The Codebase `inherit` route still takes its slice from the calling
-process's control group (#5507), and the calling process's `GENESIS_HOME` still
-selects which queue and lock files it uses; neither enters the native
-environment.
+does. The Codebase `inherit` route takes its slice from the runner unit's
+`Slice=`, read in the same service read as these switches (#5507). The calling
+process's `GENESIS_HOME` still selects which queue and lock files it uses; it
+does not enter the native environment.
 
 The private reporter role checks the complete runtime source, provider
 pin, effective policy and environment recipe. It consumes a bounded atomic
@@ -1239,10 +1309,13 @@ The captured runner exposes a private initial-owner endpoint for both providers.
 validates the inherited canonical runner lock, takes the existing repository
 flock itself, and commits its actual process identity before creating workload
 children. Only the first acknowledged reservation releases its sealed runtime.
-For inherited routing, the original boot/PID/start snapshot brackets the actual
-owner-slice lookup and remains bound through the reservation checks. It does
-not exclude arbitrary external cgroup migration; the child and reporter still
-independently verify their original parent, route and scope before preparation.
+For the typed Codebase `inherit` route, the installed indexing runner service
+supplies the slice. Grant, claim, accept, and timer policy read that service
+property in the same service read as the runner's switches, and launch
+explicitly targets the reserved slice. The
+boot/PID/start identity remains bound through reservation. The child and
+reporter independently verify their original parent, route and scope before
+preparation.
 The owner installs its monitor and output handling, samples the original scope,
 then checks both children again before sending the one startup ACK. A manager
 read cannot turn an earlier alive check into permission for a dead monitor.
@@ -1497,8 +1570,10 @@ with `--provider gitnexus`. The reference must be nonempty, NUL-free and at most
 
 Acceptance rechecks the spent grant, original source, run mode and attempt debt,
 clean terminal/control/cleanup witnesses, current policy and current captured
-source. CBM configuration and executable observations remain inside the shared
-lifecycle lease; the observer becomes unusable when that lease closes. GitNexus
+source. If the configured runner slice changes, use a fresh supervised grant
+bound to the new policy. CBM configuration and executable observations remain
+inside the shared lifecycle lease. The observer becomes unusable when that
+lease closes. GitNexus
 reobserves its selected bytes and environment without acquiring a CBM lease.
 All original physical/control obligations are checked separately before the
 final evidence cutoff. No live collector runs after that cutoff.
@@ -1525,6 +1600,17 @@ Physical/control exclusion remains independent of provider coverage. This
 operation does not lift disablement or make automatic readiness positive.
 
 ### Pinned GitNexus typed adapter
+
+This adapter remains for supervised rollback and recovery.
+
+After the GitNexus native process exits successfully and the reporter records
+the terminal outcome, the reporter compares the worker cgroup's peak memory
+with its verified cap. A peak at or above 85%
+writes one warning to the indexing runner log
+(`~/.genesis/code-intelligence-runner.log` for timer runs). It includes the
+peak, cap, remaining bytes and invocation ID. A missing or invalid reading
+logs that headroom is unavailable. Queue settlement uses the recorded terminal
+outcome.
 
 Before reservation, selection reads metadata only: the selected Node inode and
 one packaged GitNexus entry must be identifiable without running Node, npm or

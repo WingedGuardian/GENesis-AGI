@@ -390,3 +390,51 @@ class TestModelOverride:
             model_override=CCModel.OPUS,
         )
         assert invoker.run.call_args[0][0].model == CCModel.OPUS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("helper", ["workaround", "research"])
+@pytest.mark.parametrize(
+    ("text", "is_error", "kept"),
+    [
+        ('{"status": "blocked", "blocker_description": "which branch?"}', False, True),
+        ('{"status": "completed", "result": "done"}', False, True),
+        # A model-reported failure is a block too (owner ruling 2026-11-05).
+        ('{"status": "failed", "result": "no"}', False, True),
+        ("session crashed", True, False),
+    ],
+)
+async def test_a_recovery_retry_that_blocks_is_returned_not_dropped(
+    monkeypatch, helper, text, is_error, kept
+):
+    """A workaround or research retry that ends blocked comes back to the
+    engine (which stops there) instead of being thrown away; only a retry whose
+    session failed outright is dropped so the next recovery layer runs."""
+    monkeypatch.setattr("genesis.db.crud.task_steps.update_step", AsyncMock())
+    invoker = AsyncMock()
+    invoker.run = AsyncMock(return_value=MagicMock(
+        is_error=is_error, text=text, cost_usd=0.0, session_id="s", model_used="sonnet",
+        final_status=None, error_message="session crashed",
+    ))
+    found = MagicMock(found=True, approach="another way")
+    if helper == "workaround":
+        searcher = AsyncMock()
+        searcher.search = AsyncMock(return_value=found)
+        sd = StepDispatcher(
+            db=AsyncMock(), invoker=invoker,
+            autonomous_dispatcher=None, workaround_searcher=searcher,
+        )
+        retry = await sd.try_workaround(
+            "t-1", _make_step(step_type="code"), MagicMock(result="failed"), [],
+        )
+    else:
+        searcher = AsyncMock()
+        searcher.research = AsyncMock(return_value=found)
+        sd = StepDispatcher(
+            db=AsyncMock(), invoker=invoker,
+            autonomous_dispatcher=None, research_searcher=searcher,
+        )
+        retry, _ = await sd.try_research(
+            "t-1", _make_step(step_type="code"), MagicMock(result="failed"), [],
+        )
+    assert (retry is not None) is kept

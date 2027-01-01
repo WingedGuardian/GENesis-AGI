@@ -9,6 +9,7 @@ import logging
 import aiosqlite
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
+from genesis.content.drafter import clean_header
 from genesis.env import user_timezone
 from genesis.outreach.config import OutreachConfig
 from genesis.outreach.engagement import EngagementTracker
@@ -22,7 +23,7 @@ from genesis.outreach.types import (
     DISCORD_CHANNELS as _DISCORD_CHANNELS,
 )
 from genesis.outreach.types import (
-    OWNER_RELAY_ALERT_SUBJECT,
+    OWNER_ALERT_SUBJECTS,
     OutreachCategory,
     OutreachRequest,
     OutreachStatus,
@@ -65,6 +66,11 @@ class OutreachScheduler:
         # Critical observation dedup — prevents re-alerting if mark_surfaced
         # fails after successful delivery. Entries expire after 30 minutes.
         self._critical_obs_sent: dict[str, float] = {}  # obs_id → monotonic time
+        # Pages this process delivered whose surfaced mark is not yet committed
+        # in the database. Unlike the window above it does not expire: only the
+        # mark ends it, so a delivered page is never sent twice by one process.
+        # See _remark_delivered_critical_obs.
+        self._critical_obs_delivered: set[str] = set()
         # Cache of last successful critical observation fetch — used as
         # fallback when the DB query fails (e.g., lock contention).
         self._cached_critical_obs: list[dict] = []
@@ -451,6 +457,13 @@ class OutreachScheduler:
                     logger.warning("Critical obs DB query failed — no usable cache")
                     observations = []
 
+            # Taken before the repair, which forgets an id once it reads the
+            # mark as committed: this run's listing was read before that, so a
+            # row in it that this process already delivered is still not sent.
+            delivered = set(self._critical_obs_delivered)
+            if db_ok:
+                await self._remark_delivered_critical_obs()
+
             if not observations:
                 await self._record_job_result("critical_observations")
                 return
@@ -465,7 +478,11 @@ class OutreachScheduler:
             self._critical_obs_sent = {
                 k: v for k, v in self._critical_obs_sent.items() if (now_mono - v) < dedup_window
             }
-            observations = [obs for obs in observations if obs["id"] not in self._critical_obs_sent]
+            observations = [
+                obs for obs in observations
+                if obs["id"] not in self._critical_obs_sent
+                and obs["id"] not in delivered
+            ]
             if not observations:
                 await self._record_job_result("critical_observations")
                 return
@@ -511,6 +528,10 @@ class OutreachScheduler:
             from genesis.outreach.types import OutreachStatus
 
             ids = [obs["id"] for obs in observations]
+            if result.status == OutreachStatus.DELIVERED:
+                # Remembered until the mark is seen in the database, whether or
+                # not the mark below is attempted or persists.
+                self._critical_obs_delivered.update(ids)
             if result.status == OutreachStatus.DELIVERED and db_ok:
                 try:
                     now = datetime.now(UTC).isoformat()
@@ -530,6 +551,53 @@ class OutreachScheduler:
         except Exception as exc:
             logger.exception("Critical observations outreach job failed")
             await self._record_job_result("critical_observations", error=str(exc), exc=exc)
+
+    async def _remark_delivered_critical_obs(self) -> None:
+        """Mark again the pages this process delivered whose mark did not persist.
+
+        ``mark_surfaced`` can return normally and still lose its UPDATE: the
+        runtime's connection is shared, and another coroutine's ROLLBACK
+        between that UPDATE and its COMMIT discards it (#4511). The row would
+        then be paged again once the 30-minute window expired. The delivered
+        ids are looked up by id, resolved or not, so a row dismissed before
+        the repair ran is still marked: a writer's ``resume_period`` then reads
+        it as paged and does not reopen it to page again. An id is forgotten
+        only once its mark is committed (or its row is gone).
+
+        Not covered: a restart before the mark lands. The delivered set is in
+        memory, so the next process pages such a row once more.
+        """
+        if not self._critical_obs_delivered:
+            return
+        from datetime import UTC, datetime
+
+        from genesis.db.crud import observations as obs_crud
+
+        try:
+            lost = await obs_crud.unsurfaced_among(self._db, sorted(self._critical_obs_delivered))
+        except Exception:
+            logger.warning("Could not check the surfaced mark of delivered critical obs", exc_info=True)
+            return
+        forgotten = self._critical_obs_delivered.difference(lost)
+        self._critical_obs_delivered = set(lost)
+        if forgotten:
+            # The cached listing can be older than the mark just read: an id now
+            # known to be marked must not page from it when a later query fails.
+            self._cached_critical_obs = [
+                obs for obs in self._cached_critical_obs if obs["id"] not in forgotten
+            ]
+        if not lost:
+            return
+        try:
+            await obs_crud.mark_surfaced(self._db, lost, datetime.now(UTC).isoformat())
+            logger.warning(
+                "Critical observations: %d delivered page(s) had no surfaced mark in the "
+                "database (lost, or never written while the database was unavailable); "
+                "marked again",
+                len(lost),
+            )
+        except Exception:
+            logger.warning("Failed to re-mark delivered critical obs as surfaced", exc_info=True)
 
     async def _stopped_sessions_job(self) -> None:
         """Page the owner once about background sessions that stopped.
@@ -794,11 +862,15 @@ class OutreachScheduler:
                     # real v3.0b18 announcement, caught before it drained.
                     raw_channel = row.get("channel", "telegram")
                     message = row["message"]
-                    relay_alert = (
+                    # A relay alert and the disk notice go to the owner only,
+                    # on whichever owner channel can deliver here.
+                    # Normalized as the pipeline does before its email-gate
+                    # exemption, so the two agree on what an owner alert is.
+                    owner_alert = (
                         cat == OutreachCategory.ALERT
-                        and row.get("email_subject") == OWNER_RELAY_ALERT_SUBJECT
+                        and clean_header(row.get("email_subject") or "") in OWNER_ALERT_SUBJECTS
                     )
-                    if relay_alert:
+                    if owner_alert:
                         raw_channel, message = self._relay_alert_route(raw_channel, message, row)
                     is_discord_subchannel = raw_channel in _DISCORD_CHANNELS
                     channel = "discord" if is_discord_subchannel else raw_channel
@@ -826,8 +898,8 @@ class OutreachScheduler:
                         # the LLM drafter must never re-word a stored message.
                         verbatim=True,
                     )
-                    if relay_alert:
-                        # A relay alert's queue row is its one retry owner: no
+                    if owner_alert:
+                        # An owner alert's queue row is its one retry owner: no
                         # second copy in the deferred-work queue.
                         req = dataclasses.replace(req, defer_retry=False)
                     if channel == "agent":
@@ -902,9 +974,10 @@ class OutreachScheduler:
             await self._record_job_result("drain_pending", error=str(exc), exc=exc)
 
     def _relay_alert_route(self, channel: str, message: str, row: dict) -> tuple[str, str]:
-        """The channel a relay alert goes out on, with its message re-encoded.
+        """The channel an owner alert (a relay alert or the disk notice) goes out on,
+        with its message re-encoded.
 
-        A relay alert must reach the owner, and only the owner: it goes by
+        An owner alert must reach the owner, and only the owner: it goes by
         Telegram or email. When the channel it was queued for is neither, or has no
         adapter or recipient here, it goes by the first configured of the two. It was queued escaped for HTML
         except on email, so a move to or from email re-encodes it.
@@ -915,7 +988,7 @@ class OutreachScheduler:
         target = next((c for c in _RELAY_ALERT_CHANNELS if c != channel and configured(c)), None)
         if target is None:
             logger.error(
-                "Relay alert %s has no configured owner channel (queued for %s): it "
+                "Owner alert %s has no configured owner channel (queued for %s): it "
                 "cannot reach the owner on this install",
                 row.get("id") or f"rowid:{row.get('rowid')}",
                 channel,
@@ -932,7 +1005,7 @@ class OutreachScheduler:
         elif channel == "email" and target != "email":
             message = html.escape(message, quote=False)
         logger.warning(
-            "Relay alert %s rerouted from %s (not an available owner channel) to %s",
+            "Owner alert %s rerouted from %s (not an available owner channel) to %s",
             row.get("id") or f"rowid:{row.get('rowid')}",
             channel,
             target,

@@ -1,0 +1,1 @@
+- **Recall health shows how many measured cases were hits.** A slow search gets one retry. Unmeasured cases no longer erase other results or count as misses. If half or more of the searches fail, health stays unknown and job monitoring records a failure.

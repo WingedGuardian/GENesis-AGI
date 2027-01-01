@@ -54,9 +54,14 @@ def _configure(root, url, allowed, *, required=True):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / name, target)
         hashes[name] = hashlib.sha256(target.read_bytes()).hexdigest()
+    # Explicitly opt the copied project into the otherwise disabled profile.
+    config = root / "workspace/.codex/config.toml"
+    profile = "[mcp_servers.gitnexus]\nenabled = false"
+    assert profile in config.read_text()
+    text = config.read_text().replace(profile, "[mcp_servers.gitnexus]\nenabled = true")
     if not allowed:
-        config = root / "workspace/.codex/config.toml"
-        config.write_text(config.read_text().replace('  "list_repos",\n', ""))
+        text = text.replace('  "list_repos",\n', "")
+    config.write_text(text)
     fixture_hashes = {
         name: hashlib.sha256((root / "workspace" / name).read_bytes()).hexdigest()
         for name in SOURCES

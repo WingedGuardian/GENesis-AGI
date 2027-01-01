@@ -65,6 +65,25 @@ def _reviews_jsonl(*commit_ids, login="chatgpt-codex-connector[bot]"):
     return "\n".join(json.dumps({"login": login, "commit_id": cid}) for cid in commit_ids)
 
 
+EARLIER = "e" * 40  # a commit between STALE and HEAD, Codex's clean verdict's
+BEFORE_VERDICT = "2026-09-29T00:00:00Z"  # before SPOKE, the clean verdict's time
+
+
+def _seed_clean_earlier(monkeypatch, *, verdict=EARLIER, head=HEAD):
+    """#5028b-2: Codex reviewed STALE (a review object, submitted before the
+    verdict), then its summary said `completed`, no findings, on ``verdict``, an
+    earlier commit of the PR than ``head``. Under `# stale-review-override` that
+    verdict stands in for a current review. Returns the reviews seam value."""
+    monkeypatch.setenv("_TEST_GH_CODEX_SIGNAL", _signal(_state_node(verdict)))
+    monkeypatch.setenv(
+        "_TEST_GH_PR_COMMITS",
+        "\n".join(json.dumps({"sha": s, "parents": 1}) for s in (STALE, verdict, head)),
+    )
+    return json.dumps(
+        {"login": "chatgpt-codex-connector[bot]", "commit_id": STALE, "submitted_at": BEFORE_VERDICT}
+    )
+
+
 def _scheduled_marker(head=HEAD, *, login="owner", author_association="OWNER"):
     """_TEST_GH_SCHEDULED_COMMENTS shape — one OWNER-authored row carrying a marker for
     EVERY required kind (code-review + leaks) naming ``head``, so the scheduled gate is
@@ -127,11 +146,14 @@ class TestFreshnessGate:
         block, _, _head = _mod._check_codex_reviewed_head("1")
         assert block is True
 
-    def test_force_override_bypasses(self, monkeypatch):
+    def test_force_override_no_longer_bypasses_without_a_clean_verdict(self, monkeypatch):
+        """#5028b-2: with no review and no clean Codex verdict, the override is refused."""
         monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
-        monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", "")  # would otherwise block
-        block, _, _head = _mod._check_codex_reviewed_head("1", force=True)
-        assert block is False
+        monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", "")
+        monkeypatch.setenv("_TEST_GH_CODEX_SIGNAL", _signal())
+        block, msg, _head = _mod._check_codex_reviewed_head("1", force=True)
+        assert block is True
+        assert "'# stale-review-override' did not stand in: Codex has posted no verdict" in msg
 
     def test_head_unresolvable_fails_closed(self, monkeypatch):
         # Enforcement gate: an unreadable head is treated as unverifiable → BLOCK
@@ -148,15 +170,15 @@ class TestFreshnessGate:
         block, _, head = _mod._check_codex_reviewed_head("1")
         assert block is False and head == HEAD
 
-    def test_force_returns_no_verified_head(self, monkeypatch):
-        # Forced (# stale-review-override) on a NON-hook PR skips verification → no
-        # head to bind → the match-head requirement disengages too. (The benign
-        # non-hook default from _hermetic_pr_files makes the hook-surface evidence
-        # gate a no-op, so the force path returns allowed + unbound.)
+    def test_force_returns_the_verified_head(self, monkeypatch):
+        # #5028b-2: forced (# stale-review-override) on a NON-hook PR still runs the
+        # freshness check; Codex current at the head passes and the head is returned
+        # so the merge is bound to it. (The benign non-hook default from
+        # _hermetic_pr_files makes the hook-surface evidence gate a no-op.)
         monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
         monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", _reviews_jsonl(HEAD))
         block, _, head = _mod._check_codex_reviewed_head("1", force=True)
-        assert block is False and head is None
+        assert block is False and head == HEAD
 
     def test_force_hook_surface_fresh_review_still_demands_evidence(self, monkeypatch, tmp_path):
         # SECURITY LOCK — Codex #9 dispositioned FALSE-POSITIVE (2026-08-26). A fresh
@@ -1215,13 +1237,29 @@ class TestMainLevelIntegration:
         assert rc == 2  # the P1-findings sigil must NOT waive the freshness gate
         assert "STALE" in capsys.readouterr().err
 
-    def test_stale_review_override_waives_freshness(self, monkeypatch):
+    def test_stale_review_override_stands_on_a_clean_earlier_verdict(self, monkeypatch):
+        """#5028b-2: the override waives freshness only on Codex's clean verdict on an
+        earlier commit, and the merge is bound to the head."""
+        reviews = _seed_clean_earlier(monkeypatch)
+        stale = dict(self._stale_substantial(), reviews=reviews)
         rc = self._drive(
             monkeypatch,
-            "gh pr merge 5 --squash --admin  # stale-review-override",
+            f"gh pr merge 5 --squash --admin --match-head-commit {HEAD}  # stale-review-override",
+            **stale,
+        )
+        assert rc == 0
+        rc = self._drive(
+            monkeypatch, "gh pr merge 5 --squash --admin  # stale-review-override", **stale
+        )
+        assert rc == 2  # bound: an unbound merge is refused
+
+    def test_stale_review_override_without_a_clean_earlier_verdict_blocks(self, monkeypatch):
+        rc = self._drive(
+            monkeypatch,
+            f"gh pr merge 5 --squash --admin --match-head-commit {HEAD}  # stale-review-override",
             **self._stale_substantial(),
         )
-        assert rc == 0  # waived; verified_head None → binding not required
+        assert rc == 2
 
     def test_no_sigil_stale_substantial_blocks(self, monkeypatch):
         rc = self._drive(monkeypatch, "gh pr merge 5 --squash --admin", **self._stale_substantial())
@@ -1256,7 +1294,9 @@ class TestStaleSigilDoesNotWaiveScanners:
 
     def test_stale_sigil_p1_findings_still_block(self, monkeypatch, capsys):
         monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
-        monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", _reviews_jsonl(STALE))
+        # The override stands on a clean earlier verdict (#5028b-2), so the merge
+        # reaches the finding scanner this test is about.
+        monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", _seed_clean_earlier(monkeypatch))
         monkeypatch.setenv("_TEST_GH_COMPARE", _compare_json("ahead", [_code_file()]))
         monkeypatch.setenv("_TEST_GH_BASE_REF", "main")
         monkeypatch.setenv("_TEST_GH_DEFAULT_BRANCH", "main")
@@ -1284,13 +1324,16 @@ class TestStaleSigilDoesNotWaiveScanners:
                 "hook_event_name": "PreToolUse",
                 "tool_name": "Bash",
                 "tool_input": {
-                    "command": "gh pr merge 5 --squash --admin  # stale-review-override"
+                    "command": f"gh pr merge 5 --squash --admin --match-head-commit {HEAD}"
+                    "  # stale-review-override"
                 },
             },
         )
         rc = _mod.main()
         assert rc == 2  # freshness waived, but the P1 findings gate still blocks
-        assert "review-body gate did not pass" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert "review-body gate did not pass" in err
+        assert "did not stand in" not in err  # the override did stand in
 
 
 class TestCheckPrRepoArg:
@@ -3108,6 +3151,22 @@ def _summary_node(short, *, status="✅ **Completed**", review="📝 **Code Revi
     return _node(body, editor=editor, edits=edits, **kw)
 
 
+def _state_node(sha, *, status="completed", findings=False, edited=SPOKE):
+    """Codex's summary carrying its hidden v1 state line (#5028b-2), last edited at
+    ``edited``."""
+    state = json.dumps(
+        {"code_review": {"commit_sha": sha, "status": status, "has_any_findings": findings}}
+    )
+    node = _node(
+        "<!-- codex-pull-request-review-summary -->\n"
+        f"<!-- codex-review-state:v1 {state} -->\n## Codex Review Summary\n",
+        editor="chatgpt-codex-connector",
+        edits=("chatgpt-codex-connector",),
+    )
+    node["lastEditedAt"] = edited
+    return node
+
+
 def _findings_node(sha):
     """The #1833 shape: findings filed as an ISSUE comment, no review object."""
     body = (
@@ -3290,7 +3349,8 @@ class TestCleanSignalAtHead:
             assert event in _mod._CODEX_SIGNAL_QUERY
         assert "BASE_REF_FORCE_PUSHED_EVENT" not in _mod._CODEX_SIGNAL_QUERY
         assert "BaseRefChangedEvent { createdAt }" in _mod._CODEX_SIGNAL_QUERY
-        assert "nodes { createdAt body" in _mod._CODEX_SIGNAL_QUERY
+        # lastEditedAt times the summary Codex edits in place (#5028b-2).
+        assert "nodes { createdAt lastEditedAt body" in _mod._CODEX_SIGNAL_QUERY
 
     # A base change at T: Codex's clean comment counts only when it answers a
     # `@codex review` made at or after T + 30 min (#5553's shape).
@@ -4064,7 +4124,10 @@ class TestReviewObjectAfterBaseChange:
         assert "2026-12-12 22:20:00 UTC" in msg
         assert "2026-12-12 22:42:02 UTC" in msg
         assert "To clear it: push an empty commit, then comment '@codex review'." in msg
-        assert "To merge without a current Codex review: get the owner's stale-review override" in msg
+        # A review object at the head refuses the narrowed override whatever Codex's
+        # verdict names (#5028b-2, rule (d)), so this refusal never offers it.
+        assert "stale-review override" not in msg
+        assert not msg.endswith("\n")
 
     # -- the remedy names only what the reader can do (PR #5746 round 1) --------
 
@@ -4094,11 +4157,19 @@ class TestReviewObjectAfterBaseChange:
 
     def test_a_dispatched_session_is_told_to_hand_back(self, monkeypatch):
         monkeypatch.setenv("GENESIS_CC_SESSION", "1")
-        for name, msg in self._early_messages(monkeypatch).items():
+        msgs = self._early_messages(monkeypatch)
+        for name, msg in msgs.items():
             assert "This session can neither push nor request a review." in msg, name
             assert "To clear it:" not in msg, name
             assert "Earliest '@codex review' that can count for them:" in msg, name
-            assert "leave the PR for the owner; it needs their stale-review override" in msg, name
+        # Only the stale arm can stand on the narrowed override, so only it offers it,
+        # and after a base change only on a verdict answering a post-cool-down request.
+        assert "stale-review override" not in msgs["at-head"]
+        assert (
+            "If Codex's newest word here is a clean verdict on an earlier commit, answering "
+            "a post-cool-down '@codex review', to merge on it: leave the PR for the owner; "
+            "it needs their stale-review override"
+        ) in msgs["stale"]
 
     @pytest.mark.parametrize(
         "budget",
@@ -4155,6 +4226,63 @@ class TestReviewObjectAfterBaseChange:
         monkeypatch.setenv("_TEST_GH_BASE_CHANGES", "not json")
         msg = _mod._check_codex_reviewed_head_core("12345")[1]
         assert "could not be read in full" in msg and "# stale-review-override" not in msg
+
+    # -- the stale-review override offer (#5028b-2 merged with #5746) ---------------
+
+    _NARROWED = "If Codex's newest word here is a clean verdict on an earlier commit, to merge on it"
+    # A base-change route adds rule (e)'s condition.
+    _NARROWED_BASE = (
+        "If Codex's newest word here is a clean verdict on an earlier commit, answering a "
+        "post-cool-down '@codex review', to merge on it"
+    )
+
+    def _base_change_refusals(self, monkeypatch, *, stale_typed=False):
+        """Every base-change refusal of a review object: early and unreadable, at the
+        head and on a stale review with a trivial delta."""
+        out = {}
+        for arm, reviewed in (("at-head", HEAD), ("stale", STALE)):
+            for state, raw in (("early", _base_changes(_RETARGET)), ("unreadable", "not json")):
+                self._setup(monkeypatch, _timed_review(reviewed, "2026-12-12T22:20:00Z"))
+                monkeypatch.setenv("_TEST_GH_BASE_CHANGES", raw)
+                self._trivial_delta(monkeypatch)
+                out[f"{arm}/{state}"] = _mod._check_codex_reviewed_head_core(
+                    "12345", stale_typed=stale_typed
+                )[1]
+        return out
+
+    def test_base_change_refusals_offer_the_override_only_where_it_can_stand(self, monkeypatch):
+        """The stale arm offers the override in its narrowed sense; the at-head arm,
+        where a review object at the head always refuses it, does not offer it."""
+        msgs = self._base_change_refusals(monkeypatch)
+        for name, msg in msgs.items():
+            assert "To merge without a current Codex review" not in msg, name
+            assert "\n\n" not in msg, name
+            if name.startswith("stale/"):
+                assert f"{self._NARROWED_BASE}: get the owner's stale-review override" in msg, name
+            else:
+                assert "stale-review override" not in msg, name
+
+    def test_under_the_typed_sigil_no_base_change_refusal_offers_the_override(
+        self, monkeypatch
+    ):
+        for name, msg in self._base_change_refusals(monkeypatch, stale_typed=True).items():
+            assert "stale-review override" not in msg, name
+
+    @pytest.mark.parametrize("reviewed", [HEAD, STALE], ids=["at-head", "stale"])
+    @pytest.mark.parametrize("raw", [_base_changes(_RETARGET), "not json"], ids=["early", "unreadable"])
+    def test_a_refused_override_is_never_offered_in_the_same_message(
+        self, monkeypatch, reviewed, raw
+    ):
+        """The typed sigil's refusal follows the core's message, so that message must
+        not offer the very sigil the refusal then says did not stand in."""
+        self._setup(monkeypatch, _timed_review(reviewed, "2026-12-12T22:20:00Z"))
+        monkeypatch.setenv("_TEST_GH_BASE_CHANGES", raw)
+        monkeypatch.setenv("_TEST_GH_CODEX_SIGNAL", _signal())
+        self._trivial_delta(monkeypatch)
+        block, msg, verified = _mod._check_codex_reviewed_head("1", force=True)
+        assert block is True and verified is None
+        assert "'# stale-review-override' did not stand in" in msg
+        assert "stale-review override" not in msg
 
     @pytest.mark.parametrize("submitted", [_READY, "2026-12-13T01:00:00Z"])
     def test_a_review_at_head_from_the_cooldown_end_on_passes(self, monkeypatch, submitted):

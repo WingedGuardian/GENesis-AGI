@@ -68,6 +68,7 @@ def box(tmp_path):
             "HOME": str(home),
             "PATH": f"{fakebin}:/usr/bin:/bin",
             "XDG_RUNTIME_DIR": str(tmp_path / "no-runtime"),
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(tmp_path / "no-bus"),
             "FAKE_STATUS": json.dumps(status),
         }
         script = f'{prelude}\n. "$1"\ngenesis_cbm_setup_notice "$2" "$3" "  "\necho "rc=$?"\n'
@@ -102,6 +103,13 @@ def test_configured_but_not_enabled_names_only_the_unit(box):
 
 def test_configured_and_enabled_prints_ok(box):
     assert box(config=True, unit="enabled").stdout == "  Codebase: OK (configured and enabled)\nrc=0\n"
+
+
+def test_setup_output_indents_both_advisory_lines(box, tmp_path):
+    python = tmp_path / "setup-notices"
+    python.write_text("#!/bin/sh\nprintf '%s\\n' 'Codebase: first line' 'Indexing runner: second line'\n")
+    python.chmod(0o755)
+    assert box(python=python).stdout == "  Codebase: first line\n  Indexing runner: second line\nrc=0\n"
 
 
 def test_opt_out_sentinel_prints_nothing(box):

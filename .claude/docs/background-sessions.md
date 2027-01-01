@@ -120,6 +120,66 @@ whose allowlist it cannot arm, including when `bare` or `safe_mode` would
 disable hooks, and verifies the registered guard actually refuses and permits
 before launching.
 
+The same injected settings deny fork subagents: `permissions.deny` carries
+`Agent(fork)` (`genesis.cc.invoker.FORK_DENY`), also when the settings file cannot
+be written and the invoker passes the pins inline. A deny rule holds under
+`--dangerously-skip-permissions` and matches only the fork type, so named
+subagents still run (MEASURED 2026-12-16 on Claude Code 2.1.299: a fork refused
+"by permission rule 'Agent(fork)'", with and without that flag; a
+`general-purpose` agent launched; without the rule a fork launched). Detached
+builders get the same rule from `config/builder_settings.json`; the live voice and
+attach agent passes `--disallowedTools` with `Agent(fork)` alone; Guardian diagnosis
+and its canary, the dashboard update's resolver sessions, and remote module sessions
+pass it with `Agent(fork)` and, by default, the future-turn tools below. The
+continuous ego window session takes the invoker's settings, so it carries the rule too.
+Terminal sessions the owner starts are not launched by Genesis and keep forks.
+
+**A dispatched or channel session runs one turn** (#5948, `genesis.cc.child_env`).
+Claude Code can run more turns after a headless session's first answer (one per
+finished background task, Monitor event, wakeup or workflow), and Genesis records
+only one answer. So by default every headless launch Genesis makes starts with
+Claude Code's background tasks and workflows off
+(`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, `CLAUDE_CODE_DISABLE_WORKFLOWS=1`) and
+`ScheduleWakeup`, `CronCreate`, `CronDelete`, `RemoteTrigger`, `Monitor` and
+`PushNotification` denied, in the injected settings and on the command line of the
+sites that pass their own deny list. What that means for a session's work:
+
+- `run_in_background` is refused, and helpers run in the foreground. Start several
+  helpers in one message to run them together.
+- A shell command is stopped at its limit: 2 minutes unless the call passes a
+  longer `timeout`, up to 2 hours (`BASH_MAX_TIMEOUT_MS=7200000`). For a job
+  longer than that, start it with `nohup <cmd> > <log> 2>&1 &` and wait on it with
+  a foreground loop in later calls.
+- Work longer than one turn belongs in its own background session
+  (`direct_session_run`), not in a session's tail.
+
+The `headless_background` settings domain turns this off (`allow`), or
+`GENESIS_HEADLESS_BACKGROUND` in the environment of the process that starts the launch, which outranks it; in
+`allow` a session's recorded answer may not be its last word. The Ego window
+session reads every turn and is exempt.
+
+A same-owner managed peer turn (an `agent_api` turn with no contained segment)
+launches with its own variant of the injected settings (#5933,
+`genesis.cc.turn_deadline`). Its `env` also pins
+`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=8` and `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1`
+(at most 8 helpers at once, no nested helpers), `CLAUDE_CODE_DISABLE_WORKFLOWS=1`
+(no Workflow tool: its agents draw on a separate pool the helper cap does not bind,
+and it runs in the background, where its final answer would arrive in a later
+turn; a managed turn keeps workflows off in both `headless_background` modes)
+and `CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION=120` (a per-turn WebSearch budget
+shared by every agent; WebFetch and MCP web tools are not counted), overriding the
+user-level values for that session only. MEASURED 2026-12-20 on Claude Code
+2.1.299: a settings-file depth of 1 left a helper with no Agent tool, a cap of 2
+refused a third helper, three workflow agents ran past that cap, the workflow
+switch removed the tool, and a search budget of 2 refused a helper's second search,
+all with other values set in user settings and the inherited environment. The
+variant also registers `scripts/hooks/turn_deadline_hook.py` on PostToolUse and
+PostToolUseFailure, which tells the main agent and each helper to stop gathering
+once the turn's wrap-up time passes (env `GENESIS_TURN_DEADLINE_AT` and
+`GENESIS_TURN_WRAPUP_AT`, set at launch). The launch system prompt names the
+deadline and, for a turn with tools, the research budget. Contained turns get the
+deadline line only; ordinary dispatches and builder slots are unchanged.
+
 A profile grants a scoped shell by appearing in `_PROFILE_BASH_ALLOWLIST`
 (`src/genesis/cc/direct_session.py`); without an entry there, a Bash-granting
 profile's shell is governed only by the global destructive-op blocks. The

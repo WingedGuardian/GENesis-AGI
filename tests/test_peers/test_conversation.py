@@ -882,6 +882,47 @@ async def test_a_rewritten_result_file_is_not_served(bridge):
         full_result(row)
 
 
+async def test_only_a_deadline_partial_is_served_and_marked(bridge):
+    """#5933 D6: a partial committed at a turn's deadline is served, with the same
+    file, digest and disclosure checks, and marked replyIsPartial; any other
+    partial result stays unavailable and unmarked."""
+    row = await settle(bridge, await bridge.service.send(bridge.identities["alpha"], incoming()))
+    meta = json.loads(row["metadata"])
+    meta["result_partial"] = True
+    row["metadata"] = json.dumps(meta)
+    with pytest.raises(ConversationRefusal, match="result_unavailable"):
+        full_result(row)
+    assert "replyIsPartial" not in project(row)["metadata"]
+    meta["deadline_partial"] = True
+    row["metadata"] = json.dumps(meta)
+    assert full_result(row) == "A considered reply"
+    assert project(row)["metadata"]["replyIsPartial"] is True
+    # The flag alone, without a partial result, marks nothing.
+    meta["result_partial"] = False
+    row["metadata"] = json.dumps(meta)
+    assert "replyIsPartial" not in project(row)["metadata"]
+    meta["result_partial"] = True
+    # A deadline partial that was never committed is neither served nor marked.
+    meta["result_committed"] = False
+    row["metadata"] = json.dumps(meta)
+    with pytest.raises(ConversationRefusal, match="result_unavailable"):
+        full_result(row)
+    assert "replyIsPartial" not in project(row)["metadata"]
+    meta["result_committed"] = True
+    # A deadline partial the disclosure check refuses is withheld like any reply.
+    path = bridge.home / ".genesis/output" / f"bg-session-{row['id']}.md"
+    escaped = "".join(f"\\u{ord(c):04x}" for c in "password")
+    path.write_text('partial so far\n{"' + escaped + '": "syntheticcredential"}')
+    meta["result_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    row["metadata"] = json.dumps(meta)
+    with pytest.raises(ConversationRefusal, match="disclosure_refused"):
+        full_result(row)
+    # A rewritten file is still refused.
+    path.write_text("A later session's replacement")
+    with pytest.raises(ConversationRefusal, match="result_unavailable"):
+        full_result(row)
+
+
 @pytest.mark.parametrize("second_service", [False, True])
 async def test_a_retry_in_admission_shares_its_claim(bridge, monkeypatch, second_service):
     entered, release, prepared = [], asyncio.Event(), asyncio.Event()
@@ -915,6 +956,86 @@ async def test_a_retry_in_admission_shares_its_claim(bridge, monkeypatch, second
     for row in (rows[0], rows[-1]):
         await settle(bridge, row)
     assert bridge.service._enriching == {}
+
+
+def _hold_sessions(bridge):
+    async def blocked(*a, **kw):
+        await asyncio.Event().wait()
+
+    bridge.invoker.run_streaming.side_effect = blocked
+
+
+def _racing_retry_service(bridge, meanwhile):
+    """A second service whose first preflight misses the receipt, then lets
+    ``meanwhile`` run before it checks capacity."""
+    service = ConversationService(bridge.registry, bridge.runtime)
+    existing, reserve, raced = service._existing, service._reserve, []
+
+    async def miss_once(*args):
+        return await existing(*args) if raced else None
+
+    async def late_reserve(*args, **kwargs):
+        if not raced:
+            raced.append(True)
+            await meanwhile()
+        return await reserve(*args, **kwargs)
+
+    service._existing, service._reserve = miss_once, late_reserve
+    return service
+
+
+@pytest.mark.parametrize("case", ["full", "same_context", "finished"])
+async def test_a_retry_overtaken_by_its_own_admission_is_not_refused(bridge, case):
+    identity, admitted = bridge.identities["alpha"], []
+    context = None
+    if case == "same_context":
+        first = await settle(bridge, await bridge.service.send(identity, incoming()))
+        context = json.loads(first["metadata"])["context_id"]
+    if case != "finished":
+        _hold_sessions(bridge)
+    item = incoming(message(context=context))
+
+    async def meanwhile():
+        admitted.append(await bridge.service.send(identity, item))
+        if case == "full":
+            await bridge.service.send(identity, incoming())
+        elif case == "finished":
+            await settle(bridge, admitted[0])
+            await _clock_receipt(bridge)
+            await _clock_receipt(bridge)
+
+    row = await _racing_retry_service(bridge, meanwhile).send(identity, item)
+    assert row["id"] == admitted[0]["id"]
+    assert bridge.service._enriching == {}
+
+
+async def test_an_overtaken_retry_with_other_content_still_conflicts(bridge):
+    _hold_sessions(bridge)
+    identity, mid = bridge.identities["alpha"], str(uuid4())
+
+    async def meanwhile():
+        await bridge.service.send(identity, incoming(message(mid)))
+        await bridge.service.send(identity, incoming())
+
+    changed = incoming(_text(message(mid), "Changed"))
+    with pytest.raises(ConversationRefusal, match="state_conflict") as refused:
+        await _racing_retry_service(bridge, meanwhile).send(identity, changed)
+    assert refused.value.reason == "message_id_conflict"
+
+
+@pytest.mark.parametrize("peer", ["alpha", "beta"])
+async def test_an_admission_with_both_a_row_and_a_claim_counts_once(bridge, peer):
+    _hold_sessions(bridge)
+    row = await bridge.service.send(bridge.identities["alpha"], incoming())
+    # The window between committing the row and releasing its claim.
+    bridge.runner._peer_admissions[row["id"]] = ("alpha", "same_owner:synthetic", None, None)
+    try:
+        await bridge.service.send(bridge.identities[peer], incoming())
+        with pytest.raises(ConversationRefusal, match="rate_limited"):
+            await bridge.service.send(bridge.identities[peer], incoming())
+    finally:
+        bridge.runner._peer_admissions.pop(row["id"])
+    assert len(bridge.runner._active) == 2
 
 
 @pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])

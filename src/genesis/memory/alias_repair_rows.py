@@ -5,11 +5,15 @@ migration that applies the repair must plan the same rows from the same proof, s
 module. Only the transport of the Qdrant payload read differs (the dry run posts
 by id over HTTP, the migration asks its Qdrant client), so it is passed in.
 
-Only ``MemoryStore.store`` ran the old rule, so the targets are what it wrote:
-memory text (``memory_fts``, one row per memory, by collection) and pending
-embeddings not yet embedded. Observations and knowledge units were stored as
-written and are not targets (PC-5); a knowledge unit linked to a memory is its
-proof. Every copy of one memory is planned from one proof bundle (PC-7).
+Only ``MemoryStore.store`` ran the old rule, so what it wrote is read: memory
+text (``memory_fts``, one row per memory, by collection) and pending embeddings
+not yet embedded. Observations and knowledge units were stored as written and are
+not read (PC-5); a knowledge unit linked to a memory is its proof. Every copy of
+one memory is planned from one proof bundle (PC-7). A pending embedding is
+planned but never rewritten (PC-13): the recovery worker publishes the text it
+read when it fetched the row, so the repair waits for it (the migration's
+``readiness``, by memory id) and then repairs the memory's text and point
+(``targets``).
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ from genesis.memory.alias_repair import (
 
 #: Payload fields the proof bundle reads from a memory's Qdrant point.
 PAYLOAD_KEYS = ["source", "transcript_path", "source_line_range"]
+PENDING = "pending_embeddings"
 _KU_COLUMNS = ("concept", "body", "relationships", "caveats")
 
 #: ``(collection, memory ids) -> {memory id: payload}`` for points that exist.
@@ -146,10 +151,17 @@ def read_rows(db: sqlite3.Connection, payloads: PayloadReader, canonicals: list[
         }
 
     rows = [Row(id=mid, store=s, content=c, **proof(mid)) for mid, c, s in memories]
-    rows += [
-        Row(id=pid, store="pending_embeddings", content=c, **proof(mid)) for pid, mid, c in queued
-    ]
+    rows += [Row(id=pid, store=PENDING, content=c, **proof(mid)) for pid, mid, c in queued]
     return rows
+
+
+def _changed(plans: list[RowPlan]) -> list[RowPlan]:
+    return [p for p in plans if p.new != p.row.content]
+
+
+def targets(plans: list[RowPlan]) -> list[RowPlan]:
+    """The copies the repair rewrites: memory text whose plan changes it."""
+    return [p for p in _changed(plans) if p.row.store != PENDING]
 
 
 def planning_inputs(

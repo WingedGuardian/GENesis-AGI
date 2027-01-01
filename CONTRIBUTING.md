@@ -116,6 +116,10 @@ decides whether the change belongs.
 - **Keep your branch current by merging `main` into it.** Once a branch is
   pushed, don't rebase or force-push: that rewrites commits reviewers have
   already seen, and merging `main` also drops copied commits out of the diff.
+  Merge by branch name (`git merge upstream/main`), not by commit id
+  ([AGENTS.md](AGENTS.md) says why). Where GitHub offers it, keep
+  "Allow edits by maintainers" enabled, so a maintainer can push a fix or a
+  merge of `main` to your branch.
 - **One concern per PR.** No unrelated edits riding along.
 - **Keep about 5 to 8 PRs open at a time.** That applies to AI agents working
   on your behalf too.
@@ -264,7 +268,9 @@ Build only issues that invite you:
 
 - [`good first issue`](https://github.com/WingedGuardian/GENesis-AGI/labels/good%20first%20issue)
   and `first-timers-only` are scoped for new contributors. A `first-timers-only`
-  issue is reserved for someone making their first contribution here.
+  issue is reserved for someone making their first contribution here. If you
+  have contributed before, please leave those for newcomers; a PR you have
+  already opened on one is still reviewed on its merits, not closed for it.
 - [`help wanted`](https://github.com/WingedGuardian/GENesis-AGI/labels/help%20wanted)
   is open for community contribution.
 - `needs-genesis-instance` is open to contributors running Genesis: install it

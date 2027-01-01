@@ -101,6 +101,8 @@ def runner_environment():
  # Fixture runner unit: a fixed file when the case pins one, else this process plays the timer.
  pinned = Path(__file__).resolve().parents[3]/'runner-environment.json'
  return json.loads(pinned.read_text()) if pinned.exists() else dict(os.environ)
+def runner_configuration():
+ return runner_environment(),'app.slice'
 ''')
     owner = root/'scripts/lib/code_intel_owner.py'
     owner.write_text(owner.read_text()+'''
@@ -154,6 +156,7 @@ def register_scope(context, data):
     prefix = ['/bin/bash','--noprofile','--norc','-p','-c',
         'exec 8>"$1"; /usr/bin/flock -n 8 || exit 75; shift; exec "$@"','--',str(lock)]
     env = dict(os.environ,**environment)
+    env["GENESIS_GITNEXUS_INDEXING"] = "1"
     env.update(CODE_INTEL_WORKLOAD_SLICE='1',CODE_INTEL_INDEX_DISABLE='0',CODE_INTEL_GITNEXUS_MEMORY_MAX='8G',
         CODE_INTEL_FAKE_LOADAVG='0',CODE_INTEL_FAKE_IOWAIT='0',CODE_INTEL_WATCHDOG_INTERVAL='.02',
         CODE_INTEL_WATCHDOG_WARMUP_INTERVAL='.02',GITNEXUS_FIXTURE_DB=str(queue.database_path()),

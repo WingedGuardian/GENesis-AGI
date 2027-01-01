@@ -620,6 +620,29 @@ def _isolate_circuit_breaker_state(tmp_path, monkeypatch):
     monkeypatch.setattr(cb_mod, "_STATE_FILE", tmp_path / "cb_state.json")
 
 
+# ── Hermetic: the web fetch guard never resolves a name over the network ──
+@pytest.fixture(autouse=True)
+def _no_real_dns_in_fetch_guard(monkeypatch):
+    """``genesis.web.egress`` resolves every fetch host before a backend runs.
+    Tests use synthetic hosts (``hard.example``, ``down.example.com``) that must
+    neither reach a real resolver nor depend on its answer, so every name
+    resolves to nothing, which the guard does not refuse; IP literals are judged
+    without resolving. Guard tests install their own resolver. The per-process
+    trusted-network cache is cleared, and so is a trusted-network override the
+    runner's environment carries. The shared ``monkeypatch`` (not a
+    fixture-owned one) so a test's own patch of the same seam is undone in order."""
+    from genesis.util import trusted_networks
+    from genesis.web import egress
+
+    async def no_answer(host, port):
+        return []
+
+    monkeypatch.setattr(egress, "_resolve", no_answer)
+    # Trusted networks are read once per process; each test reads its own env.
+    monkeypatch.setattr(egress, "_trusted", None)
+    monkeypatch.delenv(trusted_networks.ENV_VAR, raising=False)
+
+
 # ── The dashboard update routes: one sandbox for every test that imports them ──
 @pytest.fixture
 def updates_sandbox(tmp_path, monkeypatch):
@@ -727,6 +750,24 @@ def _no_systemd_run_option_probe():
     mp.undo()
 
 
+# ── Hermetic: the headless_background lever and what it pins (#5948) ─────────
+@pytest.fixture(autouse=True)
+def _no_inherited_one_turn_env():
+    """A session Genesis dispatches runs with the one-turn variables set
+    (``genesis.cc.child_env``), and so does any test run it starts; a run started
+    with ``GENESIS_HEADLESS_BACKGROUND`` set would choose the lever's mode for
+    every test. Neither is the test's own input, so each test starts without
+    them and sets what it needs. Fixture-owned ``MonkeyPatch``, as above."""
+    from genesis.cc.child_env import SINGLE_TURN_ENV, UPDATE_SHELL_ENV
+    from genesis.cc.headless_background_config import ENV_VAR
+
+    mp = pytest.MonkeyPatch()
+    for name in (ENV_VAR, *SINGLE_TURN_ENV, *UPDATE_SHELL_ENV):
+        mp.delenv(name, raising=False)
+    yield
+    mp.undo()
+
+
 # ── Safety: prevent tests from moving files into the REAL trash ─────────────
 @pytest.fixture(autouse=True)
 def _isolate_trash_root(tmp_path):
@@ -799,6 +840,7 @@ def _reset_memory_alarm_breakdown():
     mp.setattr(errors, "_codex_mcp_cache", None)
     mp.setattr(errors, "_codex_mcp_blind_logged_at", None)
     mp.setattr(errors, "_codex_mcp_refresh_lock", None)
+    mp.setattr(errors, "_codex_mcp_row_unread_logged_at", None)
     # Same for the process_memory_high alarm: no real /proc scan by default.
     from genesis.sentinel.process_stop import Scan as _EmptyProcessScan
 
@@ -969,7 +1011,7 @@ def _isolate_user_config_dir(tmp_path):
         result = _orig_resolve(base_path)
         try:
             resolved = result.resolve()
-        except OSError:  # pragma: no cover - defensive (symlink loops)
+        except (OSError, RuntimeError):  # a symlink loop (3.12 raises RuntimeError)
             return result
         # Resolve the real config dir LAZILY (repo_root() reads GENESIS_REPO_ROOT
         # per call), so a test that re-points GENESIS_REPO_ROOT after fixture

@@ -8,6 +8,7 @@
 #
 # Usage: scripts/deploy_code_only.sh [deploy|pull|restart] [--wait N]
 #                                    [--allow-killing <item,...|all>]
+#        scripts/deploy_code_only.sh pull --to <commit> [--wait N]
 #        scripts/deploy_code_only.sh status [--verify <token>]
 #
 #   deploy   (the default) fetch main and run every check, then stop
@@ -17,6 +18,12 @@
 #            tree applies by itself (Claude Code hooks, docs), or to stage code
 #            for a later restart. Any range is accepted: the report names every
 #            change the running server has not loaded, and the next step.
+#            --to <commit> (pull only, a full 40-character id): fast-forward to
+#            that commit instead of the fetched tip, under the rule in
+#            scripts/lib/pin_target.py (the tip or an ancestor of it, past what
+#            HEAD holds; at or behind HEAD is nothing to do, exit 0). For the
+#            main auto-pull timer of #5949 (a later PR), which passes the commit
+#            it checked.
 #   restart  restart genesis-server on the tree as it stands; no fetch. The one
 #            mode that runs on `live`, the integration branch
 #            scripts/deploy_candidates builds from the deploy manifest; deploy and
@@ -112,7 +119,9 @@
 #     --setenv=SSH_AUTH_SOCK --setenv=GENESIS_HOME \
 #     /bin/bash -c 'mkdir -p ~/tmp; exec ./scripts/deploy_code_only.sh deploy > ~/tmp/deploy-code-only-$(date +%Y%m%d-%H%M%S%N).log 2>&1'
 #
-# Exit codes: 0 done (or nothing to do) · 200 lock wait timed out · 1 any
+# Exit codes: 0 done (or nothing to do) · 200 lock wait timed out, and under
+# pull --to also a live deploy's marker, a busy checkout lock or a failed fetch
+# (a wait, nothing changed) · 1 any
 # refusal or failure (the message says which; refusals change nothing) · 130 and
 # 143 interrupted (SIGINT, SIGTERM), after the exit trap ran. status --verify:
 # 0 the token holds, 1 it does not.
@@ -164,7 +173,9 @@ if [ -z "${HOME:-}" ]; then
     export HOME
 fi
 
-die() { echo "ERROR: $*" >&2; exit 1; }
+# The exit is 1 unless a wait under `pull --to` set _DIE_RC to 200 (#5949).
+_DIE_RC=1
+die() { echo "ERROR: $*" >&2; exit "$_DIE_RC"; }
 # A positive whole number by VALUE: `00` and `000` are zero, whatever they look like.
 _positive_int() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$((10#$1))" -gt 0 ]; }
 
@@ -227,12 +238,18 @@ _MANIFEST_DELTA_PY="$(cat "$_SELF_DIR/lib/manifest_delta.py")"
 _SERVING_COMMIT_PY="$(cat "$_SELF_DIR/lib/serving_commit.py")"
 # Read for genesis_live_checkout (deploy_checkout.sh), which runs this copy.
 _LIVE_CHECKOUT_PY="$(cat "$_SELF_DIR/lib/live_checkout.py")"
+# The `pull --to` rule (#5949), read now like the helpers above.
+_PIN_TARGET_PY="$(cat "$_SELF_DIR/lib/pin_target.py")"
+# The startup-progress reader (#5988), stdlib only. Missing, it reads as "no
+# record", which is the health wait as it was before the module existed.
+_STARTUP_PROGRESS_PY="$(cat "$_SELF_DIR/../src/genesis/util/startup_progress.py" 2>/dev/null || true)"
 
 # Kept whole for the status hand-over below (the parse consumes "$@").
 _ORIG_ARGS=("$@")
 MODE=""
 VERIFY=""
 ALLOW_KILLING=""
+TO=""
 # Two hours: a validation's documented hold is `flock -s -w 7200`, and a detached
 # deploy that gave up sooner would leave nobody to retry it.
 WAIT_S="${GENESIS_DEPLOY_LOCK_WAIT:-7200}"
@@ -242,6 +259,10 @@ while [ $# -gt 0 ]; do
             [ -z "$MODE" ] || die "one mode at a time (got '$MODE' and '$1')."
             MODE="$1"; shift ;;
         --wait) WAIT_S="${2:?--wait needs a value}"; shift 2 ;;
+        --to|--to=*)
+            [ -z "$TO" ] || die "give --to once."
+            if [ "$1" = --to ]; then TO="${2:?--to needs a commit id}"; shift 2; else TO="${1#--to=}"; shift; fi
+            [ -n "$TO" ] || die "--to needs a commit id." ;;
         --verify) VERIFY="${2:?--verify needs the token status printed}"; shift 2 ;;
         --allow-killing) ALLOW_KILLING="${2:?--allow-killing needs the sessions the refusal named (comma-separated) or all}"; shift 2 ;;
         --no-pull) die "--no-pull is now the restart mode: scripts/deploy_code_only.sh restart" ;;
@@ -250,6 +271,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 MODE="${MODE:-deploy}"
+if [ -n "$TO" ]; then
+    [ "$MODE" = pull ] || die "--to belongs to pull (scripts/deploy_code_only.sh pull --to <commit>)."
+    TO="${TO,,}"
+    [[ "$TO" =~ ^[0-9a-f]{40}$ ]] || die "--to takes a full 40-character commit id (got: $TO)."
+fi
 [ -z "$VERIFY" ] || [ "$MODE" = status ] || die "--verify belongs to status (scripts/deploy_code_only.sh status --verify <token>)."
 if [ -n "$ALLOW_KILLING" ]; then
     case "$MODE" in
@@ -474,6 +500,7 @@ _acquire_deploy_marker || _marker_rc=$?
 if [ "$_marker_rc" -eq 2 ]; then
     die "cannot write the deploy marker $DEPLOY_MARKER_FILE — without it the watchdog could restart genesis-server mid-deploy."
 elif [ "$_marker_rc" -ne 0 ]; then
+    [ -z "$TO" ] || _DIE_RC=$LOCK_HELD_RC
     die "a live deploy (pid $DEPLOY_MARKER_HOLDER) holds $DEPLOY_MARKER_FILE — a dashboard update or a restore is running."
 fi
 
@@ -673,11 +700,24 @@ _pull() {
     _merge_ref="$(git -C "$GENESIS_ROOT" config --get "branch.$branch.merge" || true)"
     [ -n "$_remote" ] && [ -n "$_merge_ref" ] || die "$branch has no upstream to pull from."
     timeout -k 10 "$_fetch_timeout" git "${_GIT_NO_AUTO_MAINT[@]}" -C "$GENESIS_ROOT" fetch -q "$_remote" "$_merge_ref" {_UPDATE_LOCK_FD}>&- \
-        || die "fetch failed or timed out — nothing changed."
+        || { [ -z "$TO" ] || _DIE_RC=$LOCK_HELD_RC; die "fetch failed or timed out — nothing changed."; }
     _upstream="$(git -C "$GENESIS_ROOT" rev-parse --verify -q "$branch@{u}" || true)"
     [ -n "$_upstream" ] || die "$branch has no upstream to pull from."
     _head="$(git -C "$GENESIS_ROOT" rev-parse HEAD)"
     _PULL_FROM="$_head"
+    # --to (#5949): the named commit takes the fetched tip's place, under the one
+    # rule both locked commands follow. Every check below then reads it as the
+    # upstream: the dependency gate, the collision scan, the merge, the report.
+    if [ -n "$TO" ]; then
+        local _pin_out="" _pin_rc=0
+        _pin_out="$(python3 -I -S -c "$_PIN_TARGET_PY" "$GENESIS_ROOT" "$_upstream" "$TO" "$_head")" || _pin_rc=$?
+        [ "$_pin_rc" -eq 0 ] || die "--to: the pin rule (scripts/lib/pin_target.py) failed (exit $_pin_rc) — nothing changed."
+        case "${_pin_out%%$'\t'*}" in
+            move) _upstream="$TO" ;;
+            noop) echo "  --to: ${_pin_out#*$'\t'}; nothing to do."; exit 0 ;;
+            *) die "--to: ${_pin_out#*$'\t'} — nothing changed." ;;
+        esac
+    fi
     if [ "$_head" = "$_upstream" ]; then
         echo "  Already at the upstream tip."
         # Nothing to merge, so plain update.sh would stop at "Already up to date"
@@ -796,6 +836,7 @@ _pull() {
     # runtime files since the boot: a module the server imported from a pulled
     # tree stays loaded after a later commit restores the files.
     if ! genesis_checkout_lock "$GENESIS_ROOT"; then
+        [ -z "$TO" ] || _DIE_RC=$LOCK_HELD_RC
         die "checkout busy (a Claude launch holds genesis-checkout.lock); nothing changed"
     fi
     # BEGIN stale-index-lock (#3792): a dead git's .git/index.lock would make
@@ -910,6 +951,22 @@ _sync_git_hooks() {
     esac
 }
 
+# A pull that moved HEAD queues a code-intel reindex. The post-commit hook queues
+# one only for commits made in this checkout, so without this the indexes stay at
+# the last such commit across every code-only deploy. The idle-gated runner
+# consumes the request; nothing indexes here. Called beside each hook sync, so a
+# deploy never lengthens the outage for it. Foreground, without the lock, never fatal.
+_queue_code_intel_index() {
+    [ -n "${_PULL_FROM:-}" ] && [ "$_PULL_FROM" != "$SHA" ] || return 0
+    [ -f "$GENESIS_ROOT/scripts/lib/index_marker.py" ] || return 0
+    if python3 -I -S "$GENESIS_ROOT/scripts/lib/index_marker.py" write --repo "$GENESIS_ROOT" \
+            --tools cbm --mode fast >/dev/null 2>&1 {_UPDATE_LOCK_FD}>&-; then
+        echo "  Code-intel reindex queued for the idle-gated runner."
+    else
+        echo "  NOTE: the code-intel reindex request was not queued; the indexes keep their last state."
+    fi
+}
+
 case "$MODE" in
     deploy|pull)
         _pull "$_branch"
@@ -936,6 +993,7 @@ python3 -I -S "$_SELF_DIR/lib/live_repair_kit.py" install "$GENESIS_ROOT" "$HOME
     || echo "  NOTE: the live-move repair kit was not installed from HEAD; the installed one is kept."
 
 if [ "$MODE" = pull ]; then
+    _queue_code_intel_index
     _report_pending "$_PULL_FROM"
     echo "  Pulled — tree at $SHA (no restart)."
     exit 0
@@ -954,6 +1012,7 @@ _read_baseline
 if [ "$MODE" = deploy ] && [ -z "$_STOPPED" ] && [ -n "$SERVING" ] && _runtime_held "$SHA"; then
     echo "  Nothing to deploy: the files the server loads are the ones it booted from ($SERVING), and have been since."
     _sync_git_hooks
+    _queue_code_intel_index
     echo "  Tree at $SHA; no restart."
     exit 0
 fi
@@ -978,6 +1037,7 @@ systemctl --user restart genesis-server {_UPDATE_LOCK_FD}>&-
 _STOPPED=""
 _PHASE="restarted"
 [ "$MODE" = deploy ] && _sync_git_hooks
+[ "$MODE" = deploy ] && _queue_code_intel_index
 
 # Is the RESTARTED unit the one serving? A 200 from the port alone cannot say: a
 # server started outside systemd (update.sh's nohup fallback) can keep answering
@@ -1042,6 +1102,56 @@ _now() {
 }
 _start="$(_now)"
 if [ "$_start" -eq 0 ]; then _clock=wall; _start="$(_now)"; fi
+
+# A server still advancing its startup (the integrity check reads the whole
+# database, minutes on a cold disk) is slow, not failed (#5988). The record is
+# trusted only when the unit's current invocation and main process wrote it,
+# while systemd has not restarted the unit, and while it was refreshed within the
+# module's freshness bound. Prints "<phase> <steps>".
+_startup_progress() {
+    local props restarts inv pid
+    [ -n "$_STARTUP_PROGRESS_PY" ] || return 1
+    # One read, so the three describe one moment of the unit.
+    props="$(systemctl --user show genesis-server -p NRestarts -p InvocationID -p MainPID 2>/dev/null || true)"
+    restarts="$(printf '%s\n' "$props" | sed -n 's/^NRestarts=//p')"
+    inv="$(printf '%s\n' "$props" | sed -n 's/^InvocationID=//p')"
+    pid="$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')"
+    [ "$restarts" = 0 ] || return 1
+    [ -n "$inv" ] && [ -n "$pid" ] || return 1
+    python3 -I -S -c "$_STARTUP_PROGRESS_PY" read "$inv" "$pid" 2>/dev/null
+}
+# On live progress the attempt is not counted, and the deadline moves to a full
+# window from now, never past _start + HEALTH_WINDOW_MAX (the Guardian's cover).
+# Progressing ticks have their own bound, which does not trust the clock: a
+# clock that stopped advancing would otherwise hold the wait as long as the
+# record stays fresh. Counted attempts plus these ticks stay inside
+# HEALTH_WINDOW_MAX, since on a stopped clock every poll is one or the other.
+_last_progress=""
+_progress_ticks=0
+_progress_max_ticks=$(( (HEALTH_WINDOW_MAX - HEALTH_WINDOW_SECS) / _poll + 2 ))
+_progress_extends_deadline() {
+    local progress now waited
+    [ "$_progress_ticks" -lt "$_progress_max_ticks" ] || return 1
+    progress="$(_startup_progress)" || return 1
+    _progress_ticks=$(( _progress_ticks + 1 ))
+    now="$(_now)"
+    [ $(( now + HEALTH_WINDOW_SECS )) -gt "$_deadline" ] && _deadline=$(( now + HEALTH_WINDOW_SECS ))
+    [ "$_deadline" -gt $(( _start + HEALTH_WINDOW_MAX )) ] && _deadline=$(( _start + HEALTH_WINDOW_MAX ))
+    _last_progress="${progress% *}"
+    waited=$(( now - _start )); [ "$waited" -ge 0 ] || waited=0
+    echo "  still starting (${progress% *}, ${progress##* } steps), waited ${waited}s…"
+    _attempt=$(( _attempt - 1 ))
+    return 0
+}
+# What the failure says about an extended wait, so it never reads as a plain
+# window: how long, how many extensions, the cap, and the last phase seen.
+_progress_note() {
+    local waited
+    [ -n "$_last_progress" ] || return 0
+    waited=$(( $(_now) - _start )); [ "$waited" -ge 0 ] || waited=0
+    printf " (waited %ss, extended %s times on startup progress up to the %ss cap; last reported startup phase: '%s')" \
+        "$waited" "$_progress_ticks" "$HEALTH_WINDOW_MAX" "$_last_progress"
+}
 _deadline=$(( _start + HEALTH_WINDOW_SECS ))
 _max_attempts=$(( HEALTH_WINDOW_SECS / _poll + 2 ))
 _healthy=false
@@ -1071,7 +1181,9 @@ while [ "$_attempt" -lt "$_max_attempts" ] && [ "$(_now)" -lt "$_deadline" ]; do
     # An empty state (systemd/D-Bus busy) is unreadable, not dead: keep waiting.
     _state="$(systemctl --user is-active genesis-server 2>/dev/null || true)"
     case "$_state" in
-        active|activating|reloading|'') echo "  Attempt $_attempt: $_seen (unit: ${_state:-unreadable})…" ;;
+        active|activating|reloading|'')
+            _progress_extends_deadline \
+                || echo "  Attempt $_attempt: $_seen (unit: ${_state:-unreadable})…" ;;
         *) echo "  Attempt $_attempt: unit is '$_state' — it will not come up on its own."; break ;;
     esac
 done
@@ -1130,6 +1242,7 @@ if [ "$_answered_by_other" = true ]; then
 else
     _why="genesis-server did not pass its health check"
 fi
+_why="$_why$(_progress_note)"
 queue_alert critical deploy-code-only \
     "code-only deploy unhealthy at $SHA" \
     "After a code-only deploy to $SHA, $_why.$_UNVERIFIED The tree was NOT reverted (by design). Check: journalctl --user -u genesis-server -n 50"

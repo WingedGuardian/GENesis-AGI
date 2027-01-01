@@ -78,6 +78,10 @@ Run by ``.github/workflows/premise-gate.yml`` on ``issues`` events. Two jobs:
    calls, so an invitation there needs the design declared settled (owner ruling
    2026-12-13). A hold label still wins over ``design-decided``; two kinds where
    one is gated count as gated; an issue with no kind is untouched by this half.
+   And none stays on an ``area:gates`` issue (``MAINTAINER_AREAS``), with no
+   ``design-decided`` route back: review-gate work is maintainers-only, always
+   (owner ruling 2026-12-16). Moving an issue into that area is an axis relabel,
+   so it runs the job too.
    It runs at the end of the label job, judging the labels as the run leaves
    them, so a ``proposal`` or ``premises-missing`` it adds counts at once (both are
    the gate's own labels, added with the workflow's token, which starts no run).
@@ -222,6 +226,9 @@ DESIGN_KINDS = ("kind:gap", "kind:hardening", "kind:tracking")
 #: A maintainer's declaration that a gated kind's design is settled. Its add AND its
 #: removal run the label job.
 DESIGN_LABEL = "design-decided"
+#: Areas whose work is maintainers-only, always: an invitation never stays beside one
+#: and ``design-decided`` does not change that (rule 5, owner ruling 2026-12-16).
+MAINTAINER_AREAS = ("area:gates",)
 #: A bug report answers whether the bug is REAL, not how to build a change (owner
 #: ruling 2026-10-28): each answer closes a way a false report happens.
 VERIFICATION_TITLE = re.compile(r"verification\b", re.IGNORECASE)
@@ -726,7 +733,8 @@ def owed_message(issue: dict) -> str:
 
 def _sync_invitation(plan: Plan, issue: dict, labels: set[str]) -> None:
     """Rule 5: an issue that is waiting invites no outside contributor: none beside
-    a hold label, and none on a ``DESIGN_KINDS`` issue without ``DESIGN_LABEL``.
+    a hold label, none on a ``DESIGN_KINDS`` issue without ``DESIGN_LABEL``, and none
+    on a ``MAINTAINER_AREAS`` issue at all.
     Judged on the labels as this run leaves them (``labels`` plus ``plan.add`` minus
     ``plan.remove``), because a label added with the workflow's token starts no
     new run: a ``proposal`` or ``premises-missing`` added here must count now.
@@ -745,7 +753,8 @@ def _sync_invitation(plan: Plan, issue: dict, labels: set[str]) -> None:
     folded = {name.casefold() for name in after}  # GitHub label names ignore case
     held = any(h in folded for h in HOLD_LABELS)
     undecided = any(k in folded for k in DESIGN_KINDS) and DESIGN_LABEL not in folded
-    if held or undecided:
+    reserved = any(a in folded for a in MAINTAINER_AREAS)
+    if held or undecided or reserved:
         plan.remove.extend(n for n in sorted(after) if n.casefold() in INVITE_LABELS)
 
 

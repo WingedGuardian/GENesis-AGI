@@ -214,3 +214,66 @@ class TestReflexBlock:
         await writer.write()
         data = json.loads(path.read_text())
         assert "reflex" not in data
+
+
+class TestStartupProgressRetired:
+    """#5988: the first successful status publish ends the boot's progress record."""
+
+    @pytest.fixture(autouse=True)
+    def _progress(self, tmp_path, monkeypatch):
+        from genesis.util import startup_progress
+
+        monkeypatch.setenv("GENESIS_HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("INVOCATION_ID", "inv-w")
+        monkeypatch.setattr(startup_progress, "_retired", False)
+        return startup_progress
+
+    async def test_first_publish_clears_the_record(self, sm, tmp_path, _progress):
+        _progress.begin("post_check")
+        writer = StatusFileWriter(state_machine=sm, path=str(tmp_path / "status.json"))
+        await writer.write()
+        assert not _progress.path().exists()
+        assert _progress.write("post_check", 1) is False
+
+    async def test_a_failed_publish_leaves_the_record(self, sm, tmp_path, _progress):
+        _progress.begin("post_check")
+        blocker = tmp_path / "status.json"
+        blocker.mkdir()  # os.replace onto a directory fails; _publish logs it
+        writer = StatusFileWriter(state_machine=sm, path=str(blocker))
+        await writer.write()
+        assert _progress.read_live("inv-w") is not None
+
+    async def test_the_clear_never_runs_on_the_event_loop(self, sm, tmp_path, _progress, monkeypatch):
+        """#5988: on the slow disk this feature exists for, a clear on the loop
+        stalls every coroutine. A heartbeat on the loop must keep ticking."""
+        import asyncio
+        import time
+
+        real_clear = _progress.clear
+
+        def slow_clear():
+            time.sleep(1.0)
+            real_clear()
+
+        # Warm the snapshot's first-call imports, which are not under test.
+        await StatusFileWriter(state_machine=sm, path=str(tmp_path / "warm.json")).write()
+        monkeypatch.setattr(_progress, "clear", slow_clear)
+        _progress.begin("post_check")
+        gaps: list[float] = []
+
+        async def heartbeat():
+            last = time.monotonic()
+            while True:
+                await asyncio.sleep(0.01)
+                now = time.monotonic()
+                gaps.append(now - last)
+                last = now
+
+        beat = asyncio.create_task(heartbeat())
+        await asyncio.sleep(0.02)
+        writer = StatusFileWriter(state_machine=sm, path=str(tmp_path / "status.json"))
+        await writer.write()
+        await asyncio.sleep(0.2)
+        beat.cancel()
+        assert not _progress.path().exists()
+        assert max(gaps) < 0.5, max(gaps)

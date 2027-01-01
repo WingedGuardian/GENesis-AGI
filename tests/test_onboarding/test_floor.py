@@ -10,8 +10,26 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from genesis.onboarding import floor as floor_mod
 from genesis.onboarding.floor import cc_oauth_present, compute_floor
+
+
+@pytest.fixture(autouse=True)
+def _shipped_routing_config_only(monkeypatch, tmp_path):
+    """Point the floor at a copy of the SHIPPED routing config. The router loads
+    a ``model_routing.local.yaml`` sitting beside the base file, and the shared
+    config isolation does not cover that resolver, so without this every
+    derivation test would read the install's own overlay."""
+    copy = tmp_path / "shipped-routing" / "model_routing.yaml"
+    copy.parent.mkdir()
+    copy.write_text(floor_mod._ROUTING_CONFIG_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(floor_mod, "_ROUTING_CONFIG_PATH", copy)
+    floor_mod._chain_referenced_cloud_provider_types.cache_clear()
+    yield
+    floor_mod._chain_referenced_cloud_provider_types.cache_clear()
+
 
 # --------------------------------------------------------------------------
 # cc_oauth_present() truth table
@@ -94,9 +112,9 @@ def _oauth(monkeypatch, value: bool) -> None:
     monkeypatch.setattr(floor_mod, "cc_oauth_present", lambda: value)
 
 
-# These run against the REAL version-controlled config/model_routing.yaml (the LLM
-# leg is derived from its enabled providers), so the provider names below reflect the
-# actual routing config.
+# These run against a copy of the shipped config/model_routing.yaml (the autouse
+# fixture above; the LLM leg is derived from its enabled providers), so the provider
+# names below reflect the actual routing config without any install-local overlay.
 
 
 def test_floor_met_when_all_three_legs_present(monkeypatch):
@@ -137,9 +155,8 @@ def test_anthropic_key_does_not_satisfy_llm_leg(monkeypatch):
 
 
 def test_nvidia_only_does_not_satisfy_llm_leg(monkeypatch):
-    # nvidia-nim-deepseek is still declared and enabled, but since 2026-10-07 no
-    # call-site chain references it (the account never answered), so an NVIDIA-only
-    # install has no usable cloud LLM: the same rule as the Qwen case below.
+    # NVIDIA NIM is in no shipped chain, so an NVIDIA-only install has no
+    # provider on any call site and does not satisfy the LLM leg.
     _oauth(monkeypatch, True)
     assert compute_floor({"API_KEY_NVIDIA_NIM": "x"}).llm_key_present is False
 
@@ -210,6 +227,7 @@ def test_config_derivation_only_chain_referenced_cloud_types():
     # Declared+enabled but referenced by NO chain → excluded:
     assert "qwen" not in types and "openai" not in types
     assert "xai" not in types and "minimax" not in types
+    # In no shipped chain → excluded:
     assert "nvidia_nim" not in types
     # Disabled providers are absent from cfg.providers entirely:
     assert "github" not in types
@@ -279,6 +297,48 @@ def test_invalidate_provider_type_cache_refreshes_derivation(monkeypatch, tmp_pa
 
         invalidate_provider_type_cache()
         assert _chain_referenced_cloud_provider_types() == ("mistral",)
+    finally:
+        _chain_referenced_cloud_provider_types.cache_clear()
+
+
+def test_fallback_only_type_counts_where_it_leads_a_chain(monkeypatch, tmp_path):
+    """A fallback-only type is skipped only on a chain where a counted keyed
+    provider sits ahead of it, judged on the merged config. An install whose
+    local overlay makes NIM a chain's first keyed provider still counts it."""
+    from genesis.onboarding.floor import _chain_referenced_cloud_provider_types
+
+    providers = (
+        "providers:\n"
+        "  groq-prov:\n"
+        "    type: groq\n"
+        "    model: llama\n"
+        "    free: true\n"
+        "  nim-prov:\n"
+        "    type: nvidia_nim\n"
+        "    model: nemotron\n"
+        "    free: true\n"
+    )
+    behind = tmp_path / "behind" / "model_routing.yaml"
+    behind.parent.mkdir()
+    behind.write_text(providers + "call_sites:\n  site_a:\n    chain: [groq-prov, nim-prov]\n")
+    leads = tmp_path / "leads" / "model_routing.yaml"
+    leads.parent.mkdir()
+    leads.write_text(
+        providers
+        + "call_sites:\n  site_a:\n    chain: [groq-prov, nim-prov]\n"
+        + "  site_b:\n    chain: [nim-prov, groq-prov]\n"
+    )
+    _chain_referenced_cloud_provider_types.cache_clear()
+    try:
+        monkeypatch.setattr(floor_mod, "_ROUTING_CONFIG_PATH", behind)
+        assert _chain_referenced_cloud_provider_types() == ("groq",)
+        _chain_referenced_cloud_provider_types.cache_clear()
+        monkeypatch.setattr(floor_mod, "_ROUTING_CONFIG_PATH", leads)
+        assert _chain_referenced_cloud_provider_types() == ("groq", "nvidia_nim")
+        # End to end: where NIM leads a chain, an NVIDIA-only install has a
+        # usable cloud LLM (the unconditional exclusion would fail this).
+        _oauth(monkeypatch, True)
+        assert compute_floor({"API_KEY_NVIDIA_NIM": "x"}).llm_key_present is True
     finally:
         _chain_referenced_cloud_provider_types.cache_clear()
 

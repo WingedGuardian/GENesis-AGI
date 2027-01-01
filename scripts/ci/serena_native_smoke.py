@@ -10,10 +10,12 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import serena
 import yaml
@@ -52,7 +54,7 @@ async def initialize(session, *, editable=True):
         raise AssertionError(
             'native check failed: not names.intersection({"activate_project", "switch_modes", "serena_repl"})'
         )
-    return len(names)
+    return names
 
 
 async def queries(session):
@@ -71,13 +73,28 @@ async def queries(session):
         raise AssertionError(references)
 
 
-async def check_clients(url, proxy, env, project, restart):
+async def check_clients(url, proxy, env, project, restart, sdk_python):
     async with (
         streamable_http_client(url) as (read, write),
         ClientSession(read, write) as direct,
     ):
-        count = await initialize(direct)
+        names = await initialize(direct)
         await queries(direct)
+        # Exercise the shared Claude SDK transport alongside the stock proxy and
+        # direct client, including a real language-server request and EOF.
+        sdk = StdioServerParameters(
+            command=sdk_python,
+            args=["-I", str(Path(__file__).resolve().parents[1] / "serena_stdio.py"),
+                  str(urlsplit(url).port)],
+            env=env,
+        )
+        async with (
+            stdio_client(sdk) as (sdk_read, sdk_write),
+            ClientSession(sdk_read, sdk_write) as session,
+        ):
+            if await initialize(session) != names:
+                raise AssertionError("SDK transport changed the tool set")
+            await asyncio.gather(queries(session), queries(direct))
         parameters = StdioServerParameters(
             command=str(proxy),
             env=env,
@@ -95,8 +112,8 @@ async def check_clients(url, proxy, env, project, restart):
             stdio_client(parameters) as (proxy_read, proxy_write),
             ClientSession(proxy_read, proxy_write) as proxied,
         ):
-            if not (await initialize(proxied) == count):
-                raise AssertionError("native check failed: await initialize(proxied) == count")
+            if await initialize(proxied) != names:
+                raise AssertionError("Terse transport changed the tool set")
             await queries(proxied)
             previous = (project / "sample.py").read_bytes()
             increment = 3 if restart else 2
@@ -115,7 +132,7 @@ async def check_clients(url, proxy, env, project, restart):
             if current == previous or f"return value + {increment}".encode() not in current:
                 raise AssertionError("native edit did not change the disposable source")
         await queries(direct)  # The other client's disconnect must not break this one.
-    return count
+    return len(names)
 
 
 @asynccontextmanager
@@ -189,8 +206,17 @@ async def run_provider(args, profile, root, log, restart):
     async with running_provider(args, profile, root, log) as (shared, pid, port, env):
         with patch.dict(os.environ, MAINPID=str(pid)):
             shared.ready(port, str(args.provider))
+        sdk_python = sys.executable
+        if profile == "claude-code":
+            # Stand in for the service manager with our own disposable process.
+            process = Path("/proc") / str(pid)
+            with (
+                patch.dict(shared.PORTS, {profile: port}),
+                patch.object(shared, "active_process", return_value=process),
+            ):
+                sdk_python = shared.shared_python(process, root / "project", profile)
         count = await check_clients(
-            f"http://127.0.0.1:{port}/mcp", args.proxy, env, root / "project", restart
+            f"http://127.0.0.1:{port}/mcp", args.proxy, env, root / "project", restart, sdk_python
         )
         print(
             json.dumps(

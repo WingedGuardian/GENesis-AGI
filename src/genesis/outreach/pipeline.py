@@ -26,6 +26,7 @@ from genesis.outreach.fresh_eyes import FreshEyesReview
 from genesis.outreach.governance import GovernanceGate
 from genesis.outreach.reply_waiter import DEFAULT_REPLY_TIMEOUT_S, ReplyWaiter
 from genesis.outreach.types import (
+    OWNER_ALERT_SUBJECTS,
     OWNER_RELAY_ALERT_SUBJECT,
     GovernanceVerdict,
     OutreachCategory,
@@ -97,19 +98,20 @@ class OutreachPipeline:
     """Main outreach orchestrator."""
 
     def _owner_relay_alert(self, request: OutreachRequest, recipient: str) -> bool:
-        """An owner-relay alert addressed to the configured owner, and nothing else.
+        """An owner alert addressed to the configured owner, and nothing else.
 
-        The one email that skips the autonomy gate: it tells the owner what a
-        relayed session did, so holding it for the owner's approval defeats it.
-        Only the configured owner address passes; no session can send the
-        reserved subject (outreach_send refuses it). Every other email stays gated.
+        The emails that skip the autonomy gate: the relay alert tells the owner
+        what a relayed session did, and the disk notice that cleanup cannot
+        relieve the disk, so holding either for the owner's approval defeats it.
+        Only the configured owner address passes; no session can send a reserved
+        subject (outreach_send refuses them). Every other email stays gated.
         """
         owner = self._recipients.get("email", "")
         return bool(
             owner
             and recipient == owner
             and request.category == OutreachCategory.ALERT
-            and request.email_subject == OWNER_RELAY_ALERT_SUBJECT
+            and request.email_subject in OWNER_ALERT_SUBJECTS
         )
 
     def channel_configured(self, channel: str) -> bool:
@@ -955,6 +957,18 @@ class OutreachPipeline:
             # blind (it requires a delivered_at row), so the retry cannot be
             # suppressed. A delivered message with no history row is an ERROR
             # to log loudly, never an exception to surface.
+            #
+            # The history row and its delivered_at are written in ONE insert
+            # (issue #4144): delivery is already confirmed here, so the row
+            # and timestamp commit together or not at all. The old
+            # create-then-record_delivery pair committed twice, and a stop
+            # between them left a committed success row with NULL
+            # delivered_at that delivered_topic_exists cannot recognize.
+            # What one write cannot close: a stop after the external send
+            # but BEFORE this commit leaves no row at all (the error path
+            # below logs that boundary loud). No transaction makes an
+            # external send exactly-once; this only removes the
+            # missing-timestamp state of an already-recorded success.
             try:
                 await outreach_crud.create(
                     self._db,
@@ -970,8 +984,8 @@ class OutreachPipeline:
                     labeled_surplus=1 if request.labeled_surplus else 0,
                     delivery_id=str(delivery_id),
                     content_hash=content_hash(request.context),
+                    delivered_at=now,
                 )
-                await outreach_crud.record_delivery(self._db, outreach_id, delivered_at=now)
             except Exception:  # noqa: BLE001 - post-send; a raise here resends a delivered message
                 logger.error(
                     "Outreach %s: history write failed AFTER delivery - dedup is blind to this send",
