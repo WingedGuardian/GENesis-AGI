@@ -120,7 +120,10 @@ def mock_subprocess(monkeypatch):
     return create
 
 
-async def _seed_task(db, task_id="t-001", plan_path="/tmp/plan.md", phase="pending", description="Test task"):
+async def _seed_task(
+    db, task_id="t-001", plan_path="/tmp/plan.md", phase="pending", description="Test task",
+    source="user",
+):
     """Insert a task row for testing."""
     token = await create_intake_token(db)
     await task_states.create(
@@ -130,6 +133,7 @@ async def _seed_task(db, task_id="t-001", plan_path="/tmp/plan.md", phase="pendi
         current_phase=phase,
         outputs=plan_path,
         intake_token=token,
+        source=source,
     )
 
 
@@ -1043,8 +1047,11 @@ class TestBlockSendsTheCard:
         assert await engine.execute("t-001") is False
         assert (await task_states.get_by_id(db, "t-001"))["current_phase"] == "blocked"
 
+    # A build-lane CODE step blocks too until the executor halt exists (owner
+    # ruling 3e548bb5, interim to edadad59, which routes it to that halt).
+    @pytest.mark.parametrize(("source", "step_type"), [("user", "research"), ("build_lane", "code")])
     async def test_json_failed_step_blocks_without_workaround(
-        self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
+        self, source, step_type, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
         mock_subprocess,
     ):
         """A model-reported failed step reaches the owner, not automatic recovery."""
@@ -1054,14 +1061,14 @@ class TestBlockSendsTheCard:
             ),
         )
         mock_decomposer.decompose = AsyncMock(return_value=[
-            {"idx": 0, "type": "research", "description": "Run checks", "complexity": "low", "dependencies": []},
+            {"idx": 0, "type": step_type, "description": "Run checks", "complexity": "low", "dependencies": []},
         ])
         workaround = AsyncMock()
         workaround.search = AsyncMock(
             return_value=WorkaroundResult(found=True, approach="Try different approach"),
         )
 
-        await _seed_task(db, plan_path=plan_file)
+        await _seed_task(db, plan_path=plan_file, source=source)
         engine = _make_engine(
             db, mock_invoker, mock_decomposer, mock_reviewer,
             workaround_searcher=workaround,
@@ -1076,6 +1083,8 @@ class TestBlockSendsTheCard:
         assert task["current_phase"] == "blocked"
         blocker = json.loads(task["blockers"])
         assert "Step reported failed" in blocker["description"]
+        # The owner's card offers Cancel only: the step may have done part of its work.
+        assert blocker["kind"] == "step_failed"
 
 
 # ---------------------------------------------------------------------------
