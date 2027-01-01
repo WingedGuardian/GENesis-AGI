@@ -205,6 +205,7 @@ async def test_no_unexpected_tables(db):
         "learned_rule_evidence",  # the owner words each learned rule rests on
         "learned_rules_history",  # one row per change to a learned rule
         "lesson_cap_reservations",  # cross-worker lesson cap holds (#4965)
+        "shared_db_write_counts",  # shared-connection discard counts (#4511)
     }
     for table in tables:
         assert table in known, f"Unexpected table: {table}"

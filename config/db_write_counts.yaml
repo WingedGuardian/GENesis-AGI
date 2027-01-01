@@ -1,0 +1,18 @@
+# Shared-connection discard counter (genesis.db.write_counts).
+#
+# The server and each session's MCP tool process share one SQLite connection
+# among their tasks. A ROLLBACK, a close or a reconnect on it discards every
+# OTHER task's uncommitted writes. Each such discard is counted in memory, by
+# kind and by whose writes they were, and saved to the shared_db_write_counts
+# table every 10 minutes and once when the process stops; health_status shows
+# the last 7 days.
+#
+# mode:
+#   "on"  — (default) count and save.
+#   "off" — count and save nothing. The log line naming each discard is
+#           unchanged either way.
+#
+# An invalid mode, or a file here or in the .local.yaml overlay that cannot be
+# read, reads as off. Re-read at every save, so a change takes effect within
+# 10 minutes, no restart needed. The environment switch GENESIS_DB_WRITE_COUNTS_DISABLED=1 forces off.
+mode: "on"

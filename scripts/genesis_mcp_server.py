@@ -292,6 +292,22 @@ async def _init_standalone_health_actions(db) -> None:
         )
 
 
+def _counting(lifespan, process: str):
+    """``lifespan`` with this process's shared-connection discard counts saved
+    (#4511): every 10 minutes from a background task, and once, bounded, after
+    the lifespan has closed its connection (so a discard by that close is
+    counted). Tool calls never wait on it; it writes on a connection of its own."""
+
+    @asynccontextmanager
+    async def _with_counts(server) -> AsyncIterator[None]:
+        from genesis.db.write_counts import flushing
+
+        async with flushing(_DEFAULT_DB, process=process), lifespan(server) as state:
+            yield state
+
+    return _with_counts
+
+
 def _prepare_health(*, external_profile: str | None = None) -> FastMCP:
     """Prepare the existing health server without starting its transport.
 
@@ -352,7 +368,7 @@ def _prepare_health(*, external_profile: str | None = None) -> FastMCP:
             await _browser_cleanup()
             await db.close()
 
-    mcp._lifespan = _lifespan
+    mcp._lifespan = _counting(_lifespan, "health")
     return mcp
 
 
@@ -485,7 +501,7 @@ def _prepare_memory(
         logger.error("DB not found at %s — memory MCP cannot start", _DEFAULT_DB)
         return
 
-    mcp._lifespan = _lifespan
+    mcp._lifespan = _counting(_lifespan, "memory")
     return mcp
 
 
@@ -538,7 +554,7 @@ def _bootstrap_recon(transport_kwargs: dict) -> None:
         logger.error("DB not found at %s — recon MCP cannot start", _DEFAULT_DB)
         return
 
-    mcp._lifespan = _lifespan
+    mcp._lifespan = _counting(_lifespan, "recon")
     _run_mcp(mcp, transport_kwargs)
 
 
@@ -588,7 +604,7 @@ def _bootstrap_outreach(transport_kwargs: dict) -> None:
         logger.error("DB not found at %s — outreach MCP cannot start", _DEFAULT_DB)
         return
 
-    mcp._lifespan = _lifespan
+    mcp._lifespan = _counting(_lifespan, "outreach")
     _run_mcp(mcp, transport_kwargs)
 
 
@@ -633,7 +649,7 @@ def _bootstrap_discord_bot(transport_kwargs: dict) -> None:
             if db is not None:
                 await db.close()
 
-    mcp._lifespan = _lifespan
+    mcp._lifespan = _counting(_lifespan, "discord-bot")
     _run_mcp(mcp, transport_kwargs)
 
 

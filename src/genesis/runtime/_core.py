@@ -841,6 +841,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             except Exception:
                 logger.exception("Failed to close recall read-only pool")
 
+        db_path = getattr(self._db, "_db_path", None) if self._db is not None else None
         if self._db is not None:
             try:
                 await self._db.close()
@@ -848,6 +849,17 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
                 logger.info("DB closed")
             except Exception:
                 logger.exception("Failed to close DB")
+
+        # The last discard counts (#4511), after the close so a discard by that
+        # close is counted, whether or not it succeeded. On a connection of its
+        # own, within a 5 s limit; it never raises out of shutdown.
+        if db_path is not None and str(db_path) != ":memory:":
+            try:
+                from genesis.db import write_counts
+
+                await write_counts.flush_within(db_path, process="server")
+            except Exception:
+                logger.warning("Final discard-count flush failed", exc_info=True)
 
         self._bootstrapped = False
         logger.info("GenesisRuntime shutdown complete")

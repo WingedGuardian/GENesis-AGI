@@ -368,6 +368,7 @@ class HealthDataService:
             cc_sessions,
             conversation_activity,
             cost,
+            db_write_events,
             deploy_health,
             eval_staleness,
             infrastructure,
@@ -445,6 +446,8 @@ class HealthDataService:
             # Reflex-arc nerve state (ingestor counters + signal aggregates).
             reflex(self._db),
             self._agent_api_snapshot(),
+            # Shared-connection discards, last 7 days (#4511); appended last.
+            db_write_events(self._db),
             return_exceptions=True,
         )
         # Isolate any failed section uniformly: one raising sub-snapshot degrades
@@ -471,6 +474,7 @@ class HealthDataService:
             r_deploy_health,
             r_reflex,
             r_agent_api,
+            r_db_write_events,
         ) = results
 
         # Surface infra probe healthy<->unhealthy transitions to the activity
@@ -513,6 +517,7 @@ class HealthDataService:
             "vcr": r_vcr,
             "reflex": r_reflex,
             "agent_api": r_agent_api,
+            "db_write_events": r_db_write_events,
         }
 
     async def _agent_api_snapshot(self):

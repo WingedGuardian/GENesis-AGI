@@ -409,3 +409,26 @@ async def test_tool_replaced_after_capture_is_neither_listed_nor_dispatched(runt
     reply = unpack(await call(runtime))
     assert reply.get("error") or reply["result"].get("isError")
     assert runtime.state.calls == 0
+
+
+@pytest.fixture
+def recorded_flushing(monkeypatch):
+    """Replaces the discard-count flusher before the app's lifespan starts."""
+    import contextlib
+
+    import genesis.db.write_counts as write_counts
+
+    calls = []
+
+    @contextlib.asynccontextmanager
+    async def fake(db_path, *, process):
+        calls.append(("enter", str(db_path), process))
+        yield
+        calls.append(("exit", str(db_path), process))
+
+    monkeypatch.setattr(write_counts, "flushing", fake)
+    return calls
+
+
+async def test_shared_service_saves_its_discard_counts(recorded_flushing, runtime):
+    assert recorded_flushing == [("enter", str(runtime.path), "shared-health")]

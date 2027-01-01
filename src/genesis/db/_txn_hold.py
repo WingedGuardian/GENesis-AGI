@@ -172,6 +172,7 @@ import sys
 import time
 import weakref
 
+from genesis.db import write_counts
 from genesis.db._slow_log import sql_label
 from genesis.env import sqlite_txn_hold_ms
 
@@ -575,6 +576,13 @@ class TxnHoldTracker:
         over = [w for key, w in untracked.items() if key is _OVERFLOW or not _same_task(key, ref)]
         if not theirs and not over:
             return  # a task undoing only its own writes is ordinary
+        # Counted before the rate limit below, so a repeat logged at INFO, or
+        # not logged, is counted too (#4511). Its own guard: a counting error
+        # must never cost the line.
+        try:
+            _count_discard(outcome, label, theirs, over)
+        except Exception:  # noqa: BLE001 - the count is best-effort
+            logger.debug("shared-connection discard count failed", exc_info=True)
         skipped = _due(
             ("writes", site, origin, tuple(sorted({(key[1], w[3]) for key, w in theirs})))
         )
@@ -598,6 +606,41 @@ class TxnHoldTracker:
             if over
             else "",
             f" (+{skipped} more at INFO since the last warning)" if skipped else "",
+        )
+
+
+def _closer_kind(outcome: str, label: str) -> str:
+    """The counter's closer kind, from the closing statement's word: an
+    ``unknown`` outcome is the engine's own ending; ``<close>`` and
+    ``<reconnect>`` are the connection's; anything else that discards is a
+    ROLLBACK (a cancelled one included)."""
+    if outcome == "unknown":
+        return "engine"
+    verb = _verb(label)
+    if verb == "<CLOSE>":
+        return "close"
+    if verb == "<RECONNECT>":
+        return "reconnect"
+    return "rollback"
+
+
+def _count_discard(outcome: str, label: str, theirs: list, over: list) -> None:
+    """One event per writer origin among the discarded writes (``theirs``
+    entries are ``(key, [rows, task, first, origin, upper])``), and one for the
+    writes past the writer cap (``over`` entries are ``[rows, task, upper]``)
+    under the origin ``others``. Synchronous: this runs under the connection's
+    lock."""
+    kind = _closer_kind(outcome, label)
+    by_origin: dict[str, list] = {}
+    for _key, w in theirs:
+        entry = by_origin.setdefault(w[3], [0, False])
+        entry[0] += w[0]
+        entry[1] = entry[1] or bool(w[4])
+    for origin, (rows, upper) in by_origin.items():
+        write_counts.record(outcome, kind, origin, rows=rows, upper=upper)
+    if over:
+        write_counts.record(
+            outcome, kind, "others", rows=sum(w[0] for w in over), upper=any(w[2] for w in over)
         )
 
 
@@ -631,8 +674,9 @@ def _emit(held_ms, opener, site, origin, task, closer, closer_site, loop_lag) ->
 
 
 def _reset() -> None:
-    """Clear the rate-limit tables (tests)."""
+    """Clear the rate-limit tables and the discard counter (tests)."""
     _last.clear()
     _suppressed.clear()
     _last_writes.clear()
     _suppressed_writes.clear()
+    write_counts._reset()

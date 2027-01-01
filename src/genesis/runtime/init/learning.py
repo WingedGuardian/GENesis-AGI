@@ -196,6 +196,20 @@ def _wire_drip_retention_jobs(scheduler, rt) -> None:
         except Exception as exc:
             rt.record_job_failure("deferred_work_prune", exc=exc)
             logger.exception("deferred_work prune failed")
+        # The shared-connection discard counts (#4511) keep 400 days, so a year
+        # of rates stays comparable. Its own try: a failure here (the table not
+        # migrated yet) is not the deferred_work prune's failure.
+        try:
+            from genesis.db import write_counts as _wc
+
+            counts_removed = await _wc.prune_older_than(rt._db)
+            if counts_removed:
+                logger.info(
+                    "shared_db_write_counts prune: removed %d rows (>%dd)",
+                    counts_removed, _wc.RETENTION_DAYS,
+                )
+        except Exception:
+            logger.warning("shared_db_write_counts prune failed", exc_info=True)
 
     scheduler.add_job(
         _prune_deferred_work,
@@ -406,6 +420,63 @@ def _wire_drip_retention_jobs(scheduler, rt) -> None:
         id="tool_call_outcomes_prune",
         max_instances=1,
         misfire_grace_time=3600,
+    )
+
+
+def _wire_write_count_jobs(scheduler, rt) -> None:
+    """Register the 10-minute flush of the shared-connection discard counts (#4511).
+
+    The write-tracking instrument counts, in memory, every discard of another
+    task's pending writes on the server's shared connection; this job adds the
+    counts to ``shared_db_write_counts`` on a connection of its own. The server
+    also flushes once in shutdown; where this scheduler does not run, the
+    counts wait for that. Their 400-day retention runs in the daily
+    ``deferred_work_prune`` job (``_wire_drip_retention_jobs``).
+    """
+    from apscheduler.triggers.cron import CronTrigger
+
+    from genesis.db import owned_write
+    from genesis.db import write_counts as _wc
+
+    _wc.prime_lever()  # read it here, not under the connection lock on a count
+    # A busy database defers a flush (the counts are kept); six deferrals in a
+    # row, an hour at this cadence with nothing saved, are reported as a failure.
+    deferrals = 0
+
+    async def _flush_write_counts() -> None:
+        nonlocal deferrals
+        path = getattr(rt._db, "_db_path", None) if rt._db is not None else None
+        if path is None or str(path) == ":memory:":
+            return
+        try:
+            from genesis.db import write_counts
+
+            await write_counts.flush(path, process="server", reraise=True)
+            deferrals = 0
+            rt.record_job_success("shared_db_write_counts_flush")
+        except owned_write.WriteBusy as exc:
+            # Another writer held the lock through every retry: the counts are
+            # kept for the next run, so one deferral is not a failure.
+            deferrals += 1
+            logger.info(
+                "shared_db_write_counts flush deferred (%d in a row): the database was busy",
+                deferrals,
+            )
+            if deferrals >= 6:
+                rt.record_job_failure("shared_db_write_counts_flush", exc=exc)
+            else:
+                rt.record_job_success("shared_db_write_counts_flush")
+        except Exception as exc:
+            # The flush kept its counts for the next run and logged the cause.
+            rt.record_job_failure("shared_db_write_counts_flush", exc=exc)
+
+    scheduler.add_job(
+        _flush_write_counts,
+        CronTrigger(minute="*/10", timezone=user_timezone()),
+        id="shared_db_write_counts_flush",
+        max_instances=1,
+        misfire_grace_time=600,
+        coalesce=True,
     )
 
 
@@ -1754,6 +1825,9 @@ async def init(rt: GenesisRuntime) -> None:
         # genesis.db drip-table retention (restart-safe CronTrigger; extracted to a
         # testable seam so the registration is covered, not just the crud prunes).
         _wire_drip_retention_jobs(rt._learning_scheduler, rt)
+
+        # Shared-connection discard counts: 10-minute flush to their table (#4511).
+        _wire_write_count_jobs(rt._learning_scheduler, rt)
 
         # Memory integrity Phase 0 — read-only consistency check + recall-health
         # probe (off-peak CronTrigger; mode-gated, self-persisting).

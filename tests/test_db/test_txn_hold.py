@@ -1394,3 +1394,222 @@ async def test_a_cursor_remembers_the_count_after_its_own_statement_is_observed(
     (line,) = _all_write_lines(caplog)
     assert "task=culprit; theirs: 1 row(s) task=fetcher " in line
     assert await _count(sconn) == 0
+
+
+# ── The discard counter (#4511) ──────────────────────────────────────────
+#
+# Every discard the line above names is also counted, per process, by
+# (event, closer kind, writer origin), BEFORE the line's rate limit, so a
+# repeat logged at INFO is counted too. The counter is flushed to a table
+# elsewhere (tests/test_db/test_write_counts.py).
+
+from genesis.db import write_counts  # noqa: E402
+
+
+@pytest.fixture
+def counts(monkeypatch):
+    monkeypatch.setattr(write_counts, "enabled", lambda: True)
+    write_counts._reset()
+    yield
+    write_counts._reset()
+
+
+def _key(event, closer, func):
+    return (event, closer, f"{__name__}:{func}")
+
+
+async def writes_waits_commits(sc, wrote, go):
+    await sc.execute("INSERT INTO t VALUES (1)")
+    wrote.set()
+    await go.wait()
+    await sc.commit()
+
+
+async def _forced_interleave(sc):
+    """Task A writes and waits, task B rolls back, task A commits (#4511)."""
+    go, wrote = asyncio.Event(), asyncio.Event()
+    victim = asyncio.create_task(writes_waits_commits(sc, wrote, go), name="victim")
+    await asyncio.wait_for(wrote.wait(), 30)
+    await _as_task("culprit", culprit_rolls_back, sc)
+    go.set()
+    await victim
+
+
+@contextlib.asynccontextmanager
+async def _each_turn_held(ms=2.0):
+    """The lagged arm: a task that blocks the event loop for ``ms`` on every
+    turn it gets, so each turn of the loop is held that long."""
+    import time
+
+    stop = asyncio.Event()
+
+    async def hog():
+        while not stop.is_set():
+            time.sleep(ms / 1000)
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(hog())
+    try:
+        yield
+    finally:
+        stop.set()
+        await task
+
+
+@pytest.mark.parametrize("lagged", [False, True], ids=["prompt", "each-turn-held-2ms"])
+async def test_a_forced_interleave_is_counted_with_the_writers_origin_and_rows(
+    sconn, clock, caplog, counts, lagged
+):
+    arm = _each_turn_held() if lagged else contextlib.nullcontext()
+    async with arm:
+        with caplog.at_level(logging.INFO, logger=LOGGER):
+            await _forced_interleave(sconn)
+            first = write_counts.take()
+            await _forced_interleave(sconn)  # within 60 s: logged at INFO, still counted
+    assert first == {_key("discarded", "rollback", "writes_waits_commits"): [1, 1, 0]}
+    assert write_counts.take() == first
+    assert len(_write_records(caplog)) == 1
+    assert len(_write_records(caplog, logging.INFO)) == 1
+
+
+async def test_three_tasks_writing_from_one_origin_are_one_event(sconn, caplog, counts):
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        for name in ("one", "two", "three"):
+            await _as_task(name, victim_writes, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    assert write_counts.take() == {_key("discarded", "rollback", "victim_writes"): [1, 3, 0]}
+
+
+async def test_a_task_rolling_back_only_its_own_writes_is_not_counted(sconn, counts):
+    async def writes_then_rolls_back(sc):
+        await victim_writes(sc)
+        await sc.rollback()
+
+    await _as_task("alone", writes_then_rolls_back, sconn)
+    assert write_counts.take() == {}
+
+
+async def test_a_close_over_another_tasks_write_is_counted_as_close(sconn, counts):
+    async def closes(sc):
+        await sc.close()
+
+    await _as_task("victim", victim_writes, sconn)
+    await _as_task("culprit", closes, sconn)
+    assert write_counts.take() == {_key("discarded", "close", "victim_writes"): [1, 1, 0]}
+
+
+async def test_a_reconnect_over_another_tasks_write_is_counted_as_reconnect(
+    tmp_path, clock, counts
+):
+    path = str(tmp_path / "reconnect.db")
+    opened = []
+
+    async def reconnect():
+        opened.append(await aiosqlite.connect(path))
+        return opened[-1]
+
+    async def hits_the_lock_limit(shared):
+        with pytest.raises(sqlite3.OperationalError):
+            await shared._handle_lock_error(sqlite3.OperationalError("database is locked"))
+
+    try:
+        opened.append(await aiosqlite.connect(path))
+        sc = SerializedConnection(opened[0], reconnect_fn=reconnect)
+        object.__setattr__(sc, "_max_errors", 1)
+        await sc.execute("CREATE TABLE t (x INTEGER)")
+        await sc.commit()
+        await _as_task("victim", victim_writes, sc)
+        await _as_task("culprit", hits_the_lock_limit, sc)
+        assert write_counts.take() == {_key("discarded", "reconnect", "victim_writes"): [1, 1, 0]}
+    finally:
+        for c in opened:
+            with contextlib.suppress(Exception):
+                await c.close()
+
+
+async def test_an_ending_by_the_engine_is_counted_as_unknown_engine(sconn, counts):
+    await sconn.execute("CREATE TABLE u (y INTEGER PRIMARY KEY)")
+    await sconn.execute("INSERT INTO u VALUES (1)")
+    await sconn.commit()
+
+    async def conflict_rolls_everything_back(sc):
+        with pytest.raises(sqlite3.IntegrityError):
+            await sc.execute("INSERT OR ROLLBACK INTO u VALUES (1)")
+
+    await _as_task("victim", victim_writes, sconn)
+    await _as_task("other", conflict_rolls_everything_back, sconn)
+    assert write_counts.take() == {_key("unknown", "engine", "victim_writes"): [1, 1, 0]}
+
+
+async def test_a_cancelled_rollback_is_counted_as_rollback(clock, counts):
+    tracker = _txn_hold.TxnHoldTracker()
+
+    async def writes():
+        tracker.observe(False, "SELECT 1", changes=0)
+        tracker.observe(True, "INSERT INTO t VALUES (1)", changes=1)
+
+    async def is_cancelled():
+        tracker.observe(True, "ROLLBACK", cancelled=True, changes=1)
+
+    async def comes_next():
+        tracker.observe(False, "SELECT 1", changes=1)
+
+    await _as_task("victim", writes)
+    await _as_task("closer", is_cancelled)
+    await _as_task("bystander", comes_next)
+    assert write_counts.take() == {_key("discarded", "rollback", "writes"): [1, 1, 0]}
+
+
+async def test_writers_past_the_cap_are_counted_as_others(sconn, counts, monkeypatch):
+    monkeypatch.setattr(_txn_hold, "_MAX_WRITERS", 1)
+    await _as_task("first", victim_writes, sconn)
+    await _as_task("second", victim_writes, sconn, 2)
+    await _as_task("culprit", culprit_rolls_back, sconn)
+    assert write_counts.take() == {
+        _key("discarded", "rollback", "victim_writes"): [1, 1, 0],
+        ("discarded", "rollback", "others"): [1, 2, 0],
+    }
+
+
+async def test_an_upper_bound_row_count_is_flagged(sconn, counts):
+    async def writes_until_one_fails(sc):
+        await sc.execute("CREATE TABLE u (y INTEGER PRIMARY KEY)")
+        with pytest.raises(sqlite3.IntegrityError):
+            await sc.executemany("INSERT INTO u VALUES (?)", [(1,), (2,), (1,)])
+
+    await _as_task("victim", writes_until_one_fails, sconn)
+    await _as_task("culprit", culprit_rolls_back, sconn)
+    # The origin of a failed executemany's rows is the instrument's to resolve
+    # (credited after the call raised); the count pins only the flag.
+    (((event, closer, _origin), value),) = write_counts.take().items()
+    assert (event, closer, value) == ("discarded", "rollback", [1, 2, 1])
+
+
+async def test_a_counting_error_leaves_the_warning_line_intact(sconn, caplog, counts, monkeypatch):
+    def _broken(*a, **kw):
+        raise RuntimeError("counter broke")
+
+    monkeypatch.setattr(write_counts, "record", _broken)
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", victim_writes, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    (line,) = _write_records(caplog)
+    assert "outcome=discarded by=ROLLBACK " in line
+
+
+async def test_with_the_lever_off_nothing_is_counted_and_the_line_is_unchanged(
+    sconn, caplog, counts, monkeypatch
+):
+    monkeypatch.setattr(write_counts, "enabled", lambda: False)
+    write_counts.prime_lever()  # a count never reads the lever itself
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _as_task("victim", victim_writes, sconn)
+        await _as_task("culprit", culprit_rolls_back, sconn)
+    assert write_counts.take() == {}
+    assert len(_write_records(caplog)) == 1
+
+
+def test_the_test_reset_clears_the_counter_too(counts):
+    write_counts.record("discarded", "rollback", "a:f", rows=1)
+    _txn_hold._reset()
+    assert write_counts.take() == {}

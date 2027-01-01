@@ -96,6 +96,9 @@ class StandaloneHealthDataService:
             # Reflex ingestor counters written by StatusFileWriter (live in
             # the server process; slightly stale here by design).
             "reflex": {"ingestor": data.get("reflex")} if data.get("reflex") else {},
+            # Read from the DB by _enrich_from_db; this stays when it did not
+            # run or did not reach it in its time.
+            "db_write_events": {"status": "not_read"},
         }
 
         # The server's in-memory surplus pulse, carried through this file because
@@ -243,6 +246,14 @@ class StandaloneHealthDataService:
             result["outreach_stats"] = await outreach_stats(self._db)
         except Exception:
             logger.warning("Outreach snapshot failed in standalone mode", exc_info=True)
+
+        # Shared-connection discards, last 7 days (#4511): one indexed read.
+        try:
+            from genesis.observability.snapshots.db_write_events import db_write_events
+
+            result["db_write_events"] = await db_write_events(self._db)
+        except Exception:
+            logger.warning("Discard-count snapshot failed in standalone mode", exc_info=True)
 
 
 _MCP_CRASH_DIR = Path.home() / ".genesis" / "mcp_crashes"

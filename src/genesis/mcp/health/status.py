@@ -40,6 +40,7 @@ async def _impl_health_status() -> dict:
         "provider_activity": provider_activity,
         "vcr": snap.get("vcr", {}),
         "reflex": snap.get("reflex", {}),
+        "db_write_events": snap.get("db_write_events", {}),
     }
 
 

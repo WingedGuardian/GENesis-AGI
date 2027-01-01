@@ -158,3 +158,191 @@ async def test_codex_inventory_has_its_own_retention_cutoff(db, monkeypatch):
         sched.shutdown(wait=False)
     remaining = await db.execute_fetchall("SELECT event_type FROM events ORDER BY timestamp")
     assert [row[0] for row in remaining] == ["ordinary_event", inventory.EVENT_TYPE]
+# ── The discard-count flush and its retention (#4511) ─────────────────────
+
+
+class _RecordingRT(_StubRT):
+    def __init__(self, db):
+        self._db = db
+        self.ok: list = []
+        self.failed: list = []
+
+    def record_job_success(self, name):
+        self.ok.append(name)
+
+    def record_job_failure(self, name, *_a, **_kw):
+        self.failed.append(name)
+
+
+async def test_the_discard_count_flush_runs_every_ten_minutes():
+    from genesis.runtime.init.learning import _wire_write_count_jobs
+
+    sched = AsyncIOScheduler()
+    _wire_write_count_jobs(sched, _StubRT())
+    sched.start(paused=True)
+    try:
+        job = sched.get_job("shared_db_write_counts_flush")
+        assert job is not None
+        assert isinstance(job.trigger, CronTrigger)
+        assert str(job.trigger.fields[job.trigger.FIELD_NAMES.index("minute")]) == "*/10"
+        assert job.max_instances == 1
+        assert job.misfire_grace_time == 600
+        assert job.coalesce is True
+    finally:
+        sched.shutdown(wait=False)
+
+
+async def test_the_flush_job_saves_the_servers_counts_and_records_success(tmp_path, monkeypatch):
+    from genesis.db import write_counts
+    from genesis.runtime.init.learning import _wire_write_count_jobs
+
+    class _Shared:
+        _db_path = tmp_path / "genesis.db"
+
+    flushed = []
+
+    async def fake_flush(path, *, process, reraise=False, lock_wait_ms=None):
+        flushed.append((path, process, reraise))
+        return 0
+
+    monkeypatch.setattr(write_counts, "flush", fake_flush)
+    rt = _RecordingRT(_Shared())
+    sched = AsyncIOScheduler()
+    _wire_write_count_jobs(sched, rt)
+    sched.start(paused=True)
+    try:
+        await sched.get_job("shared_db_write_counts_flush").func()
+    finally:
+        sched.shutdown(wait=False)
+    assert flushed == [(tmp_path / "genesis.db", "server", True)]
+    assert rt.ok == ["shared_db_write_counts_flush"]
+
+
+async def test_a_busy_database_defers_the_flush_and_is_not_a_failure(tmp_path, monkeypatch):
+    from genesis.db import owned_write, write_counts
+    from genesis.runtime.init.learning import _wire_write_count_jobs
+
+    class _Shared:
+        _db_path = tmp_path / "genesis.db"
+
+    async def busy_flush(path, *, process, reraise=False, lock_wait_ms=None):
+        raise owned_write.WriteBusy("held through every retry")
+
+    monkeypatch.setattr(write_counts, "flush", busy_flush)
+    rt = _RecordingRT(_Shared())
+    sched = AsyncIOScheduler()
+    _wire_write_count_jobs(sched, rt)
+    sched.start(paused=True)
+    try:
+        await sched.get_job("shared_db_write_counts_flush").func()
+    finally:
+        sched.shutdown(wait=False)
+    assert rt.ok == ["shared_db_write_counts_flush"] and rt.failed == []
+
+
+async def test_six_deferrals_in_a_row_are_a_failure_and_a_save_resets_them(
+    tmp_path, monkeypatch
+):
+    from genesis.db import owned_write, write_counts
+    from genesis.runtime.init.learning import _wire_write_count_jobs
+
+    class _Shared:
+        _db_path = tmp_path / "genesis.db"
+
+    busy = {"on": True}
+
+    async def sometimes_busy(path, *, process, reraise=False, lock_wait_ms=None):
+        if busy["on"]:
+            raise owned_write.WriteBusy("held through every retry")
+        return 0
+
+    monkeypatch.setattr(write_counts, "flush", sometimes_busy)
+    rt = _RecordingRT(_Shared())
+    sched = AsyncIOScheduler()
+    _wire_write_count_jobs(sched, rt)
+    sched.start(paused=True)
+    try:
+        job = sched.get_job("shared_db_write_counts_flush").func
+        for _ in range(5):
+            await job()
+        assert rt.failed == [] and len(rt.ok) == 5
+        await job()
+        assert rt.failed == ["shared_db_write_counts_flush"]
+        busy["on"] = False
+        await job()
+        busy["on"] = True
+        await job()  # one deferral after a save: not a failure
+        assert rt.failed == ["shared_db_write_counts_flush"]
+    finally:
+        sched.shutdown(wait=False)
+
+
+async def test_a_failed_flush_is_a_job_failure(tmp_path, monkeypatch):
+    from genesis.db import write_counts
+    from genesis.runtime.init.learning import _wire_write_count_jobs
+
+    class _Shared:
+        _db_path = tmp_path / "genesis.db"
+
+    async def failing_flush(path, *, process, reraise=False, lock_wait_ms=None):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(write_counts, "flush", failing_flush)
+    rt = _RecordingRT(_Shared())
+    sched = AsyncIOScheduler()
+    _wire_write_count_jobs(sched, rt)
+    sched.start(paused=True)
+    try:
+        await sched.get_job("shared_db_write_counts_flush").func()
+    finally:
+        sched.shutdown(wait=False)
+    assert rt.failed == ["shared_db_write_counts_flush"] and rt.ok == []
+
+
+@pytest.mark.parametrize("path", [None, ":memory:"])
+async def test_the_flush_job_skips_a_database_with_no_file(monkeypatch, path):
+    from genesis.db import write_counts
+    from genesis.runtime.init.learning import _wire_write_count_jobs
+
+    class _Shared:
+        _db_path = path
+
+    async def fake_flush(*a, **kw):
+        raise AssertionError("flushed a database with no file")
+
+    monkeypatch.setattr(write_counts, "flush", fake_flush)
+    rt = _RecordingRT(_Shared())
+    sched = AsyncIOScheduler()
+    _wire_write_count_jobs(sched, rt)
+    sched.start(paused=True)
+    try:
+        await sched.get_job("shared_db_write_counts_flush").func()
+    finally:
+        sched.shutdown(wait=False)
+    assert rt.failed == []
+
+
+async def test_the_daily_prune_drops_discard_counts_past_400_days(db):
+    from datetime import UTC, datetime, timedelta
+
+    def _day(ago):
+        return (datetime.now(UTC) - timedelta(days=ago)).strftime("%Y-%m-%d")
+
+    for ago in (401, 10):
+        await db.execute(
+            "INSERT INTO shared_db_write_counts VALUES (?, 'server', 'discarded', 'rollback', "
+            "'a:f', 1, 1, 0)",
+            (_day(ago),),
+        )
+    await db.commit()
+    rt = _RecordingRT(db)
+    sched = AsyncIOScheduler()
+    _wire_drip_retention_jobs(sched, rt)
+    sched.start(paused=True)
+    try:
+        await sched.get_job("deferred_work_prune").func()
+    finally:
+        sched.shutdown(wait=False)
+    rows = await db.execute_fetchall("SELECT day FROM shared_db_write_counts")
+    assert [r[0] for r in rows] == [_day(10)]
+    assert rt.ok == ["deferred_work_prune"]
