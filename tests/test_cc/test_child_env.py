@@ -204,13 +204,42 @@ _ADMISSION_EXEMPT: dict[str, str] = {
 }
 
 
+# Modules the flag-based match finds that start another vendor's CLI, never
+# Claude Code. The match is deliberately blind to the binary's name, so a CLI
+# whose print mode shares Claude Code's flag spellings is found too; it is
+# named here, with why, rather than hidden from the match.
+_NOT_CLAUDE: dict[str, str] = {
+    "util/agy_cli.py": (
+        "starts the Antigravity CLI, whose own print-mode flags are -p, --model and "
+        "--output-format; no Claude Code variable reaches it (its environment is a fixed "
+        "allow-list), and it reads nothing from the checkout before exec (a scratch workspace)"
+    ),
+}
+
+
+def _matches(tree: ast.AST) -> bool:
+    return _spawns_a_session(tree) or _carries_cc_flags(tree) or _marks_dispatched(tree)
+
+
 def _spawn_sites() -> list[Path]:
     sites = []
     for p in SRC.rglob("*.py"):
-        tree = ast.parse(p.read_text(), str(p))
-        if _spawns_a_session(tree) or _carries_cc_flags(tree) or _marks_dispatched(tree):
+        if p.relative_to(SRC).as_posix() in _NOT_CLAUDE:
+            continue
+        if _matches(ast.parse(p.read_text(), str(p))):
             sites.append(p)
     return sorted(sites)
+
+
+def test_each_module_named_as_not_claude_is_still_found_by_the_match():
+    """An entry the match no longer finds is stale: remove it, so it cannot
+    hide a later Claude launch added to the same file."""
+    stale = [
+        rel
+        for rel in _NOT_CLAUDE
+        if not (SRC / rel).is_file() or not _matches(ast.parse((SRC / rel).read_text()))
+    ]
+    assert stale == [], stale
 
 
 def test_the_enumeration_finds_the_known_spawn_sites():

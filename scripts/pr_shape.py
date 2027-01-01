@@ -257,11 +257,15 @@ def _diff_git_paths(rest: str) -> tuple[str | None, str | None]:
 
 
 class _FileState:
-    def __init__(self, fallback: str) -> None:
-        self.fallback = fallback
+    def __init__(self, header: str) -> None:
+        self.header = header
+        self.source_header: str | None = None
+        self.git_paths = _diff_git_paths(header)
+        self.fallback = self.git_paths[1] or header
         self.new_path: str | None = None
         self.old_path: str | None = None
         self.rename_to: str | None = None
+        self.mode_change: tuple[str, str] | None = None
         self.binary = self.unparseable = self.in_hunk = self.seen_hunk = False
         self.headers = False  # a `---` or `+++` line, which git writes only before hunks
         # Where the record's header region stands: "ext" (extended headers), "minus"
@@ -313,19 +317,50 @@ _EXTENDED_HEADERS = (
     "index ",
 )
 
+# Git emits a deletion followed by a creation for a type change. The final
+# three mode digits are permissions, so 100644 and 100755 are one type.
+_TYPE_CHANGE_MODE_RE = re.compile(r"(deleted|new) file mode (100(?:644|755)|120000|160000)")
+
 #: Reported in ``unparseable`` when text comes before the first ``diff --git``.
 PREAMBLE = "text before the first diff --git"
+
+
+def _is_type_change(old: _FileState, new: _FileState, path: str) -> bool:
+    return (
+        old.mode_change is not None
+        and new.mode_change is not None
+        and old.mode_change[0] == "deleted"
+        and new.mode_change[0] == "new"
+        and old.mode_change[1] != new.mode_change[1]
+        and not (old.unparseable or new.unparseable or old.rename_to or new.rename_to)
+        and old.path == new.path == path
+        and old.new_path is None
+        and new.old_path is None
+        and old.raw_added == new.raw_removed == 0
+    )
 
 
 def _open_hunk(f: _FileState, line: str) -> None:
     m = _HUNK_RE.match(line)
     if m:
-        f.old_rem = int(m.group(2) or 1)
-        f.new_rem = int(m.group(4) or 1)
-        f.in_hunk = f.old_rem > 0 or f.new_rem > 0
-        f.seen_hunk = True
+        try:
+            old_rem = int(m.group(2) or 1)
+            new_rem = int(m.group(4) or 1)
+        except ValueError:
+            # An excessive digit count exceeds Python's integer conversion
+            # limit; diagnose it as unparseable rather than raising (the
+            # limit itself stays enabled).
+            f.unparseable = True
+            f.seen_hunk = True
+            f.in_hunk = False
+        else:
+            f.old_rem = old_rem
+            f.new_rem = new_rem
+            f.in_hunk = f.old_rem > 0 or f.new_rem > 0
+            f.seen_hunk = True
     else:
         f.unparseable = True
+        f.seen_hunk = True
 
 
 def count_diff(diff_text: str) -> dict:
@@ -349,8 +384,7 @@ def count_diff(diff_text: str) -> dict:
             # counts left, headers with no hunk, or no header line at all).
             if current is not None and _record_incomplete(current):
                 current.unparseable = True
-            _a, b = _diff_git_paths(line[len("diff --git ") :])
-            files.append(_FileState(b if b is not None else line[len("diff --git ") :]))
+            files.append(_FileState(line[len("diff --git ") :]))
             current = files[-1]
             continue
         if current is None:
@@ -412,16 +446,20 @@ def count_diff(diff_text: str) -> dict:
             if line and not line[0].isalpha():
                 current.unparseable = True
         elif stage == "ext" and line.startswith(_EXTENDED_HEADERS):
-            if line.startswith("rename to "):
-                current.rename_to = _unquote(line[len("rename to ") :].strip())
+            if line.startswith(("rename from ", "copy from ")):
+                current.source_header = line
+            elif line.startswith("rename to "):
+                current.rename_to = _unquote(line[len("rename to ") :])
+            elif current.header_lines == 1 and (mode := _TYPE_CHANGE_MODE_RE.fullmatch(line)):
+                current.mode_change = (mode[1], mode[2][:3])
         elif stage == "ext" and line.startswith("--- "):
             current.headers, current.stage = True, "minus"
-            path = _unquote(line[4:].strip())
+            path = _unquote(line[4:].removesuffix("\t"))
             if path != "/dev/null":
                 current.old_path = path[2:] if path.startswith("a/") else path
         elif stage == "minus" and line.startswith("+++ "):
             current.stage = "plus"
-            path = _unquote(line[4:].strip())
+            path = _unquote(line[4:].removesuffix("\t"))
             if path != "/dev/null":
                 current.new_path = path[2:] if path.startswith("b/") else path
         elif stage == "plus" and line.startswith("@@"):
@@ -439,6 +477,25 @@ def count_diff(diff_text: str) -> dict:
     # headers reached no hunk was cut between them.
     if current is not None and _record_incomplete(current):
         current.unparseable = True
+
+    first_record: dict[tuple[str, str | None], int] = {}
+    type_changes = 0
+    # Decoded names can collide. Keep Git's exact spelling and the source
+    # header, which disambiguates unquoted renames containing " b/".
+    for index, file in enumerate(files):
+        first = first_record.setdefault((file.header, file.source_header), index)
+        if first == index:
+            continue
+        a, b = file.git_paths
+        if (
+            first == index - 1
+            and a is not None
+            and a == b
+            and _is_type_change(files[first], file, a)
+        ):
+            type_changes += 1
+        else:
+            file.unparseable = True
 
     # Each side of a rename is excluded on its OWN path: a test-bound half
     # contributes nothing while the counted half is keyed under its path.
@@ -504,7 +561,7 @@ def count_diff(diff_text: str) -> dict:
         "totals": {
             "additions": sum(f.raw_added for f in files),
             "deletions": sum(f.raw_removed for f in files),
-            "files": len(files),
+            "files": len(files) - type_changes,
         },
         "band": band,
     }
@@ -531,6 +588,11 @@ def parse_shape(body: str | None) -> str | None:
     return None
 
 
+# Keep both Git callers on the same paths even with diff.noprefix or
+# diff.mnemonicPrefix set in the local configuration.
+DIFF_PREFIXES = ("--src-prefix=a/", "--dst-prefix=b/")
+
+
 def branch_diff(base: str, head: str = "HEAD", cwd: str | None = None) -> str | None:
     """``git diff -M <base>...<head>`` through review_scope's hardened runner, or None.
 
@@ -538,7 +600,9 @@ def branch_diff(base: str, head: str = "HEAD", cwd: str | None = None) -> str | 
     ``diff`` forms write lines git's patch format has no place for, which the
     parser would mark unparseable."""
     scope = _load_sibling("review_scope.py", "_review_scope_for_pr_shape")
-    return scope._git(["diff", "--no-color", "--submodule=short", "-M", f"{base}...{head}"], cwd)
+    return scope._git(
+        ["diff", "--no-color", "--submodule=short", "-M", *DIFF_PREFIXES, f"{base}...{head}"], cwd
+    )
 
 
 _EXPECT_KEYS = ("additions", "deletions", "changedFiles")
