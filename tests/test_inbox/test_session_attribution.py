@@ -248,6 +248,63 @@ async def test_sequential_same_model_failures_in_one_scan_each_reach_their_manag
 
 
 @pytest.mark.asyncio
+async def test_a_finished_batchs_owed_count_reaches_the_live_stream(
+    monitor,
+    inbox_dir,
+    mock_invoker,
+    mock_session_manager,
+    db,
+    monkeypatch,
+):
+    """#5141: the batch's session ends with its CC invocation, so the count it
+    still owes is flushed then, against its own session, stamped when written.
+    The dashboard's live stream pages forward with ``since=<newest timestamp
+    it has seen>``; a summary back-dated behind that cursor was stored but never
+    shown. This one is returned by the next poll."""
+    from datetime import UTC, datetime, timedelta
+
+    from genesis.db.crud import events as events_crud
+
+    (inbox_dir / "Note.md").write_text("https://example.com/first")
+    ticks = iter(range(1000))
+    start = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+    bus = GenesisEventBus(clock=lambda: start + timedelta(seconds=next(ticks)))
+    bus.enable_persistence(db)
+    monkeypatch.setattr(invoker_module, "_runtime_event_bus", lambda: bus)
+    monkeypatch.setattr(invoker_module, "_failure_event_state", {})
+    cursor_at_flush: list[str] = []
+
+    async def invoke(invocation):
+        exc = CCError("synthetic transport error")
+        for _ in range(2):  # one emitted, one swallowed: this session owes 1
+            await invoker_module._emit_invocation_failed_event(exc, invocation, streaming=False)
+        # What a stream poll right now would hold as its cursor: the newest event.
+        cursor_at_flush.append(max(e.timestamp for e in bus._ring))
+        raise exc
+
+    mock_invoker.run.side_effect = invoke
+    try:
+        await monitor.check_once()
+        await bus.stop()
+        rows = await events_crud.query(
+            db, event_type="cc.invocation_failed", since=cursor_at_flush[0]
+        )
+        def details(row):
+            raw = row["details"] or {}
+            return json.loads(raw) if isinstance(raw, str) else raw
+
+        summaries = [r for r in rows if details(r).get("retired")]
+        assert len(summaries) == 1
+        assert summaries[0]["session_id"] == "sess-bg-1"
+        assert details(summaries[0])["coalesced"] == 1
+        assert summaries[0]["timestamp"] > cursor_at_flush[0]
+        assert details(summaries[0])["last_failure_at"]
+        assert invoker_module._failure_event_state == {}
+    finally:
+        await bus.stop()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_monitors_keep_their_own_context(
     monitor,
     inbox_dir,

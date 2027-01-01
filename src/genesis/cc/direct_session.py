@@ -1415,15 +1415,26 @@ class DirectSessionRunner:
         (genesis.util.inflight), so its WHOLE life is reported: the wait for a
         runner slot, the Claude run, and the storing, auditing and delivery after
         it. ``shutdown`` cancels it anywhere in that span. The unit closes when
-        the task does (a done-callback), whichever way it ends."""
-        with within(unit):
-            if request.managed:
-                from genesis.cc.managed_session import run_managed
+        the task does (a done-callback), whichever way it ends.
 
-                return await run_managed(
-                    self, request, session_id, self._managed_cancel[session_id]
-                )
-            return await self._run_session(request, session_id)
+        The session ends here too, direct or managed: the CC failure counts it
+        still owes are flushed, however the run ended (#5141). By id, not from
+        the ambient context: a managed run sets its session in a child task."""
+        from genesis.cc.invoker import flush_session_failure_counts
+
+        with within(unit):
+            try:
+                if request.managed:
+                    from genesis.cc.managed_session import run_managed
+
+                    return await run_managed(
+                        self, request, session_id, self._managed_cancel[session_id]
+                    )
+                return await self._run_session(request, session_id)
+            finally:
+                # Observability only: it must not mask the run's own outcome.
+                with contextlib.suppress(Exception):
+                    await flush_session_failure_counts(session_id)
 
     async def shutdown(self, *, grace_s: float = 10.0) -> int:
         """Cancel in-flight session tasks and await their handlers.
