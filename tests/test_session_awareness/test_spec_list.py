@@ -568,3 +568,67 @@ async def test_an_unreadable_plan_makes_plan_counts_unknown_and_a_named_spec_doe
     assert view["plans"]["total"] is None
     # The plans folder is also a stray-search place, so b.md might have been one.
     assert view["strays_complete"] is False
+
+
+@pytest.mark.parametrize("value", ["[12, two]", "[12, ²]", "[12, ①]", "[12, ١٢]"])
+def test_issue_numbers_never_raise_on_unicode_digits(value):
+    # A header value aborting the whole listing would hide every spec.
+    assert lst._issue_numbers(value) == [12]
+
+
+async def _one_spec_linked_and_planned(home, db, name):
+    await links(db, [link(name, 7, "open")])
+    (home["plans"] / "p.md").write_text(f"---\nstatus: active\nspec: {name}\n---\n")
+
+
+async def test_an_unreadable_specs_folder_makes_orphans_and_unlinked_plans_unknown(
+    home, db, monkeypatch
+):
+    spec(home["specs"], "2026-12-01-a-design.md", "approved")
+    await _one_spec_linked_and_planned(home, db, "2026-12-01-a-design.md")
+    view = await lst.build_spec_list(db, now=NOW)
+    assert view["orphan_spec_names"] == [] and view["plans"]["without_a_listed_spec"] == {}
+    real_scan = lst._scan
+    monkeypatch.setattr(
+        lst, "_scan", lambda f: ("unknown", []) if f == home["specs"] else real_scan(f)
+    )
+    view = await lst.build_spec_list(db, now=NOW)
+    assert view["counts"] is None
+    assert view["orphan_spec_names"] is None
+    assert view["plans"]["without_a_listed_spec"] is None
+    # Counts that never compare against the set of specs stay numbers.
+    assert view["plans"]["total"] == 1 and view["plans"]["neither_spec_form"] == 0
+
+
+async def test_an_unreadable_file_that_only_its_text_makes_a_spec_makes_counts_unknown(
+    home, db, monkeypatch
+):
+    (home["specs"] / "notes.md").write_text("---\nstatus: approved\n---\n" + THREE)
+    await _one_spec_linked_and_planned(home, db, "notes.md")
+    view = await lst.build_spec_list(db, now=NOW)
+    assert view["counts"]["total"] == 1 and view["orphan_spec_names"] == []
+    real_read = lst._read
+    monkeypatch.setattr(lst, "_read", lambda p: None if p.endswith("/notes.md") else real_read(p))
+    view = await lst.build_spec_list(db, now=NOW)
+    assert view["folders"]["specs"]["status"] == "ok"
+    assert view["specs_complete"] is False
+    assert view["counts"] is None
+    assert [s["name"] for s in view["specs"]] == []  # the unreadable one cannot be listed
+    assert view["orphan_spec_names"] is None
+    assert view["plans"]["without_a_listed_spec"] is None
+    assert view["unreadable_files"] == [str(home["specs"] / "notes.md")]
+
+
+async def test_an_unreadable_design_file_still_counts_as_a_spec(home, db, monkeypatch):
+    # Its name makes it a spec, so the set of specs is still known.
+    spec(home["specs"], "2026-12-01-a-design.md", "approved")
+    await links(db, [link("2026-12-01-a-design.md", 7, "open")])
+    real_read = lst._read
+    monkeypatch.setattr(
+        lst, "_read", lambda p: None if p.endswith("/2026-12-01-a-design.md") else real_read(p)
+    )
+    view = await lst.build_spec_list(db, now=NOW)
+    assert view["specs_complete"] is True
+    assert view["counts"]["total"] == 1
+    assert view["counts"]["status not readable"] == 1
+    assert view["links"]["trusted"] and view["orphan_spec_names"] == []

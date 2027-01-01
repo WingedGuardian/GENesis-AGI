@@ -38,6 +38,7 @@ preapproved = [
     "settings_get",
     "settings_list",
     "skill_usage_status",
+    "spec_list",
     "subsystem_heartbeats",
     "task_detail",
     "task_list",
