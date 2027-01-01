@@ -170,6 +170,14 @@ def test_state_reads_the_body_as_it_renders(body, kind, parse):
     assert _kind(body, parse) == kind
 
 
+def test_text_that_only_looks_like_a_tag_stays_stated(parse):
+    """A `<` followed by a quote starts no tag, so a gap written that way is text
+    when the body renders and the section is stated, not none. (A review finding
+    on a quote-aware tag pattern that read this as none; the quoted-attribute
+    case is #6254, to be read with an HTML parser.)"""
+    assert _kind('## Known gaps\n\n<div>None. <"gap > reason"></div>\n', parse) == "stated"
+
+
 def test_the_label_pattern_runs_in_linear_time():
     """A closing-keyword line with many issue numbers once backtracked
     exponentially; run it in a child so a regression fails instead of hanging."""

@@ -62,15 +62,14 @@ UNSET_SENTINELS = ("", "None", "NA")
 # Provider types that need NO API key (local backends) — excluded from the LLM leg.
 _KEYLESS_PROVIDER_TYPES = frozenset({"ollama", "lmstudio"})
 
-# Provider types the shipped config wires only as LATE FALLBACKS. They are
-# chain-referenced, but only at the tail of some free chains (NVIDIA NIM), so an
-# install holding only that key has no provider on most call sites and must not
-# pass the floor. A listed type is skipped only on a chain where a counted
-# key-requiring provider sits ahead of it, judged on the MERGED config: an
-# install whose local overlay makes it a chain's first keyed provider still
-# counts it. This is the one hand-kept list in the derivation, so a test fails
-# the day the shipped config stops keeping a listed type behind a counted
-# provider (then the entry must go).
+# Provider types meant only as LATE FALLBACKS. NVIDIA NIM is in no shipped
+# chain, so the derivation below never counts it; a local overlay may add it to
+# a chain's tail, and an install holding only that key would then have no
+# provider on most call sites, so it must not pass the floor. A listed type is
+# skipped only on a chain where a counted key-requiring provider sits ahead of
+# it, judged on the MERGED config: an install whose local overlay makes it a
+# chain's first keyed provider still counts it. This is the one hand-kept list
+# in the derivation.
 _FALLBACK_ONLY_PROVIDER_TYPES = frozenset({"nvidia_nim"})
 
 # Only used if the routing config can't be loaded: the key names for the currently

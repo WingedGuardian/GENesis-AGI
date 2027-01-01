@@ -120,7 +120,10 @@ def mock_subprocess(monkeypatch):
     return create
 
 
-async def _seed_task(db, task_id="t-001", plan_path="/tmp/plan.md", phase="pending", description="Test task"):
+async def _seed_task(
+    db, task_id="t-001", plan_path="/tmp/plan.md", phase="pending", description="Test task",
+    source="user",
+):
     """Insert a task row for testing."""
     token = await create_intake_token(db)
     await task_states.create(
@@ -130,6 +133,7 @@ async def _seed_task(db, task_id="t-001", plan_path="/tmp/plan.md", phase="pendi
         current_phase=phase,
         outputs=plan_path,
         intake_token=token,
+        source=source,
     )
 
 
@@ -218,6 +222,85 @@ class TestWorkerPromptContext:
             expected = {"workaround": "Procedural retry", "diligence": "Diligence retry",
                         "research": "Research retry", "exit": "Exit retry"}[route]
             assert expected in prompts[1]
+
+    @pytest.mark.parametrize("route", ["workaround", "diligence", "research", "exit", "fixup"])
+    async def test_retry_reporting_failed_blocks_on_every_route(
+        self, route, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
+        mock_subprocess,
+    ):
+        """A retry that reports failed reaches the owner, never the next recovery layer."""
+        from genesis.autonomy.executor.types import ResearchResult
+
+        reported_failed = FakeCCOutput(text='{"status": "failed", "result": "retry still fails"}')
+        await _seed_task(db, plan_path=plan_file)
+        workaround = AsyncMock()
+        workaround.search.return_value = WorkaroundResult(found=False)
+        research = AsyncMock()
+        research.inline_due_diligence.return_value = None
+        research.research.return_value = ResearchResult(found=False)
+        if route == "workaround":
+            workaround.search.return_value = WorkaroundResult(found=True, approach="Procedural retry")
+        elif route == "diligence":
+            research.inline_due_diligence.return_value = "Diligence retry"
+        elif route == "research":
+            research.research.return_value = ResearchResult(found=True, approach="Research retry")
+        engine = _make_engine(
+            db, mock_invoker, mock_decomposer, mock_reviewer,
+            workaround_searcher=workaround, research_searcher=research,
+        )
+        if route == "fixup":
+            mock_invoker.run.side_effect = [
+                FakeCCOutput(), FakeCCOutput(), FakeCCOutput(), reported_failed,
+            ]
+            mock_reviewer.verify_deliverable.side_effect = [
+                VerifyResult(passed=False, fresh_eyes_feedback="Fix the bug"),
+                VerifyResult(passed=True),
+            ]
+            expected_calls = 4
+        else:
+            mock_invoker.run.side_effect = [
+                FakeCCOutput(is_error=True, error_message="Transport failed"),
+                reported_failed, FakeCCOutput(), FakeCCOutput(), FakeCCOutput(),
+            ]
+            expected_calls = 2
+        if route == "exit":
+            engine._challenge_failure = AsyncMock(return_value={
+                "verdict": "reject", "suggested_approach": "Exit retry",
+            })
+
+        assert await engine.execute("t-001") is False
+        assert mock_invoker.run.await_count == expected_calls
+        task = await task_states.get_by_id(db, "t-001")
+        assert task["current_phase"] == "blocked"
+        blocker = json.loads(task["blockers"])
+        assert "Step reported failed" in blocker["description"]
+        # The step's own JSON failed is a reported failure: Cancel only.
+        assert blocker["kind"] == "step_failed"
+        if route == "fixup":
+            # A fixup has no saved step row: its blocker carries its result.
+            assert "Step result: retry still fails" in blocker["description"]
+
+    async def test_a_blocked_fixup_gets_the_review_resume_card(
+        self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer, mock_subprocess,
+    ):
+        """A fixup that asks a question has no step row, so a resume runs the review
+        again: its card is the review's Resume, never a step Retry."""
+        await _seed_task(db, plan_path=plan_file)
+        engine = _make_engine(db, mock_invoker, mock_decomposer, mock_reviewer)
+        mock_invoker.run.side_effect = [
+            FakeCCOutput(), FakeCCOutput(), FakeCCOutput(),
+            FakeCCOutput(text='{"status": "blocked", "blocker_description": "which file?"}'),
+        ]
+        mock_reviewer.verify_deliverable.side_effect = [
+            VerifyResult(passed=False, fresh_eyes_feedback="Fix the bug"),
+        ]
+
+        assert await engine.execute("t-001") is False
+        task = await task_states.get_by_id(db, "t-001")
+        blocker = json.loads(task["blockers"])
+        assert task["current_phase"] == "blocked"
+        assert blocker["kind"] == "review_error"
+        assert blocker["description"].startswith("which file?")
 
     async def test_task_context_does_not_leak_between_executions(
         self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
@@ -830,6 +913,37 @@ class TestStepExecution:
 # follow it (task_unblock.choices_for).
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize(
+    ("result", "artifacts", "expected"),
+    [
+        ("did half", ["a.py"], "Blocked\n\nStep result: did half\n\nArtifacts: a.py"),
+        # The same text as the blocker is not repeated.
+        ("Blocked", [], "Blocked"),
+        # The model's JSON may hold any type: never a crash, never a per-character list.
+        ({"done": 1}, "a.py", 'Blocked\n\nStep result: {"done": 1}\n\nArtifacts: a.py'),
+        ("", {"path": "a.py"}, 'Blocked\n\nArtifacts: {"path": "a.py"}'),
+        # A credential nested in an object is redacted too (it is read as JSON).
+        (
+            "",
+            {"pass" + "word": "EXAMPLE" + "notreal123456"},
+            'Blocked\n\nArtifacts: {"pass' + 'word": "[redacted:json_credential]"}',
+        ),
+        # The added text goes out on the owner's card: credentials are redacted.
+        (
+            # Built in parts so no scanner reads the fixture as a real assignment.
+            "api_" + "key=" + "EXAMPLE" + "notARealKey" + "1234567890",
+            [],
+            "Blocked\n\nStep result: [redacted:credential_assignment]",
+        ),
+    ],
+)
+def test_a_blocked_fixup_carries_its_output_whatever_its_types(result, artifacts, expected):
+    from genesis.autonomy.executor.engine import _with_step_output
+
+    step = StepResult(idx=3, status="blocked", result=result, artifacts=artifacts)
+    assert _with_step_output("Blocked", step) == expected
+
+
 _EXPECTED_KINDS = {
     "Plan review found gaps": "gate",
     "Pre-mortem confidence": "gate",
@@ -840,6 +954,7 @@ _EXPECTED_KINDS = {
     "Blocked during due diligence retry": "block_kind|question",
     "Blocked during research retry": "block_kind|question",
     "Blocked during exit gate retry": "block_kind|question",
+    "Blocked during review fixup": "block_kind|review_error",
     "verify.review_error": "review_error",
     "escalation": "gate",
     "blocker_msg": "gate",
@@ -931,6 +1046,45 @@ class TestBlockSendsTheCard:
                               outreach_pipeline=outreach)
         assert await engine.execute("t-001") is False
         assert (await task_states.get_by_id(db, "t-001"))["current_phase"] == "blocked"
+
+    # A build-lane CODE step blocks too until the executor halt exists (owner
+    # ruling 3e548bb5, interim to edadad59, which routes it to that halt).
+    @pytest.mark.parametrize(("source", "step_type"), [("user", "research"), ("build_lane", "code")])
+    async def test_json_failed_step_blocks_without_workaround(
+        self, source, step_type, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
+        mock_subprocess,
+    ):
+        """A model-reported failed step reaches the owner, not automatic recovery."""
+        mock_invoker.run = AsyncMock(
+            return_value=FakeCCOutput(
+                text='{"status": "failed", "result": "tests still fail"}',
+            ),
+        )
+        mock_decomposer.decompose = AsyncMock(return_value=[
+            {"idx": 0, "type": step_type, "description": "Run checks", "complexity": "low", "dependencies": []},
+        ])
+        workaround = AsyncMock()
+        workaround.search = AsyncMock(
+            return_value=WorkaroundResult(found=True, approach="Try different approach"),
+        )
+
+        await _seed_task(db, plan_path=plan_file, source=source)
+        engine = _make_engine(
+            db, mock_invoker, mock_decomposer, mock_reviewer,
+            workaround_searcher=workaround,
+        )
+
+        result = await engine.execute("t-001")
+
+        assert result is False
+        assert mock_invoker.run.await_count == 1
+        workaround.search.assert_not_awaited()
+        task = await task_states.get_by_id(db, "t-001")
+        assert task["current_phase"] == "blocked"
+        blocker = json.loads(task["blockers"])
+        assert "Step reported failed" in blocker["description"]
+        # The owner's card offers Cancel only: the step may have done part of its work.
+        assert blocker["kind"] == "step_failed"
 
 
 # ---------------------------------------------------------------------------
