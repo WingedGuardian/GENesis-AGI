@@ -50,8 +50,9 @@ HEADING = "### Second opinion"
 #: D6: the pass runs under the monitor's check lock, so a hung fetch or call
 #: would stop all inbox scanning. Page fetches take seconds.
 BOUND_S = 300.0
-#: The first model's attempt gets the pass's remaining time less this, so the
-#: backups still have a turn; each answered in 7-17 s (measured 2026-12-31).
+#: The first model's attempt gets the pass's remaining time less this (but at
+#: least MIN_ATTEMPT_S), so the backups still have a turn; each answered in
+#: 7-17 s (measured 2026-12-31).
 #: The router's default 120 s attempt cap cut off Helium in 3 of 5 live passes.
 BACKUP_RESERVE_S = 40.0
 #: Floor for one attempt's timeout when the fetches used most of the pass.

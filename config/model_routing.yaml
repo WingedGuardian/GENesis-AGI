@@ -1023,8 +1023,11 @@ call_sites:
   # API only and never paid. Helium first, then gpt-oss-120b (2026-12-31).
   # gemini-free is the same model as Helium on the same key and quota, so it
   # could never cover a Helium timeout or quota refusal (MEASURED 2026-12-27..29:
-  # 3 of 5 live passes skipped it, daily budget spent); gpt-oss-120b has its own
-  # quota and answered this call site's prompt 2 of 2 times. NVIDIA NIM stays
+  # 3 of 5 live passes skipped it, daily budget spent). gpt-oss-120b (groq-free,
+  # low reasoning effort) is a different model, but its daily budget is shared
+  # with the other call sites that list groq-free, and Groq refuses a prompt over
+  # 8,000 tokens a minute (two or more full pages); it answered this call site's
+  # one-page prompt 2 of 2 times. NVIDIA NIM stays
   # out of shipped chains (its free tier may use what it receives); an install
   # may add nvidia-nim-nemotron-ultra (2 of 2 on the same prompt) between the
   # two in its local overlay. The response file names the model that answered.
