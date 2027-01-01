@@ -98,6 +98,7 @@ These hold at every step of the work, not only while their section is in view. A
 - "**Main's own CI paces merges: the `main-settled` row blocks a merge while main has 3 or more commits its CI has not concluded on, while main's tip has no run coming, and while main's newest concluded run is red.**" (see "4. The merge gate")
 - "If main turns red, classify it before anything else: name the merged PR whose files the failing tests import, then fix forward or revert in a PR whose body carries a line `Main-fix: <run id>`, or re-run the run if it was a flake or an infrastructure failure." (see "4. The merge gate")
 - "**Merged a PR that touches host-deployed paths?** The Host-Deploy Gate (`.claude/skills/validating-merges/SKILL.md`) binds the session that merged it: run its deploy step in that same session." (see "When to DRIVE a Merge")
+- "**It opens no pull request of its own** unless the owner has approved it: an exception given in the conversation for that PR, or a standing owner rule this skill names (the takeover rebuild in "Finishing a taken-over outside PR", and the `Main-fix` PR that fixes or reverts a red main in "4. The merge gate")." (see "Hard constraints")
 - "**It does not open new work.** If it finds an UNRELATED bug, it files it and moves on — **public by default, per CLAUDE.md's "Where deferred work goes"**." (see "Hard constraints")
 - "**It does not weaken a gate to get past it.** A gate that keeps blocking is evidence about the change, not an obstacle to route around. Approval gates and round caps are never downgrade candidates." (see "Hard constraints")
 - "**`(aside)` on a Devin-built PR.** Every comment a write-access user posts on a Devin-built PR starts a paid Devin session unless its first line is `(aside)`." (see "Devin-built PRs")
@@ -1267,6 +1268,11 @@ diff, not just the section.
 - **It fixes findings on other sessions' PRs.** That is the normal case, not an
   exception — measured: PR #1541's originating session had died and the work sat
   unowned. Ownership lives with the queue, not with the author.
+- **It opens no pull request of its own** unless the owner has approved it: an
+  exception given in the conversation for that PR, or a standing owner rule this
+  skill names (the takeover rebuild in "Finishing a taken-over outside PR", and
+  the `Main-fix` PR that fixes or reverts a red main in "4. The merge gate"). A
+  fix inside a PR it is closing goes on that PR's branch.
 - **It does not open new work.** If it finds an UNRELATED bug, it files it and
   moves on — **public by default, per CLAUDE.md's "Where deferred work goes"**.
   File/reuse a safely described GitHub issue even for install-local or
