@@ -132,13 +132,14 @@ async def test_surplus_never_pays(real_config, breakers, cost_tracker, degradati
 
 @pytest.mark.asyncio
 async def test_dead_letter_queue_lifecycle(dlq):
-    """enqueue → count → replay → verify."""
+    """enqueue → count → expire → verify (rows leave ``pending`` only by expiry)."""
     await dlq.enqueue("llm_call", {"msg": "test"}, "groq-free", "503 error")
     assert await dlq.get_pending_count() == 1
     assert await dlq.get_pending_count(target_provider="groq-free") == 1
 
-    replayed = await dlq.replay_pending("groq-free")
-    assert replayed == 1
+    assert await dlq.expire_old(max_age_hours=72) == 0  # inside its TTL: kept
+    assert await dlq.get_pending_count() == 1
+    assert await dlq.expire_old(max_age_hours=-1) == 1  # past it: expired
     assert await dlq.get_pending_count() == 0
 
 

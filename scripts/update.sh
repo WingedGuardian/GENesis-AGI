@@ -698,6 +698,17 @@ then
     fi
     echo "  An earlier update stopped genesis-server: recorded the restart it owes."
 fi
+# BEGIN update-history-spool-drain (extracted by tests/test_scripts/test_update_success_records.py)
+# An earlier run whose update_history row the busy database would not take left
+# it in data/update_history_spool (#6234). Write it now, before anything reads
+# the history (recovery detection, the no-delta path) and before the pre-update
+# snapshot, so a rollback restore cannot discard a row whose file is gone.
+# Best effort: a busy database leaves the file for genesis-server's next tick.
+if [ -d "$GENESIS_ROOT/data/update_history_spool" ] && [ -x "$VENV_DIR/bin/python" ]; then
+    "$VENV_DIR/bin/python" -m genesis.db.update_history_spool drain \
+        "$GENESIS_ROOT/data/genesis.db" || true
+fi
+# END update-history-spool-drain
 
 echo ""
 echo "  Genesis Update"
@@ -999,7 +1010,7 @@ _sync_deploy_targets() {
             # TimeoutStartSec) registers as drift and triggers a redeploy — the
             # archive below ships those units and the gateway's redeploy verb
             # copies them, but none of that fires unless the drift gate sees them.
-            GUARDIAN_PATHS="src/genesis/guardian src/genesis/util src/genesis/env.py src/genesis/observability src/genesis/db config/guardian-claude.md config/genesis-guardian.service config/genesis-guardian.timer config/genesis-guardian-watchman.service config/genesis-guardian-watchman.timer pyproject.toml scripts/install_guardian.sh scripts/guardian-gateway.sh scripts/lib/host_swap.sh scripts/lib/cc_tmp_volume.sh"
+            GUARDIAN_PATHS="src/genesis/guardian src/genesis/util src/genesis/env.py src/genesis/cc/child_env.py src/genesis/cc/headless_background_config.py src/genesis/cc/later_turn.py src/genesis/observability src/genesis/db config/guardian-claude.md config/genesis-guardian.service config/genesis-guardian.timer config/genesis-guardian-watchman.service config/genesis-guardian-watchman.timer pyproject.toml scripts/install_guardian.sh scripts/guardian-gateway.sh scripts/lib/host_swap.sh scripts/lib/cc_tmp_volume.sh"
             DEPLOY_HASH=$(git -C "$GENESIS_ROOT" rev-parse --short "$_GUARDIAN_SRC")
 
             # ── Read host state ONCE: deployed_commit + node/cc versions ──
@@ -3355,13 +3366,22 @@ if [[ ${#WERE_RUNNING[@]} -gt 0 ]]; then
         # nothing wrong", and handing that back for a check that did not happen is
         # precisely the defect being fixed here: the old code trusted a key that was
         # not there and therefore always said "clean".
-        SERVER_PID="$(systemctl --user show genesis-server.service -p MainPID --value 2>/dev/null || true)"
+        _RESTART_SHAPE=""
+        if [ -n "${_SERVER_DIRECT_PID:-}" ]; then
+            SERVER_PID="$_SERVER_DIRECT_PID"
+        elif [[ " ${WERE_RUNNING[*]:-} " == *" genesis-bridge "* ]] \
+            && [[ " ${WERE_RUNNING[*]:-} " != *" genesis-server "* ]]; then
+            SERVER_PID=""
+            _RESTART_SHAPE="bridge-only"
+        else
+            SERVER_PID="$(systemctl --user show genesis-server.service -p MainPID --value 2>/dev/null || true)"
+        fi
         # The check lives in scripts/lib/manifest_delta.py, so every deploy path
         # judges a restart the same way. This run executes the copy it read at
         # startup (MANIFEST_DELTA_PY): the verifier must be the version this run
         # started with, never one the merge replaced under it.
         if ! DEGRADED=$(SERVER_PID="$SERVER_PID" SERVER_PID_BEFORE="$SERVER_PID_BEFORE" \
-                        MANIFEST_BEFORE="$MANIFEST_BEFORE" python3 -c "$MANIFEST_DELTA_PY"
+                        RESTART_SHAPE="$_RESTART_SHAPE" MANIFEST_BEFORE="$MANIFEST_BEFORE" python3 -c "$MANIFEST_DELTA_PY"
 ); then
             # The interpreter itself failed (absent python3, OOM). Unknown, not clean.
             DEGRADED="check:manifest-interpreter-failed"

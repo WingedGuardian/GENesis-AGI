@@ -14,9 +14,9 @@ from genesis.transcript_analytics.query import connect
 SID = "11111111-2222-3333-4444-555555555555"
 
 
-def _asst(mid, ts, out, stop=None, uuid=None, sid=SID, tool=None):
+def _asst(mid, ts, out, stop=None, uuid=None, sid=SID, tool=None, tool_name="Bash"):
     blocks = (
-        [{"type": "tool_use", "id": tool, "name": "Bash", "input": {"command": "ls"}}]
+        [{"type": "tool_use", "id": tool, "name": tool_name, "input": {"command": "ls"}}]
         if tool
         else [{"type": "text", "text": "x"}]
     )
@@ -221,7 +221,14 @@ def test_tool_calls_and_sessions_views(env):
         [
             _asst("m1", "2026-10-01T00:00:00Z", 5, stop="tool_use", tool="toolu_1"),
             _res("toolu_1", "2026-10-01T00:00:01Z", content="Exit code 1\nno", is_error=True),
-            _asst("m2", "2026-10-01T00:00:02Z", 6, stop="tool_use", tool="toolu_2"),
+            _asst(
+                "m2",
+                "2026-10-01T00:00:02Z",
+                6,
+                stop="tool_use",
+                tool="toolu_2",
+                tool_name="mcp__test__call",
+            ),
             _res("toolu_2", "2026-10-01T00:00:03Z", content='{"error":"nope"}'),
             {"type": "ai-title", "aiTitle": "A title", "sessionId": SID},
         ],

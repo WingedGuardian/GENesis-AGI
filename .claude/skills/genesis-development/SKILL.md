@@ -201,11 +201,37 @@ These hold at every step of the work, not only while their section is in view. A
 - "Concurrent session safety exists because "quick" commits have destroyed work before. Always worktree." (see "Anti-Rationalization")
 - "**Finish the work and clear blockers to entering review BEFORE opening a PR.**" (see "PR readiness and mode")
 - "**A session opens every PR in regular, non-draft mode.** Never create a PR with `--draft`. The exception is the runtime's own automated openers, which open drafts by design: the executor's build lane (`autonomy/executor/pr_open.py`) and the contribution opener (`contribution/pr_opener.py`)." (see "PR readiness and mode")
+- "**A design that falls back to a hand-edited file is unfinished.**" (see "No hand edits")
 
 ## On-Load Mindset
 
 Internalize these immediately when this skill fires — they shape how to
 work from the start, not just what to check before commit.
+
+### No hand edits
+
+**A design that falls back to a hand-edited file is unfinished.** The owner supplies decisions and Genesis does the work (CLAUDE.md,
+"Genesis heals itself; no human operator"). This covers settings as well as
+recovery: a setting only the owner may change is changed by Genesis on the
+owner's decision, given in conversation or by an approval they tap, never by
+the owner editing a config or overlay file. Genesis makes the change through
+the verb built for it (`settings_update`, or an approval-gated action). Where
+a setting is deliberately out of a session's reach (its validator or
+`settings_update` refuses it), the missing piece is an owner-approved verb, so
+build that first: never write the file yourself around the guard, and never
+read this rule as waiving an approval gate. A lock the owner has ruled
+deliberate is not unfinished: it stays as built. The contributor work-log's
+`require_approval`, reachable only through its overlay file, is the one such
+case. That is the single case where a session writes an overlay file itself,
+and only when the owner tells it to in the current conversation. It never
+reaches the autonomous-CLI approval gate or ego-proposal approvals, which no
+instruction waives. Before writing "edit this file"
+into owner-facing text (a doc, a setting's read-only reason, a question's
+option, a PR's operator step), design the step Genesis executes instead, and
+check a subagent's output for the same wording. One narrow exception stays:
+build-session's Generalizability Gate allows a documented operator step for a
+one-time privileged host action no session can run (packages, sudoers,
+firmware). It never covers a setting or a config file.
 
 ### PR readiness and mode
 
@@ -446,11 +472,19 @@ call still dies at 10 minutes (MEASURED 2026-08-27: `timeout: 1600000` was kille
 at exactly `10m 0s`). Treat "raise the timeout" as a fix that tops out, not one
 that scales.
 
-For long or unbounded work generally, use **`run_in_background: true`** —
+For long or unbounded work generally, use **`run_in_background: true`** in a
+session the owner runs —
 harness-tracked, notifies on completion, and it does NOT inherit the 120s default
 (MEASURED 2026-09-16: a 400s background task completed clean, exit 0). Prefer it
 over a foreground timeout or `nohup … &` (detached but untracked → no completion
-signal, so you end up hand-polling anyway).
+signal, so you end up hand-polling anyway). A session Genesis dispatches runs one
+turn by default (#5948): no `run_in_background`, no workflows, and `ScheduleWakeup`,
+`CronCreate`, `CronDelete`, `RemoteTrigger`, `Monitor` and `PushNotification`
+denied. There a shell command stops at its limit (2 minutes unless the call asks
+for up to 2 hours), a longer job runs with `nohup … &` and a foreground wait loop,
+and work longer than a turn goes to `direct_session_run`. The `headless_background`
+setting (or `GENESIS_HEADLESS_BACKGROUND`) set to `allow` turns this off
+(`.claude/docs/background-sessions.md`).
 
 Deploys are the exception: detach them, never `run_in_background`
 (`.claude/skills/validating-merges/SKILL.md`, "Deploys: detach `update.sh`

@@ -931,7 +931,7 @@
               }
             ],
             "default": null,
-            "description": "GitHub label names. On the configured public TRACKER repo this is\nREQUIRED (fail-closed): one ``area:*`` domain label AND one difficulty/\nenvironment label (``good first issue`` / ``first-timers-only`` /\n``needs-genesis-instance`` / ``help wanted`` / ``maintainers-only``) — a\nproposal missing either is ``rejected`` with no row. An invitation (any\nof those but ``maintainers-only``) also needs ``kind:defect`` or\n``kind:docs`` and no ``kind:gap``/``hardening``/``tracking``; use\n``maintainers-only`` for work waiting on a maintainer. ``design-decided``\nis refused. ``area:other`` is the cross-cutting escape hatch. A post to\na DIFFERENT repo is not subject to this policy."
+            "description": "GitHub label names. On the configured public TRACKER repo this is\nREQUIRED (fail-closed): one ``area:*`` domain label AND one difficulty/\nenvironment label (``good first issue`` / ``first-timers-only`` /\n``needs-genesis-instance`` / ``help wanted`` / ``maintainers-only``) — a\nproposal missing either is ``rejected`` with no row. An invitation (any\nof those but ``maintainers-only``) also needs ``kind:defect`` or\n``kind:docs`` and no ``kind:gap``/``hardening``/``tracking``; use\n``maintainers-only`` for work waiting on a maintainer. An ``area:gates``\nproposal never takes one. ``design-decided`` is refused. ``area:other`` is the cross-cutting escape hatch. A post to\na DIFFERENT repo is not subject to this policy."
           },
           "repo": {
             "default": "",
@@ -2886,7 +2886,7 @@
     {
       "name": "web_fetch",
       "title": "Web Fetch",
-      "description": "Fetch URL(s) and return clean text content.\n\nSmart fallback chain: TinyFish (anti-bot, JS rendering) → Scrapling\n(TLS impersonation) → Ladder (Googlebot proxy) → Crawl4AI (local\nPlaywright) → httpx (plain).",
+      "description": "Fetch URL(s) and return clean text content.\n\nSmart fallback chain: TinyFish (anti-bot, JS rendering) → Scrapling\n(TLS impersonation; httpx without it). Local and private-network\ndestinations are refused.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -2914,7 +2914,7 @@
           "backend": {
             "default": "auto",
             "type": "string",
-            "description": "\"auto\" (smart fallback), \"tinyfish\" (cloud anti-bot),\n     \"ladder\" (Googlebot proxy, paywalls), \"scrapling\" (fast, TLS),\n     \"crawl4ai\" (JS-rendered), \"httpx\", or \"firecrawl\" (PAID cloud\n     scraping — explicit escalation only, never in the auto chain;\n     use when the free chain dead-ends on hard anti-bot/paywalled/\n     JS pages; burns Firecrawl credits)."
+            "description": "\"auto\" (smart fallback), \"tinyfish\" (cloud anti-bot),\n     \"scrapling\" (fast, TLS), \"httpx\", or \"firecrawl\" (PAID\n     cloud scraping — explicit escalation only, never in the\n     auto chain; use when the free chain dead-ends on hard\n     anti-bot/paywalled/JS pages; burns Firecrawl credits).\n     \"crawl4ai\" (browser) is not available in this version."
           },
           "max_chars": {
             "default": 50000,

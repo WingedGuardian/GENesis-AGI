@@ -161,6 +161,34 @@ async def _record_tailscale_watchdog_events(db) -> None:
         logger.debug("tailscale watchdog event check skipped", exc_info=True)
 
 
+async def _drain_update_history_spool(db) -> None:
+    """Best-effort: write update.sh rows left in the spool (genesis.db.update_history_spool)."""
+    try:
+        from genesis.db.update_history_spool import drain, pending, spool_dir
+        from genesis.env import genesis_db_path, update_in_progress
+
+        sdir = spool_dir(genesis_db_path())
+        if not pending(sdir):
+            return
+        if update_in_progress():
+            # An update may roll the database back to its pre-update snapshot;
+            # a row written now would be erased by that restore while its file
+            # is gone. The row waits until the update has finished.
+            return
+        # Asked again after each write: an update that started since the check
+        # above may have taken its snapshot first, so the file is kept.
+        # update_in_progress() errs toward "no update" (right for the watchdog),
+        # so an unreadable state file or an update past its 4 h cutoff can still
+        # read as none here: the window that remains, named rather than closed.
+        written, bad = await drain(db, sdir, keep=update_in_progress)
+        if written:
+            logger.info("Wrote %d spooled update_history row(s)", written)
+        if bad:
+            logger.warning("Set aside %d unreadable update_history spool file(s) in %s", bad, sdir)
+    except Exception:
+        logger.warning("update_history spool drain failed; will retry next tick", exc_info=True)
+
+
 async def _persist_health_alerts(db) -> None:
     """WS-2 M10: reconcile the durable ``alert_events`` open-set from live health.
 
@@ -610,7 +638,7 @@ _INFRA_POSTURE_DETAIL = {
         "Code sessions (each spawns MCP subprocess trees) can exhaust it and hit "
         "'Cannot fork' while memory/CPU read green. Re-run scripts/bootstrap.sh "
         "(lib/memory_resilience.sh's pid_budget_apply lays a user-.slice "
-        "TasksMax=60% drop-in), or raise TasksMax manually if resources permit"
+        "TasksMax=80% drop-in), or raise TasksMax manually if resources permit"
     ),
     "oom_adj_declaration_not_applied": (
         "a genesis unit's DECLARED OOMScoreAdjust is not the value the kernel is "
@@ -1892,8 +1920,16 @@ async def _check_deploy_staleness(db) -> None:
         # The drift paragraph (and its update.sh recovery sentence) only when a
         # drift class is present: update.sh REFUSES a dirty deploy checkout, so
         # telling someone to run it for a dirty-only state is wrong advice.
-        if set(classes) - _DEPLOY_CHECKOUT_CLASSES - _DEPLOY_LIVE_CLASSES - _DEPLOY_REPAIR_CLASSES:
+        if (
+            set(classes)
+            - _DEPLOY_CHECKOUT_CLASSES
+            - _DEPLOY_LIVE_CLASSES
+            - _DEPLOY_REPAIR_CLASSES
+            - _DEPLOY_RECORD_CLASSES
+        ):
             paragraphs.append(_deploy_drift_paragraph(snap, age_days, behind, git_facts))
+        if set(classes) & _DEPLOY_RECORD_CLASSES:
+            paragraphs.append(_deploy_record_paragraph(snap.get("history_spool") or {}))
         if set(classes) & _DEPLOY_LIVE_CLASSES:
             paragraphs.append(_deploy_live_paragraph(snap, findings))
         if set(classes) & _DEPLOY_REPAIR_CLASSES:
@@ -1978,8 +2014,55 @@ _DEPLOY_KIT_STATES = {
     "stale": "is not the deploy checkout's HEAD (a pull no install followed, or a rollback "
     "past it), so the boot repair runs other code than the checkout's",
 }
+#: update.sh history rows waiting in, or set aside from, the spool beside the
+#: database (genesis.db.update_history_spool): their own wording, never page.
+_DEPLOY_RECORD_CLASSES = frozenset(
+    {
+        "update_history_spooled",
+        "update_history_spool_stuck",
+        "update_history_spool_bad",
+        "update_history_spool_unreadable",
+    }
+)
+
+
+def _deploy_record_paragraph(spool: dict) -> str:
+    parts = []
+    if spool.get("waiting"):
+        parts.append(
+            f"{spool['waiting']} update.sh history row(s) are waiting in the spool beside "
+            "the database (the database was busy when the update finished, or the "
+            "update is recording right now); genesis-server writes them on its next "
+            "awareness tick, and until then the last update shown here may be older "
+            "than the real one."
+        )
+    if spool.get("stuck"):
+        parts.append(
+            f"{spool['stuck']} of them have waited more than 6 hours, so no drain has been "
+            "able to write them (an unreadable file, or no spool-aware code running); "
+            "check data/update_history_spool and the server log."
+        )
+    if spool.get("bad"):
+        parts.append(
+            f"{spool['bad']} update.sh history spool file(s) could not be written and were "
+            "set aside as .bad in data/update_history_spool; those updates are missing "
+            "from the history."
+        )
+    if spool.get("unreadable"):
+        parts.append(
+            "The update.sh history spool in data/update_history_spool could not be read, "
+            "so whether update rows are waiting there is unknown (see the server log); "
+            "a row waiting in it is written only once it can be read."
+        )
+    return " ".join(parts)
+
+
 #: Classes that alone are routine (a medium observation, not a blocker).
-_DEPLOY_INFORMATIONAL_CLASSES = frozenset({"behind_upstream", "live_repair_unread_older"})
+_DEPLOY_INFORMATIONAL_CLASSES = frozenset(
+    # A spooled history row is normally written within one tick; one still
+    # waiting is routine. A set-aside (bad) one is a lost record: not here.
+    {"behind_upstream", "live_repair_unread_older", "update_history_spooled"}
+)
 
 
 def _deploy_repair_identity(repairs: dict) -> str:
@@ -3381,6 +3464,196 @@ async def _resolve_pid_budget_alert(db, pct: float | None) -> None:
         logger.info("PID budget healthy again: resolved %d alert observation(s)", resolved)
 
 
+_SESSIONS_SLICE = "genesis.slice"
+_SESSIONS_ALERT_PCT = 90.0
+# Below this the note resolves; the gap to the alert line stops a reading that
+# swings around 90% from opening and closing a row every tick.
+_SESSIONS_RESOLVE_PCT = 80.0
+_SESSIONS_SOURCE = "sessions_budget_monitor"
+_SESSIONS_ALERT_COOLDOWN_S = 3600.0
+_last_sessions_alert: float = 0.0
+# The note's identity is its slice, not its text (the text carries the reading),
+# so the open row can be found again to restart its expiry.
+_SESSIONS_HASH = hashlib.sha256(f"{_SESSIONS_SOURCE}:{_SESSIONS_SLICE}".encode()).hexdigest()
+_last_sessions_refresh: float = 0.0
+
+
+def _sessions_slice_dir(proc_self_cgroup: str = "/proc/self/cgroup",
+                        cgroup_root: str = "/sys/fs/cgroup") -> Path | None:
+    """The Claude Code sessions' slice directory, or None.
+
+    The slice is a sibling of the server's app.slice under the user manager, so
+    it is found from the server's own cgroup path. None when that path cannot be
+    read or is not under a user manager. The directory itself may not exist.
+    """
+    try:
+        lines = Path(proc_self_cgroup).read_text().splitlines()
+        # The unified (v2) entry: "0::<path>" (on a hybrid host it is not first).
+        path = next(ln[3:] for ln in lines if ln.startswith("0::"))
+    except (OSError, ValueError, StopIteration):
+        return None
+    i = path.find("/user@")
+    if i < 0:
+        return None
+    j = path.find("/", i + 1)
+    manager = path if j < 0 else path[:j]
+    return Path(cgroup_root + manager) / _SESSIONS_SLICE
+
+
+def _sessions_budget(proc_self_cgroup: str = "/proc/self/cgroup",
+                     cgroup_root: str = "/sys/fs/cgroup") -> tuple[int, int] | None:
+    """(current, max) tasks of the Claude Code sessions' slice, or None.
+
+    None when the slice, its files or a finite cap are missing (an install
+    without the slice cap).
+    """
+    base = _sessions_slice_dir(proc_self_cgroup, cgroup_root)
+    if base is None:
+        return None
+    try:
+        cap = (base / "pids.max").read_text().strip()
+        if cap == "max":
+            return None
+        return int((base / "pids.current").read_text().strip()), int(cap)
+    except (OSError, ValueError):
+        return None
+
+
+async def _sessions_holders(current: int, maximum: int) -> dict | None:
+    """The PID alert's breakdown, taken of the sessions' own slice, or None.
+
+    When the sessions fill their cap, the user slice still has room, so its
+    reading is healthy and the PID alert takes no breakdown: this is the one
+    place that can name who holds the sessions' tasks.
+    """
+    base = _sessions_slice_dir()
+    if base is None:
+        return None
+    from genesis.observability import pid_breakdown
+
+    budget = {"path": str(base), "scope": _SESSIONS_SLICE, "current": current, "max": maximum}
+    try:
+        try:
+            return await asyncio.to_thread(pid_breakdown.snapshot_for, budget)
+        except RuntimeError:
+            # No worker thread could start: the server's own share of the
+            # task budget is full, so take it inline.
+            return pid_breakdown.snapshot_for(budget)
+    except Exception:
+        logger.warning("sessions budget breakdown could not run", exc_info=True)
+        return None
+
+
+async def _check_sessions_budget(db, reading: tuple[int, int] | None = None) -> None:
+    """Note, without paging, when Claude Code sessions near their shared task cap.
+
+    The sessions' slice is capped below the user's budget on purpose
+    (scripts/systemd/genesis.slice.template), so the server shares the rest of
+    the budget with its own background sessions, services and login shells:
+    reaching that cap means a new session may fail to start, not that Genesis is
+    at risk. So it is a 'high' observation at most once an hour, never a page,
+    under its own source so the user slice's resolve never closes it; it
+    resolves here once the reading drops below _SESSIONS_RESOLVE_PCT. While the
+    reading stays at or over that line the open note's expiry is restarted, at
+    most once an hour: an 'infrastructure_alert' row otherwise expires after
+    three days, and a cap that never eased would then be noted a second time.
+    A refresh that fails is tried again on the next tick, and so is a note
+    lookup or write that fails: the hour is spent only by a lookup that found
+    the open note or a write that succeeded. The note names the top task
+    holders from a breakdown of the sessions' own slice, taken only on a tick
+    that writes or refreshes the note.
+    """
+    global _last_sessions_alert, _last_sessions_refresh  # noqa: PLW0603
+    if db is None:
+        return
+    if reading is None:
+        reading = _sessions_budget()
+    if reading is None:
+        return
+    current, maximum = reading
+    if maximum <= 0:
+        return
+    pct = current * 100.0 / maximum
+    if pct < _SESSIONS_RESOLVE_PCT:
+        try:
+            if await observations.has_unresolved_matching(
+                db, source=_SESSIONS_SOURCE, content_like="%"
+            ):
+                await observations.resolve_by_source_and_type(
+                    db,
+                    source=_SESSIONS_SOURCE,
+                    type="infrastructure_alert",
+                    resolved_at=datetime.now(UTC).isoformat(),
+                    resolution_notes=f"Claude Code sessions back below {_SESSIONS_RESOLVE_PCT:.0f}% of their cap",
+                )
+                _last_sessions_alert = 0.0
+        except Exception:
+            logger.debug("Failed to resolve sessions budget observation", exc_info=True)
+        return
+    now = _pid_clock()
+    refresh_due = (
+        not _last_sessions_refresh or now - _last_sessions_refresh >= _SESSIONS_ALERT_COOLDOWN_S
+    )
+    note_due = pct >= _SESSIONS_ALERT_PCT and (
+        not _last_sessions_alert or now - _last_sessions_alert >= _SESSIONS_ALERT_COOLDOWN_S
+    )
+    if not (refresh_due or note_due):
+        return
+    holders = await _sessions_holders(current, maximum)
+    content = (
+        f"Claude Code sessions are at {current}/{maximum} tasks of their shared "
+        f"cap ({_SESSIONS_SLICE}). A new session, or a tool inside one, may fail "
+        "with 'Cannot fork' until some sessions close. The server, its "
+        "services and the background sessions it launches run outside this cap."
+        + (f" {holders['text']}" if holders else "")
+        + (
+            " Full breakdown: "
+            + str(holders["file"]).encode("utf-8", "backslashreplace").decode("utf-8")
+            if holders and holders.get("file")
+            else ""
+        )
+    )
+    if refresh_due:
+        try:
+            # The row's identity ignores the reading, so the refresh also brings
+            # its text up to date: a note open for days shows today's numbers.
+            await observations.refresh_open_expiry(
+                db,
+                source=_SESSIONS_SOURCE,
+                type="infrastructure_alert",
+                content_hash=_SESSIONS_HASH,
+                content=content,
+            )
+            # Only a refresh that succeeded spends the hour; a failed one is
+            # tried again on the next tick.
+            _last_sessions_refresh = now
+        except Exception:
+            logger.warning("Failed to refresh the sessions budget observation", exc_info=True)
+    if not note_due:
+        return
+    try:
+        # One row per episode: while a note is still open, the reading is not
+        # news (the tick calls this every time).
+        if await observations.has_unresolved_matching(db, source=_SESSIONS_SOURCE, content_like="%"):
+            _last_sessions_alert = now
+            return
+        await observations.create(
+            db,
+            id=str(uuid.uuid4()),
+            source=_SESSIONS_SOURCE,
+            type="infrastructure_alert",
+            content=content,
+            priority="high",
+            created_at=datetime.now(UTC).isoformat(),
+            content_hash=_SESSIONS_HASH,
+        )
+        # Only a found open note or a note that was written spends the hour; a
+        # failed lookup or write is tried again on the next tick.
+        _last_sessions_alert = now
+    except Exception:
+        logger.warning("sessions budget observation failed", exc_info=True)
+
+
 async def _check_pid_budget(db, budget: dict | None = None) -> None:
     """Alert (explanatorily) when the BINDING cgroup PID/task budget runs low.
 
@@ -3391,13 +3664,36 @@ async def _check_pid_budget(db, budget: dict | None = None) -> None:
     emits a scope-matched remedy at degraded (>=80%) -> 'high'; error (>=90%) ->
     'critical'. A later HEALTHY read below _PID_RESOLVE_PCT resolves any open alert
     (see `_resolve_pid_budget_alert`). Fork-free cgroup read; best-effort — never raises
-    into the tick. `budget` may be injected (tests); otherwise it reads live."""
-    global _last_pid_alerts  # noqa: PLW0603
-    try:
-        if budget is None:
-            from genesis.observability.snapshots.infrastructure import _collect_pid_budget
+    into the tick. `budget` may be injected (tests); otherwise it reads live.
 
-            budget = _collect_pid_budget()
+    The user slice is judged with the Claude Code sessions' own cap in view.
+    Four maintainer decisions shape this: interactive sessions yield first when
+    the budget is short (2026-12-16); sessions filling their own cap is a
+    dashboard note from `_check_sessions_budget`, not a critical page to raise
+    the slice (2026-12-16); the user slice gets 80% of the container's budget
+    (2026-12-22); and the server is only partly protected until background
+    sessions move under the sessions' cap, which the docs say plainly
+    (2026-12-22). Sessions filling that cap is the cap working.
+    So the slice's reading is the lower of its own fill and the fill of the
+    share outside the sessions' cap (`_outside_child_cap`). There is no separate
+    path for that case: the adjusted level takes part in the same ranking,
+    thresholds, cooldown and resolve as every other level, so another level
+    that is low still wins the ranking and a squeezed server share still pages."""
+    global _last_pid_alerts  # noqa: PLW0603
+    # Read in the same pass as the budget, before anything awaits: the two
+    # readings are compared, and a wait between them would make them describe
+    # different moments.
+    sessions = _sessions_budget()
+    try:
+        from genesis.observability.snapshots.infrastructure import (
+            _collect_pid_budget,
+            _outside_child_cap,
+        )
+
+        if budget is None:
+            budget = _collect_pid_budget(sessions=sessions)
+        else:
+            budget = _outside_child_cap(budget, sessions)
     except Exception:
         logger.debug("pid budget check: read failed", exc_info=True)
         return
@@ -3409,6 +3705,7 @@ async def _check_pid_budget(db, budget: dict | None = None) -> None:
         return
     if status not in ("degraded", "error"):
         return  # unavailable / unknown → nothing to alert, nothing to resolve
+    scope = budget.get("scope")
     # Record WHO holds the budget on every low tick, cooldown or not: the holders
     # may be gone by the next alert, and the count alone cannot name them.
     breakdown = None
@@ -3427,7 +3724,6 @@ async def _check_pid_budget(db, budget: dict | None = None) -> None:
                 breakdown = pid_breakdown.snapshot_for(budget)
         except Exception:
             logger.warning("pid budget breakdown could not run", exc_info=True)
-    scope = budget.get("scope")
     now = _pid_clock()
     # Per-scope cooldown with escalation bypass: fire when the scope is new, its
     # window expired, or it ESCALATED to a higher severity; suppress a same-or-lower
@@ -3448,6 +3744,7 @@ async def _check_pid_budget(db, budget: dict | None = None) -> None:
     pct = budget.get("pct")
     current = budget.get("current")
     maximum = budget.get("max")
+    outside = budget.get("outside")
     priority = "critical" if status == "error" else "high"
     # Remedy matched to the BINDING cgroup level (the collector walks the chain and
     # names it): a service-scope raise, a user-slice raise, and a container-wide
@@ -3478,9 +3775,16 @@ async def _check_pid_budget(db, budget: dict | None = None) -> None:
         where = f"{scope} PID budget" if scope else "User-slice PID budget"
         remedy = (
             "This is the per-user systemd TasksMax sub-cap. Raise the user-.slice "
-            "TasksMax (Genesis provisions 60% of the container PID budget by default) "
+            "TasksMax (Genesis provisions 80% of the container PID budget by default) "
             "or reduce concurrent sessions."
         )
+        if outside:
+            remedy = (
+                "The Claude Code sessions have their own capped share of this slice, so "
+                "it is judged on the rest: the server, its services, the background "
+                "sessions it launches and login shells. Reduce what runs there, or raise "
+                "the user-.slice TasksMax."
+            )
     # Set before the await so a failed create still cools per-tick retries for the
     # same scope+severity. Prune scopes older than the cooldown to bound the map
     # (the server's own chain is a small fixed set, but keep it tidy regardless).
@@ -3495,8 +3799,16 @@ async def _check_pid_budget(db, budget: dict | None = None) -> None:
             source="pid_budget_monitor",
             type="infrastructure_alert",
             content=(
-                f"{where} at {pct:.0f}% ({current}/{maximum} tasks). When it fills, new "
-                f"processes fail with 'Cannot fork' even though memory/CPU/disk are fine. "
+                f"{where} at {pct:.0f}% "
+                + (
+                    f"of the share outside the Claude Code sessions' cap "
+                    f"({outside['current']}/{outside['max']} tasks; the whole slice holds "
+                    f"{current}/{maximum}). "
+                    if outside
+                    else f"({current}/{maximum} tasks). "
+                )
+                + "When it fills, new "
+                f"processes fail with 'Cannot fork' (a task limit, separate from memory). "
                 f"Each Claude Code session spawns MCP subprocess trees. {remedy}"
                 + (f" {breakdown['text']}" if breakdown else "")
                 + (
@@ -3510,7 +3822,13 @@ async def _check_pid_budget(db, budget: dict | None = None) -> None:
             created_at=datetime.now(UTC).isoformat(),
         )
         logger.warning(
-            "PID budget alert: %s%% (%s/%s, scope=%s, %s)", pct, current, maximum, scope, priority
+            "PID budget alert: %s%% (%s/%s, scope=%s, %s%s)",
+            pct,
+            current,
+            maximum,
+            scope,
+            priority,
+            f", judged on {outside['current']}/{outside['max']} outside the sessions' cap" if outside else "",
         )
     except Exception:
         logger.debug("Failed to create pid_budget alert observation", exc_info=True)
@@ -4540,6 +4858,16 @@ class AwarenessLoop:
         self._stopping = True
         _cancel_git_deep_task()
         self._scheduler.shutdown(wait=True)
+        # getattr: a bare instance (built without __init__, as the stop-path
+        # tests do) has no registry attribute.
+        registry = getattr(self, "_remediation_registry", None)
+        if registry is not None:
+            # A disk notice's listing can still be running; stop it before
+            # the runtime closes the database it would write to.
+            try:
+                await registry.aclose()
+            except Exception:
+                logger.warning("Failed to stop remediation notices", exc_info=True)
         logger.info("Awareness Loop stopped")
 
     async def force_tick(self, reason: str) -> TickResult:
@@ -4719,6 +5047,7 @@ class AwarenessLoop:
             # internally. The blind spot that let a `Cannot fork` happen while every
             # other axis read green; the alert explains the binding sub-cap + remedy.
             await _check_pid_budget(self._db)
+            await _check_sessions_budget(self._db)
 
             # CC silent-cap detection — counts recent empty-output cognitive
             # completions (recorded by the invoker) and alerts on a run. Guarded
@@ -4772,6 +5101,11 @@ class AwarenessLoop:
             # (SQLite-specific; remove when migrating to PostgreSQL.)
             if result is not None and result.db_available:
                 await _sqlite_wal_checkpoint(self._db)
+                # update.sh's history rows the busy database would not take
+                # (#6234), written through this connection, never racing it.
+                # Before the hourly deploy check, so it never alerts on a row
+                # this tick is about to write.
+                await _drain_update_history_spool(self._db)
                 # Hourly TRUNCATE reclaims WAL *file* space (PASSIVE can't), and a
                 # WAL-size check alerts if a stuck reader is pinning the checkpoint.
                 if self._tick_count % _WAL_TRUNCATE_EVERY_N_TICKS == 0:

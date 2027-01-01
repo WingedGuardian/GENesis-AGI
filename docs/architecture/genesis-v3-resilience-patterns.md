@@ -258,9 +258,11 @@ Levels 4 and 5 are independent of each other and of Levels 0-3. "Cloud is fine
 but Ollama is down" is a distinct state from "cloud is down but Ollama is fine."
 
 **Recovery:** Degradation is automatic and reversible. When providers recover
-(detected via half-open probes on 5-min ticks), the system steps down. Process
-the dead-letter queue and run a catch-up tick to clear accumulated signal
-backlog. Recovery from Level 2→1→0 is logged but does not push-notify — the
+(detected via half-open probes on 5-min ticks), the system steps down and runs
+a catch-up tick to clear accumulated signal backlog. Dead-letter rows are not
+replayed: they are a record of failed calls and expire by TTL on an hourly job
+(#6119), which also deletes finished rows a week after they were written
+(#6157). Recovery from Level 2→1→0 is logged but does not push-notify — the
 morning report covers it.
 
 ---
@@ -271,9 +273,16 @@ morning report covers it.
 
 When a reflection produces observations but the memory write fails after all retries,
 those observations must not be lost. Dead-letter staging captures failed operations
-for later replay:
+for later replay.
 
-**Implementation:**
+> **As built (2026-12):** the router's dead-letter table is a failure record of
+> exhausted model calls, not a replay queue. Nothing replays its rows, because a
+> replayed call's answer had no route back to its caller; they are counted by the
+> health snapshot, expire by TTL on an hourly job (#6119), and are deleted a week
+> after they were written once finished (#6157). A caller that needs
+> its work retried keeps its own retry. The design below is the original intent.
+
+**Implementation (original design):**
 - Local file-based queue (SQLite table or JSON-lines file in workspace)
 - Each entry: `{operation, payload, original_timestamp, failure_reason, retry_count}`
 - Processed on next successful health check of the target system

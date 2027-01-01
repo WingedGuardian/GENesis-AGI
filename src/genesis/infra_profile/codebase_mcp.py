@@ -1,13 +1,12 @@
 """Is codebase-memory-mcp registered but not set up? — ONE answer, two readers.
 
-``codebase-memory-mcp`` is registered on every install (the checkout's
-``.mcp.json`` and the user-scope ``~/.claude.json``), and its launcher
+``codebase-memory-mcp`` may remain registered on older installations (the
+checkout's ``.mcp.json`` or the user-scope ``~/.claude.json``). Its managed launcher
 (``.claude/mcp/run-codebase-memory``) refuses until an operator has run the
 managed ``configure`` and ``enable`` steps by hand
 (docs/reference/codebase-managed.md). Nothing automates that on purpose:
 configure needs an already obtained, digest-pinned binary and never downloads.
-So an install that never did it shows the server as "failed to connect" in
-every session, with nothing saying why.
+Such registrations can show "failed to connect" in each affected session.
 
 Two readers ask the same question and must not drift:
 

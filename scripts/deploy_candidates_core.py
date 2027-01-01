@@ -138,6 +138,28 @@ class Unknown(Refusal):
     command that needed it refuses and nothing moves."""
 
 
+class FetchFailed(Unknown):
+    """The rebuild's own fetch of main failed: the network or the remote, not this
+    repository. Under `rebuild --to` it is the one Unknown that waits (exit 200,
+    spec AM-10); every other Unknown there points at the repository and refuses."""
+
+
+# The refusal `rebuild --to` gives while `live` carries candidates (#5949, AM-9):
+# the main auto-pull timer (PR3 of #5949) will read it to name its hold.
+CANDIDATES_PRESENT = "candidates present"
+
+
+class Busy(Refusal):
+    """The checkout lock stayed held (a Claude launch): a wait, nothing moved.
+    Exit 1 like any refusal; `rebuild --to` maps it to 200 (#5949)."""
+
+
+class Wait(Refusal):
+    """A readiness refusal whose only cause is a serving commit that cannot be
+    read now (a restart in progress, an unreadable status). Exit 1 like any
+    refusal; `rebuild --to` maps it to 200 (#5949, spec AM-7)."""
+
+
 @dataclass
 class Plan:
     base: str

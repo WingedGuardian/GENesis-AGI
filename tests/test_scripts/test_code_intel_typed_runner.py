@@ -10,6 +10,8 @@ from tests.test_scripts.test_code_intel_source import isolated_modules as isolat
 
 
 def prepared(tmp_path, monkeypatch, scenario):
+    # Exercise the GitNexus rollback path with CBM unavailable.
+    monkeypatch.setenv("GENESIS_GITNEXUS_INDEXING", "1")
     root, source, first = case(tmp_path, monkeypatch, 'runner')
     marker = tmp_path/'owner-observation'
     owner = root/'scripts/lib/code_intel_owner_admission.py'

@@ -637,6 +637,34 @@ async def test_rejected_invitation_beside_maintainers_only(db, live, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_rejected_invitation_on_a_gates_issue(db, live, monkeypatch):
+    # Review-gate work is maintainers-only, always (owner, 2026-12-16).
+    monkeypatch.setattr(ci, "_default_repo", lambda: _REPO)
+    res = await ci._impl_contributor_issue_propose(
+        db,
+        title="A clean title",
+        body="A clean body.",
+        labels=["area:gates", "kind:defect", "help wanted"],
+        repo=_REPO,
+    )
+    assert res["status"] == "rejected" and "review-gate" in res["reason"]
+    assert await pip.list_held(db) == []
+
+
+@pytest.mark.asyncio
+async def test_a_gates_issue_without_an_invitation_is_accepted(db, live, monkeypatch):
+    monkeypatch.setattr(ci, "_default_repo", lambda: _REPO)
+    res = await ci._impl_contributor_issue_propose(
+        db,
+        title="A clean title",
+        body="A clean body.",
+        labels=["area:gates", "kind:defect", "maintainers-only"],
+        repo=_REPO,
+    )
+    assert res["status"] != "rejected", res
+
+
+@pytest.mark.asyncio
 async def test_rejected_comma_joined_label(db, live, monkeypatch):
     # gh splits --label on commas, so this would post kind:gap + help wanted.
     monkeypatch.setattr(ci, "_default_repo", lambda: _REPO)

@@ -500,10 +500,7 @@ if ! command -v jq &>/dev/null; then
     echo "    + jq installed"
 fi
 
-# Node.js version check — the floor of the pinned Claude Code release (>= 22,
-# see scripts/lib/cc_version.sh) raised to the pinned GitNexus engine range
-# (^22.18.0 || >=24.11.0, see scripts/lib/gitnexus_version.sh) so an install does
-# not strand GitNexus on a Node its pin refuses.
+# Retain the Node floor for Claude Code and pinned GitNexus rollback.
 _node_version_ok() {
     command -v node &>/dev/null || return 1
     local ver; ver=$(node --version 2>/dev/null | sed 's/^v//') || ver=""
@@ -681,51 +678,6 @@ if [ -r "$SCRIPT_DIR/lib/cbm_disable_file.sh" ]; then
 fi
 # Setup is deliberately manual (configure needs a pinned binary); whether it is
 # still owed is reported under "Next steps", after .mcp.json is rendered.
-
-_GITNEXUS_PIN_READY=0
-_gitnexus_pin_file="$SCRIPT_DIR/lib/gitnexus_version.sh"
-if [ -r "$_gitnexus_pin_file" ]; then
-    # shellcheck source=lib/gitnexus_version.sh
-    if source "$_gitnexus_pin_file"; then
-        if [[ "${GENESIS_GITNEXUS_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-            && declare -F genesis_gitnexus_node_supported >/dev/null \
-            && declare -F genesis_gitnexus_resolve_binary >/dev/null \
-            && declare -F genesis_gitnexus_installed_version >/dev/null \
-            && declare -F genesis_gitnexus_installed_is_pinned >/dev/null \
-            && declare -F genesis_gitnexus_ensure_pin >/dev/null; then
-            _GITNEXUS_PIN_READY=1
-        fi
-    fi
-fi
-if [ "$_GITNEXUS_PIN_READY" -ne 1 ]; then
-    echo "    NOTE: GitNexus pin metadata unavailable — GitNexus skipped (optional)"
-elif ! genesis_gitnexus_node_supported; then
-    echo "    NOTE: GitNexus ${GENESIS_GITNEXUS_VERSION} requires Node ^22.18.0 or >=24.11.0; found $(node --version 2>/dev/null || echo unavailable) — skipped"
-else
-    # Exact, shared pin — GitNexus index storage formats can change between
-    # releases.  Installing an older binary after a newer rebuild makes the
-    # otherwise-healthy index unreadable.  Bump only after index + query E2E.
-    if ! genesis_gitnexus_resolve_binary >/dev/null; then
-        _gitnexus_action="installed"
-    else
-        _gitnexus_action="aligned"
-    fi
-    if genesis_gitnexus_ensure_pin; then
-        echo "    + GitNexus ${_gitnexus_action} ($(genesis_gitnexus_installed_version 2>/dev/null))"
-    else
-        _gitnexus_rc=$?
-        if [ "$_gitnexus_rc" -eq 2 ]; then
-            echo "    NOTE: newer GitNexus $(genesis_gitnexus_installed_version 2>/dev/null || echo unknown) left installed; refusing automatic downgrade to ${GENESIS_GITNEXUS_VERSION}"
-        elif [ "$_gitnexus_rc" -eq 3 ]; then
-            echo "    NOTE: unrecognized GitNexus version output left installed; refusing unsafe replacement with ${GENESIS_GITNEXUS_VERSION}"
-        else
-            echo "    NOTE: GitNexus pin enforcement failed (wanted ${GENESIS_GITNEXUS_VERSION})"
-        fi
-    fi
-    if genesis_gitnexus_resolve_binary >/dev/null && ! genesis_gitnexus_installed_is_pinned; then
-        echo "    NOTE: stale GitNexus $(genesis_gitnexus_installed_version 2>/dev/null || echo unknown) remains on disk but will not be registered or indexed"
-    fi
-fi
 
 if ! command -v uv &>/dev/null; then
     curl -LsSf "https://astral.sh/uv/$GENESIS_UV_VERSION/install.sh" 2>/dev/null | sh 2>/dev/null || true
@@ -1009,13 +961,8 @@ if [ -d "$SYSTEMD_TEMPLATE_DIR" ]; then
     # can't spawn CC regardless; a later bootstrap.sh re-renders the units with
     # the correct path once CC is present.
     _cc_path="$(command -v claude 2>/dev/null || true)"
-    # The npm prefix is needed in BOTH branches: it is the bin dir that actually
-    # receives `npm install -g` (gitnexus, and claude itself when cc_ensure_local
-    # installs it). When _install_node fell back to nvm, that prefix is the nvm
-    # bin — while a pinned claude already on PATH (e.g. /usr/local/bin) answers
-    # `command -v` first, and rendering only claude's dir leaves GitNexus
-    # invisible to the units forever. (guarded so a missing npm can't abort
-    # under set -e)
+    # Keep the npm prefix even when a pinned Claude is found in another
+    # directory. nvm-installed tools need that separate path in the units.
     _cc_prefix="$(npm config get prefix 2>/dev/null || true)"
     [ -n "$_cc_prefix" ] || _cc_prefix="/usr/local"
     [ "$_cc_prefix" = "/usr" ] && _cc_prefix="/usr/local"
@@ -1191,11 +1138,9 @@ VENV_PYTHON="$VENV_PATH/bin/python"
 MCP_TEMPLATE="$REPO_DIR/config/mcp.json.template"
 MCP_TARGET="$REPO_DIR/.mcp.json"
 if [ -f "$MCP_TEMPLATE" ]; then
-    if [ -f "$MCP_TARGET" ]; then
-        echo "    . .mcp.json already exists (not overwriting)"
-    elif "$VENV_PYTHON" "$REPO_DIR/scripts/setup_claude_config.py" --mcp-only \
+    if "$VENV_PYTHON" "$REPO_DIR/scripts/setup_claude_config.py" --mcp-only --keep-existing \
             --genesis-root "$REPO_DIR" >/dev/null && [ -f "$MCP_TARGET" ]; then
-        echo "    + MCP server config generated (.mcp.json)"
+        echo "    + MCP server config ready (.mcp.json)"
     else
         echo "    - .mcp.json render failed (run scripts/bootstrap.sh to render it)"
     fi
@@ -1204,15 +1149,11 @@ else
 fi
 
 # Register code intelligence tools as MCP servers
+# An existing Claude account can outlive the CLI or use a different PATH.
+# shellcheck source=lib/mcp_register.sh
+. "$SCRIPT_DIR/lib/mcp_register.sh"
+_warn_legacy_graph_clients
 if command -v claude &>/dev/null; then
-    # Shared with bootstrap.sh: registers AND drift-heals user-scope entries
-    # (a re-run installer must re-point a stale registration, not skip it).
-    # shellcheck source=lib/mcp_register.sh
-    . "$SCRIPT_DIR/lib/mcp_register.sh"
-    [ -x "$REPO_DIR/.claude/mcp/run-gitnexus" ] && \
-        _register_mcp "gitnexus" "user" "$REPO_DIR/.claude/mcp/run-gitnexus" "mcp"
-    # Register managed setup on every install; registration never activates CBM.
-    _register_mcp "codebase-memory-mcp" "user" "$REPO_DIR/.claude/mcp/run-codebase-memory"
     _serena_registration_available && \
         _register_serena "$REPO_DIR"
     # grep-app (grep.app) — literal/regex code search over ~1M public GitHub
@@ -1232,7 +1173,7 @@ CI_LOG="$HOME/.genesis/code-intelligence-setup.log"
 mkdir -p "$(dirname "$CI_LOG")"
 if [ -f "$REPO_DIR/scripts/lib/index_marker.py" ]; then
     if python3 "$REPO_DIR/scripts/lib/index_marker.py" write \
-        --repo "$REPO_DIR" --tools both --mode fast >> "$CI_LOG" 2>&1; then
+        --repo "$REPO_DIR" --tools cbm --mode fast >> "$CI_LOG" 2>&1; then
         echo "    + code intelligence: initial index queued (idle-gated runner)"
     else
         echo "    WARNING: could not queue initial code intelligence index (see $CI_LOG)"
@@ -1249,8 +1190,11 @@ echo "  [10/$TOTAL_STEPS] Checking infrastructure..."
 # Qdrant (required)
 QDRANT_URL="${QDRANT_URL:-http://localhost:6333}"
 QDRANT_VERSION="${QDRANT_VERSION:-1.14.0}"
-if curl -sf "$QDRANT_URL/collections" >/dev/null 2>&1; then
-    qdrant_ver=$(curl -sf "$QDRANT_URL" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('version','unknown'))" 2>/dev/null || echo "unknown")
+# Bounded probes (--connect-timeout/--max-time, matching the readiness check
+# below) so a socket that accepts the connection but never answers can't hang
+# the installer here, before the readiness loop even runs.
+if curl -sf --connect-timeout 2 --max-time 5 "$QDRANT_URL/collections" >/dev/null 2>&1; then
+    qdrant_ver=$(curl -sf --connect-timeout 2 --max-time 5 "$QDRANT_URL" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('version','unknown'))" 2>/dev/null || echo "unknown")
     if [ "$qdrant_ver" = "unknown" ]; then
         echo "    WARNING: Port 6333 responds but doesn't look like Qdrant"
         echo "    Another service may be using this port."
@@ -1444,20 +1388,41 @@ fi
 systemctl --user daemon-reload 2>/dev/null || true
 
 if [ -f "$SYSTEMD_USER_DIR/qdrant.service" ]; then
-    systemctl --user enable qdrant 2>/dev/null && \
-        echo "    + qdrant.service enabled" || true
+    # Readiness below is a real application-level probe (curl /collections), so
+    # is-active is deliberately NOT used as a liveness proxy. The gap here is
+    # narrower: `enable` was swallowed by `|| true` with nothing asking is-enabled,
+    # so a Qdrant that failed to enable but was already running reported success
+    # and would be gone after a reboot — on a dependency this file treats as hard.
+    systemctl --user enable qdrant 2>/dev/null || true
+    _qdrant_state=$(systemctl --user is-enabled qdrant.service 2>/dev/null) || true
+    if [ "$_qdrant_state" = "enabled" ]; then
+        echo "    + qdrant.service enabled"
+    else
+        echo "    WARNING: qdrant.service is not durably enabled (state:"
+        echo "             ${_qdrant_state:-unknown}) — it will not come back after a reboot"
+        setup_warn "qdrant.service is not durably enabled (state: ${_qdrant_state:-unknown}) — it will not survive a reboot"
+    fi
 
-    # Start Qdrant if it isn't running
-    if ! curl -sf "$QDRANT_URL/collections" >/dev/null 2>&1; then
+    # Start Qdrant if it isn't running. Every probe is bounded
+    # (--connect-timeout/--max-time, matching the health check at the top of this
+    # script) so a socket that accepts the connection but never answers can't
+    # hang the installer — the retry count alone bounds attempts, not the time
+    # spent inside each one.
+    if ! curl -sf --connect-timeout 2 --max-time 5 "$QDRANT_URL/collections" >/dev/null 2>&1; then
         if systemctl --user start qdrant 2>/dev/null; then
             echo "    + qdrant started"
         else
+            # Informational only — readiness below is the strict-mode gate. A
+            # nonzero `start` (e.g. a unit already activating, or one another
+            # process is bringing up) is not a failure if /collections answers
+            # within the window, so the warning that counts is the not-ready one.
             echo "    WARNING: could not start qdrant"
         fi
-        # Wait for Qdrant to initialize (retry up to 30s)
+        # Wait for Qdrant to become ready: up to 15 attempts, 2s apart (≈30s when
+        # probes fail fast; bounded probes cap the worst case rather than hanging).
         _qdrant_ready=0
         for _i in $(seq 1 15); do
-            if curl -sf "$QDRANT_URL/collections" >/dev/null 2>&1; then
+            if curl -sf --connect-timeout 2 --max-time 5 "$QDRANT_URL/collections" >/dev/null 2>&1; then
                 _qdrant_ready=1
                 echo "    + Qdrant ready"
                 break
@@ -1465,7 +1430,8 @@ if [ -f "$SYSTEMD_USER_DIR/qdrant.service" ]; then
             sleep 2
         done
         if [ "$_qdrant_ready" = "0" ]; then
-            echo "    WARNING: Qdrant not responding after 30s — check: journalctl --user -u qdrant"
+            echo "    WARNING: Qdrant did not become ready — check: journalctl --user -u qdrant"
+            setup_warn "Qdrant did not become ready (journalctl --user -u qdrant)"
         fi
     fi
 fi
@@ -1619,20 +1585,52 @@ fi
 
 # Enable AND start genesis-server (standalone)
 if [ -f "$SYSTEMD_USER_DIR/genesis-server.service" ]; then
-    systemctl --user enable genesis-server 2>/dev/null && \
-        echo "    + genesis-server.service enabled" || true
-    if ! systemctl --user is-active --quiet genesis-server 2>/dev/null; then
-        if systemctl --user start genesis-server 2>/dev/null; then
-            echo "    + genesis-server started"
+    # Same pattern, same two holes the genesis-tmp-watchgod block above was
+    # rewritten to drop. (1) `enable` was swallowed by `|| true` with nothing
+    # asking is-enabled, so a unit that failed to enable but was already running
+    # reported success and would be gone after a reboot. (2) `start` exiting 0
+    # says nothing about liveness: MEASURED on systemd 255, a Type=simple unit
+    # whose ExecStart cannot run parks in `activating (auto-restart)` and `start`
+    # still returns 0 — so "started" printed over a dead server. A healthy
+    # Type=simple unit reads `active` immediately, so re-reading is-active after
+    # the start needs no settle window.
+    # Clear a tripped restart limit from an earlier install so a re-run self-heals.
+    systemctl --user reset-failed genesis-server.service 2>/dev/null || true
+    # Enable and start are kept SEPARATE: `enable --now` starts the unit only
+    # when enablement succeeds (systemd v255), so a non-writable user config dir
+    # would leave the server stopped. Enable best-effort, then start if inactive,
+    # so the server still comes up when the durable-enable fails — the is-enabled
+    # check below then reports that as the reboot-durability warning.
+    systemctl --user enable genesis-server.service 2>/dev/null || true
+    if ! systemctl --user is-active --quiet genesis-server.service 2>/dev/null; then
+        systemctl --user start genesis-server.service 2>/dev/null || true
+    fi
+    # The STATE of is-enabled, not its exit code: it exits 0 for `static`,
+    # `alias`, `indirect`, `generated`, `transient`, and `enabled-runtime` (under
+    # /run, gone at reboot). Only the literal `enabled` means durably enabled.
+    _gs_enabled=0; _gs_active=0
+    _gs_state=$(systemctl --user is-enabled genesis-server.service 2>/dev/null) || true
+    [ "$_gs_state" = "enabled" ] && _gs_enabled=1
+    systemctl --user is-active --quiet genesis-server.service 2>/dev/null && _gs_active=1
+    if [ "$_gs_enabled" = "1" ] && [ "$_gs_active" = "1" ]; then
+        echo "    + genesis-server.service enabled + started"
+    else
+        # A dead or non-durable primary service is a broken install, so both
+        # branches set strict mode with a distinct reason — "it is not running"
+        # and "it will not survive a reboot" need different operator actions.
+        if [ "$_gs_active" = "1" ]; then
+            echo "    WARNING: genesis-server.service is running but not durably"
+            echo "             enabled (state: ${_gs_state:-unknown}) — it will not"
+            echo "             come back after a reboot"
+            setup_warn "genesis-server.service is running but not durably enabled (state: ${_gs_state:-unknown}) — it will not survive a reboot"
         else
-            # A dead primary service is the definition of a broken install, and
-            # this used to print and move on without touching either strict-mode
-            # counter — so a fresh-install check could pass with the server
-            # stopped, which is a false green of exactly the kind the check
-            # exists to prevent.
-            echo "    WARNING: could not start genesis-server"
-            setup_warn "genesis-server did not start (journalctl --user -u genesis-server)"
+            echo "    WARNING: genesis-server.service is NOT running"
+            setup_warn "genesis-server.service is not running (journalctl --user -u genesis-server)"
         fi
+        # The reason, or the warning is undiagnosable — enable/start discard
+        # stderr, so this is the only place the cause surfaces.
+        systemctl --user status genesis-server.service --no-pager -n 5 2>&1 \
+            | sed 's/^/      /' || true
     fi
 fi
 

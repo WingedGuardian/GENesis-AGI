@@ -1,5 +1,4 @@
-# Codex is an external client: Genesis retains its health/recall floor, while
-# GitNexus provides the separately approved code-intelligence tools below.
+# Codex is an external client. Genesis retains its health/recall floor.
 # The Genesis launcher strips inherited Genesis/Claude session identity.
 
 # Local CLI shell guard only. No Genesis session registration or approval receipt.
@@ -270,10 +269,11 @@ tools.recon_github_read.approval_mode = "approve"
 tools.recon_github_search.approval_mode = "approve"
 tools.recon_run_github_discovery.approval_mode = "approve"
 
-# Shared pinned launcher; no install-specific paths or npm downloads at startup.
+# Disabled rollback profile. See docs/reference/codex-gitnexus.md.
 # GitNexus is snapshot-based. Availability does not imply a fresh index or
 # authorization to rename code or rebuild shared repository/group metadata.
 [mcp_servers.gitnexus]
+enabled = false
 command = "bash"
 args = [".claude/mcp/run-gitnexus", "mcp"]
 cwd = "."

@@ -88,6 +88,7 @@ These hold at every step of the work, not only while their section is in view. A
 - "**TESTS** run from **the PR's branch, merged with freshly-fetched `origin/main`** (never rebased: a rebase of a reviewed branch strands its round's reflection; build-session, "Once a branch is pushed")." (see "0. Freshness first")
 - "Before any open, send-back, round or merge decision, run `git fetch origin main` and then `git log <base>..origin/main -- .claude/ CLAUDE.md AGENTS.md`. For `<base>`, use the newest commit in the git status shown at session start; that is at or before what you loaded, which is the safe direction. Without it, use `git log --since='<session start>' origin/main -- …`. If that lists anything, re-read the changed sections from `git show origin/main:<path>`, not from the loaded copy." (see "0. Freshness first")
 - "Nothing is pushed, requested, replied to, fixed or merged on a PR before its delivery read exists at the current head or carries to it. The exceptions: a body edit that puts the basis pointer on its own line (sub-step 1), the comment naming a superseded PR's successor, and the Devin premise audit, which comes first on a Devin-built PR." (see "1a. Does this PR deliver?")
+- "If this session opened the PR or pushed commits to it, a fresh-context subagent makes the closing read from the fixed brief alone; on a gate-fix or critical-lane PR the session that opened it leaves the read to another session, never one it dispatches." (see "1a. Does this PR deliver?")
 - "**At every round boundary, read `--check-pr` BEFORE writing any fix (standing owner rule, 2026-10-04).** The gate decides whether anything outstanding blocks, not your reading of the findings." (see "3. Work the findings")
 - "A finding you accept as real still gets fixed (with the owner's yes) or filed; it is never only answered." (see "3. Work the findings")
 - "A fix push to a prompt surface (skill, agent or command file) is SUBSTANTIAL and buys a new review, so it needs the owner's yes first." (see "3. Work the findings")
@@ -101,6 +102,7 @@ These hold at every step of the work, not only while their section is in view. A
 - "**It does not weaken a gate to get past it.** A gate that keeps blocking is evidence about the change, not an obstacle to route around. Approval gates and round caps are never downgrade candidates." (see "Hard constraints")
 - "**`(aside)` on a Devin-built PR.** Every comment a write-access user posts on a Devin-built PR starts a paid Devin session unless its first line is `(aside)`." (see "Devin-built PRs")
 - "Only the owner starts or restarts this loop, by explicit instruction at that moment. A session never starts one on its own: not from an earlier yes, a plan step or a ledger row, and not after the loop stops." (see "Standing mode")
+- "The sort covers the whole closing set on every pass, not only what changed." (see "Standing mode")
 - "If the live labels include `parked`, do not act, even if the cached worklist or fresh gate says `ready`. Continue only after a maintainer explicitly resumes it by removing `parked`; then re-read the live labels and rerun the gate before acting." (see "Working the queue")
 - "**A turn does not end while an agent step is open**, except to wait for the owner's answer or at a stop the zero-drop rule allows; a session that stops with items still waiting outside leaves the stopping handoff row "When to DRIVE a Merge" describes." (see "Working the queue")
 - "**A clean result is not enough on its own.** Before any marker is posted, a SECOND independent fresh-context pass re-derives it (CLAUDE.md, Rules, "Verify agent output")." (see "2. Branch on the verdict")
@@ -298,7 +300,9 @@ failure was real, reproducible, and describing state that no longer existed.
 `git log --all` and `git status` both work fine on a stale tree, so nothing
 warns you. A worktree created from a branch NAME sits wherever that ref pointed
 when it was created. When dispatching a subagent on a PR, put the head SHA in its
-prompt and have it verify the match first: it inherits your staleness silently
+prompt and have it verify the match first (a fixed brief, of step 1a or of the
+fallback leaks review, takes no head: its reader finds the head itself and
+reports it): it inherits your staleness silently
 and measures whatever tree it is pointed at with complete confidence.
 
 **(b) Your TOOLS are stale, because a worktree carries its own copy of them.**
@@ -333,7 +337,12 @@ holds for any local checker whose answer is about a remote object.
   `origin/main`** (never rebased: a rebase of a reviewed branch strands its
   round's reflection; build-session, "Once a branch is pushed"). Testing `main` would tell you nothing about
   the change under review — and step 3 requires the PR's code checked out, since
-  verifying a finding means reading the code the finding is about.
+  verifying a finding means reading the code the finding is about. A fork PR is
+  the exception: its code, tests and scripts never run here before it merges,
+  and its branch is not checked out (a checked-out branch can run its code
+  without anyone asking it to). Read its diff
+  (`gh pr diff <N> --repo <owner/repo>`, saved to a file) and its CI instead
+  ("Outside contributors' PRs", step 2, which names the one exception).
 
 Before calling any red live, establish freshness by comparing REFS, not dates —
 and note the two trees need DIFFERENT comparisons, because they have different
@@ -511,16 +520,23 @@ comment and label moves it.
    owner's yes (the loop's step 4). An older issue with no `Stated:` line at all is not a
    proposal: record `intended=n/a`.
 4. **Read the PR body, the commit messages and every human comment since the
-   last delivery read**, on the PR and on the issue: what the PR claims, where
+   last `checker=other` delivery read**, on the PR and on the issue. A
+   delivery marker with `checker=author-review` in its header (the header
+   line may follow an `(aside)` line) is the builder's own claim: take no
+   verdict, DONE line, `Asked:` line or answered question from it. Read for
+   what the PR claims, where
    it says it departs from the issue, every question the author asks, every
    claim of "fixed". A question counts as answered when a maintainer replied to
    it on the issue or the PR. A claim of "fixed", in a comment or a commit
    message, that the diff does not show is a delivery defect: quote both.
 5. **Read the diff**, and as much unchanged code in the touched files and their
-   direct callers as a point needs. The whole diff on a first read. After that,
-   read only the change in the PR's OWN contribution since the head the last
-   read names, never the raw `old..new` diff (a merge of main puts all of
-   main's commits in that). Set `B=origin/<the PR's baseRefName>`, then
+   direct callers as a point needs. The whole diff on a first read, and on the
+   first `checker=other` read. A read posted with `--checker author-review` is
+   the builder's own: no `checker=other` read starts from its head or carries
+   its verdict (on a self-attestable PR the builder's own read still stands,
+   sub-step 7). After that, read only the change in the PR's OWN contribution
+   since the head the last `checker=other` read names, never the raw
+   `old..new` diff (a merge of main puts all of main's commits in that). Set `B=origin/<the PR's baseRefName>`, then
    `git fetch origin <old-head> <new-head> <baseRefName>` (fetching a commit by
    SHA works for a force-pushed-out head while GitHub keeps it), then compare
    the two own contributions with blob ids and line numbers blanked, since a
@@ -528,12 +544,22 @@ comment and label moves it.
    context lines and binary content: they are what shows a line that moved, or
    a binary that changed. With `own() { git diff --binary $(git merge-base "${1}" "$B") "${1}" | grep -v '^index ' | sed -E 's/^@@ -[0-9,]+ \+[0-9,]+ @@.*/@@/'; }`,
    run `diff <(own <old-head>) <(own <new-head>)`, all in one Bash call (shell
-   state does not survive between calls, and an empty `B` gives noise). One
+   state does not survive between calls, and an empty `B` gives noise). On a PR
+   whose branch is in a fork, or when you cannot tell, fetch nothing: the base
+   repository's compare API gives each head's own contribution. In one Bash
+   call, run `set -o pipefail; T=$(mktemp -d -p ~/tmp)`, define
+   `own() { gh api "repos/<owner>/<repo>/compare/<baseRefName>...${1}" -H "Accept: application/vnd.github.diff" | grep -v '^index ' | sed -E 's/^@@ -[0-9,]+ \+[0-9,]+ @@.*/@@/'; }`,
+   then `if own <old-head> > "$T/old" && own <new-head> > "$T/new" && [ -s "$T/old" ] && [ -s "$T/new" ]; then diff "$T/old" "$T/new" && echo UNCHANGED; else echo READ-FAILED; fi`.
+   It prints the interdiff, `UNCHANGED`, or `READ-FAILED`. Never compare these
+   reads inside `<( )`, where two failed reads match. That diff shows a changed
+   binary only as a `Binary files ... differ` line, so re-read any binary the
+   PR touches. One
    blind spot: an edit that moves between two repeated, identical blocks can
    read as unchanged, so when the touched files repeat blocks, re-read.
-   No output means the PR's own change is unchanged and the verdict carries
-   (`diff` exits 1 when there is output; that is not an error); otherwise read
-   that interdiff. If the fetch fails, do a full re-read. Not
+   No output (or `UNCHANGED`) means the PR's own change is unchanged and the
+   verdict carries (`diff` exits 1 when there is output; that is not an error);
+   otherwise read that interdiff. If the fetch fails, or the compare prints
+   anything but an interdiff or `UNCHANGED`, do a full re-read. Not
    `git range-diff`: it skips merge commits, so code added while resolving a
    merge of main shows as `=`. For each acceptance point decide DONE (with the
    added line that does it), PARTIAL, NOT DONE, CHANGED (done differently: does
@@ -544,7 +570,13 @@ comment and label moves it.
      points;
    - an UNVERIFIABLE process claim ("written first and seen to fail") is listed
      and does not change the verdict; an UNVERIFIABLE behaviour point is settled
-     by reading or running it, and if it cannot be, the verdict is UNCLEAR;
+     by reading it, or by running it when the PR's branch is in this repository
+     (`gh pr view <N> --repo <owner/repo> --json isCrossRepository` prints
+     false), and if it
+     cannot be, the verdict is UNCLEAR. A fork PR's code, tests and scripts
+     are never run here before it merges, by you or by a reader you brief;
+     when you cannot tell whether the branch is in a fork, treat it as one
+     ("Outside contributors' PRs", step 2);
    - CHANGED and "wrong fix taken" can both apply: a stated, reasoned departure
      can still be the shortcut that makes the acceptance trivially true.
 
@@ -590,11 +622,34 @@ comment and label moves it.
    guard denies an agent's comment edit on an open PR. Answer the
    author's open questions in the same comment, except one Devin's bot is waiting
    on: that answer goes in its own comment without `(aside)`. Record `--checker other`: you
-   are not the builder. If this session built the PR, the read is done by a
-   fresh-context subagent given this step's text, the basis, the PR body, its
-   commit messages and human comments, and the diff, but never your own reading
-   of them; record its verdict as `--checker other` and say in the prose that a
-   subagent made it. On a Devin-built PR, compose with `--aside`: every comment
+   are not the builder. **Independence comes from the brief, not from which
+   session reads** (owner, 2026-12-27). If this session opened the PR or pushed
+   commits to it, a fresh-context subagent makes the closing read from the
+   fixed brief alone; on a gate-fix or critical-lane PR the session that opened
+   it leaves the read to another session, never one it dispatches. The brief is
+   the text of
+   `.claude/skills/closing-session/references/fixed-brief-delivery-read.md`
+   with the PR number and repository filled in, and it is the subagent's whole
+   prompt. Add nothing to it: no notes, no summary of the change, no list of
+   findings you consider known or accepted. The subagent starts with no
+   conversation history: never a fork of this session, which carries all of
+   it. A dispatched session given your brief is no more independent than that
+   subagent. On a PR this session opened or pushed commits to, a read made
+   from any other prompt is your own read: post it as
+   `--checker author-review`. The lane limit binds only the session that
+   opened the PR, and lasts until the merge gate can check a read's brief
+   (#5668); a session that only pushed fixes to such a PR may use the brief
+   (owner, 2026-12-27). Which lane a PR is in: the gate-fix rule in step 3,
+   and the lane table in the Pre-Merge Gate (item 3(b)). When the limit
+   applies and no other session is running, tell the owner the read is owed
+   (a dispatched session says so in its output) and leave the PR waiting: do
+   not make the read. Compose from the body file the subagent reports, at
+   the commit it reports reading; when it reports that the head moved, or
+   that it wrote no file, have the read made again.
+   Post that subagent's verdict as it stands with `--checker other`, and say
+   in the prose that a subagent made it from the fixed brief. On a
+   self-attestable PR (step 4's list) the builder's own read still stands, as
+   before (owner, 2026-12-27). On a Devin-built PR, compose with `--aside`: every comment
    there whose first line is not `(aside)` can start a paid Devin session, so
    `compose` writes that line first, and the parser accepts no other line before
    the header. After that optional line, the comment is one closed-grammar
@@ -738,8 +793,13 @@ PR unreviewed (owner, 2026-10-03). The rules:
   agent output").
 - **On any leaks-review finding,** fix it and re-run. Never post a passing marker over one.
 - **Who posts:** only a session authenticated as the repo owner posts the marker;
-  otherwise give the owner the result, and do not post it. Prefer a session that
-  did not author the PR.
+  otherwise give the owner the result, and do not post it. A session that
+  opened the PR or pushed commits to it runs this fallback only through
+  fresh-context subagents whose whole prompt is the text of
+  `.claude/skills/closing-session/references/fixed-brief-leaks.md` with the
+  PR number and repository filled in, for both passes this list requires,
+  and adds nothing to it; the lane limit on the session that opened the PR
+  applies here too (step 1a, sub-step 7).
 - **What the marker says:**
   - It uses the gate's grammar ("every scheduled Claude
     review at the current head", Pre-Merge Gate below).
@@ -999,7 +1059,10 @@ it** (owner ruling, 2026-10-19):
   "Code review after code changes").
 - **Otherwise, a per-PR yes.** Present: what it does, what the review found, what
   you changed, its counted size
-  (`python3 scripts/pr_shape.py --base origin/<PR base> --head <fetched PR ref>`),
+  (`python3 scripts/pr_shape.py --base origin/<PR base> --head <fetched PR ref>`;
+  for a PR whose branch is in a fork, save `gh pr diff <N>` to a file and run
+  `python3 scripts/pr_shape.py --diff-file <file> --expect '<totals>'`, where `<totals>` is
+  what `gh pr view <N> --json additions,deletions,changedFiles` prints),
   and the exact merge command the report printed. Then stop.
 
 **Always the owner's call, per PR, whatever the closing request said:**
@@ -1365,9 +1428,19 @@ on a change the project does not want in that form find defects and never say so
 
    A gate can judge (a) from labels; only the session can judge (b).
 2. **Reviewer.** A fresh-context `genesis-architect`, read-only. Outside code never
-   runs on this host: it never runs the PR's code, tests or scripts. It may fetch the
-   head (`git fetch origin pull/<N>/head:<ref>`, then confirm the expected head SHA)
-   and size it with `scripts/pr_shape.py`. It reads the issue and its maintainer
+   runs on this host (outside a rebuilt takeover's step 4; see "Finishing a taken-over
+   outside PR"): the reviewer never runs the PR's code, tests or scripts. It never fetches
+   the PR's commits into a local repository either: nothing it does needs them there.
+   It confirms the expected head SHA with `gh pr view <N> --json headRefOid`, saves
+   `gh pr diff <N>` to a file and reads that, and reads a whole file at that head with
+   `gh api "repos/<owner>/<repo>/contents/<path>?ref=<head SHA>" -H "Accept: application/vnd.github.raw"`
+   (the base repository serves the fork's commits; percent-encode the path, `#` as
+   `%23`, or the `?ref=` is lost and the default branch's copy comes back). It sizes
+   the change with
+   `python3 scripts/pr_shape.py --diff-file <that saved diff> --expect '<totals>'`, where
+   `<totals>` is what `gh pr view <N> --json additions,deletions,changedFiles` prints, so a download cut between two files is refused
+   too. It
+   reads the issue and its maintainer
    comments, the full diff at that head, and the main-branch code the diff touches,
    and answers one question: should this change exist in this form? It lists
    everything beyond the issue, names any sensitive surface (hooks, gates,
@@ -1431,6 +1504,62 @@ corrections; on more than 10 PRs the head moved between review and posting; abou
 - Request a Codex review of a rework PR after the contributor's changes land, not
   before, and count how many of a contributor's open PRs have had one rather than
   assume.
+
+### Finishing a taken-over outside PR: rebuild it as a maintainer PR (standing owner rule, 2026-12-25)
+
+When an outside PR stalls and maintainers take it over, finish it on a maintainer
+branch. Never push to the contributor's branch. GitHub lets a maintainer change a fork
+branch only by `git push` ("allow edits by maintainers"). Writes through the REST API
+(git-data commits and the contents endpoint) answer 404, because the maintainer account
+has read-only access to the fork. A push would mean checking out the fork's branch and
+committing on top of its unreviewed history on a maintainer host, which is not done
+(review reads the diff and files through the API, as the design pass does, and never
+fetches the PR's commits). #6108 records the measurement.
+
+**The takeover comment** says the work continues on a maintainer PR, with the
+contributor's credit kept. It never promises commits on the contributor's branch.
+
+**The rebuild:**
+1. **Read the diff as text.** Run `gh pr diff <N>` on its own and save it to a file
+   under `~/.genesis/output/`. Do not pipe it into `git apply`, `git am` or `patch`.
+2. **Review it statically** with a fresh-context reviewer before any of it runs on a
+   maintainer host. Fix what that review and the PR's open findings ask for.
+3. **Apply it to a fresh branch from main**, in a separate command, from the reviewed
+   file. If main has moved and the patch no longer applies, redo the change on current
+   main. For a move, check each moved definition against main's text.
+4. **Run its tests.** The one exception to "outside code never runs on this host"
+   (owner ruling, 2026-12-25): once the diff has had its fresh-context static review
+   and is applied on the maintainer branch, the code counts as maintainer code, and its
+   tests run locally and in CI. Re-read the whole applied diff, including any
+   `conftest.py`, pytest plugin or fixture it adds, before the first local run.
+5. **Credit the contributor** by `@handle` in the commit message and the PR body,
+   never with a `Co-authored-by` trailer (owner rule, 2026-12-07). The body says why
+   this is a rebuild and what changed from the contributor's head.
+6. **If the old PR was sent back,** the merge gate's rework contract applies (see
+   "Rework is a contract with two sides" in CLAUDE.md):
+   - The old PR carries a maintainer's `## Rework spec`. If it has none, post a
+     decision-complete one through `scripts/contributor_comment.py` before the rebuild
+     opens. Where the shape is not yet decided, get the owner's decision first. A spec
+     posted after the rebuild opens never counts: the rebuild would have to reopen
+     fresh.
+   - After that spec, and before the rebuild opens, a `## Rework acknowledgement` goes
+     on the old PR through `scripts/contributor_comment.py`. A maintainer's
+     acknowledgement counts. It states the reading, the split and any change of order.
+   - The rebuild's body carries `## Rework` with `Replaces:`, `Split:`,
+     `Kept / deleted / reshaped as the spec asked:`, `Deviations:` and
+     `Questions answered:`.
+
+   A PR that was never sent back needs none of this.
+7. **Retire the old PR only under "Never RETIRE a PR you are not the one reviving".**
+   The owner's authorization for the supersession must be on record. Map every file
+   of the old PR as covered (`file:line` in the rebuild or on main) or moot, with the
+   reason. A part dropped at a review's request is moot only if that review's ruling
+   is on record; otherwise ask the owner. If any part is neither covered nor moot, the
+   old PR stays open and the comment names that part. The authorization lives in the
+   decision log; the comment says "the maintainers", not "the owner", which the script
+   refuses. Post the mapping comment through
+   `scripts/contributor_comment.py` first, then close: the script refuses a PR that is
+   not open. A split rework's parent stays open until its last replacement opens.
 
 ## Ordering between PRs
 
@@ -1579,9 +1708,9 @@ neither blocks opening).
    turn does not end while an agent step is open**, except to wait for the
    owner's answer or at a stop the zero-drop rule allows; a session that stops
    with items still waiting outside leaves the stopping handoff row "When to
-   DRIVE a Merge" describes. In Standing mode, a PR with an agent step still
-   open counts as changed for the next pass, so an open step is never dropped
-   because the PR went quiet.
+   DRIVE a Merge" describes. In Standing mode the sort covers every PR in the
+   closing set on every pass ("Standing mode"), so an open step is never
+   dropped because the PR went quiet.
 7. **A PR that reaches its terminal round is put to the owner in that pass**
    (owner, 2026-12-22). The terminal round is round 4, or round 2 in the
    gate-fix lane, where the merge head is the confirmed head. In the pass it
@@ -1640,9 +1769,10 @@ neither blocks opening).
    unchanged PRs stay out, except for what is always named: open ledger rows,
    first and by name; each PR waiting on an outside event your own step
    started, one line naming the event; any stop that leaves a handoff row; any
-   refused or failed step; and step 8's note when gate code is on `live`. A
-   pass in which nothing changed and nothing needs the owner says so in one
-   line, which still names those.
+   refused or failed step; each PR newly held, or held for a new reason
+   ("Standing mode"); and step 8's note when gate code is on `live`. A pass in
+   which nothing changed, nothing needs the owner and no PR in the closing set
+   has an agent step open says so in one line, which still names those.
 
 ### Standing mode (Claude Code only)
 
@@ -1661,15 +1791,41 @@ fields; it does not replace those checks.
 Each pass reads the queue with ONE listing (`gh pr list --state open --json
 number,isDraft,updatedAt,headRefOid,statusCheckRollup`, with a limit above the
 queue size, reconciled against an independent count as step 1 says; drafts stay
-out of the closing set) and acts only on PRs that changed since the previous
-wake (a PR with an agent step still open counts as changed: "Working the
-queue", step 6): `updatedAt` later than it (a new head or review), or a check that finished
+out of the closing set), and sorts every PR in the closing set into three
+groups, plus PRs held as below: an agent step is open ("Working the queue", step 6), it waits on an
+outside event, or it waits on an owner decision. The sort covers the whole closing set on every pass, not only
+what changed. The loop's first pass, and the first pass after a compaction,
+reads every PR in the closing set in full and sorts it. Later passes keep that
+sort, re-read in full each PR that changed since the previous wake, and carry
+every PR holding an agent step or an owner decision onto the new list. A PR
+that was already waiting on this session when the loop started does not change
+on its own, so a filter on change alone never shows it: on 2026-12-31 the
+outside contributions #6247, #6250, #6251 and #6257, two of them carrying a
+direct question to the maintainer, went unseen for about a day under a loop
+that read only the PRs updated since its last wake (READ, that session's own
+transcript). Step 6's list of agent steps defines the first group. On a quiet
+PR, signs that it belongs there include a review finding with no reply; the
+newest comment from the PR's author, or from its builder on a Devin-built PR,
+with no maintainer answer after it (the answer goes through `(aside)` or
+`scripts/contributor_comment.py` as the rules above require); no review at a
+head pushed after the PR opened, and none requested since that push (Codex
+reviews the opening head on its own), where the PR's own rules allow a request
+now; no delivery read
+that exists at the head or carries to it ("1a"); and a finding the author calls
+fixed with no maintainer `Fixed in` reply. Each step those signs show is done in the pass
+that finds it, under every rule step 6 lists. A step that needs the owner's
+yes is sorted as an owner decision and asked in step 3's batch. A PR that is
+`parked`, or that a live session owns, is held: step 9 names it in the first
+report after it becomes held and again only when the reason changes. A full
+read is the PR's comments, reviews and delivery marker; `--check-pr` still runs
+only for a PR about to be acted on (step 1). Change since the previous wake decides which PRs waiting outside get read
+again in full: `updatedAt` later than it (a new head or review), or a check that finished
 after it (a check run's `completedAt`, a commit status's `startedAt` in
 `statusCheckRollup`). Finished checks do not move `updatedAt`: MEASURED
 2026-11-08, a check completed at 01:30:58Z on a PR whose `updatedAt` stayed
-01:01:05Z. The listing is the cheap read; what it rules out is the
+01:01:05Z. The listing is the cheap read; what the change filter rules out is the
 unprompted per-PR watching that "When to DRIVE a Merge" defines, and re-requesting
-review with nothing new pushed. Owner questions are still batched across PRs
+review with nothing new pushed. The change filter never rules out an agent step. Owner questions are still batched across PRs
 (step 3 above). Merge, gate and deploy rules are unchanged, including the deploy
 owed after merging a host-path PR. The validator's per-pass limits
 (validating-merges, "Standing mode") do not apply here. A second opinion inside
@@ -2520,7 +2676,8 @@ Three things are never a reason to close an outside PR:
 - **A check only a live install can run.** When what remains is acceptance on a
   running Genesis that the contributor does not have, that run is maintainer
   work. A contributor's fork code never runs on a maintainer's machine before
-  merge (standing owner rule), so the run comes after merge. Before merging,
+  merge (standing owner rule; a rebuilt takeover is the one exception, see
+  "Finishing a taken-over outside PR"), so the run comes after merge. Before merging,
   write that acceptance into the PR body's `E2E:` line so the validating
   session takes it up (a run that writes live data still needs the owner's
   yes, per validating-merges). A failed run goes to the owner, and the change
@@ -2674,13 +2831,18 @@ authority over any summary of them elsewhere in this skill.
 `python3 scripts/hooks/git_push_guard.py --check-pr <N> [--repo OWNER/REPO]`
 BEFORE proposing a merge. It runs the SAME check functions the enforcement gate uses, in this REPORT order
 (mergeable → CI → main-settled → base-invariant → pin-receipts → e2e-plan *(advisory)* →
-Codex-freshness → rounds *(advisory)* → delivery → scheduled-Claude-review →
-review-body → inline findings → main-reverts *(advisory)* → rework),
+known-gaps *(advisory)* → Codex-freshness → rounds *(advisory)* → delivery →
+scheduled-Claude-review → review-body → inline findings → main-reverts *(advisory)* →
+rework),
 so the two use the same checks. The merge arm checks review-body and inline
 findings before scheduled review, runs `rework` and then `delivery` last (waived
 only by the logged `# rework-override` and `# delivery-override`, each needing the
-owner's yes), blocks on none of the three advisory rows, and additionally applies the
-`--match-head-commit` binding, which has no report row —
+owner's yes), blocks on none of the four advisory rows (it does not read
+`known-gaps` at all), and additionally applies the
+`--match-head-commit` binding, which has no report row. The `known-gaps` row is the
+gate's reading of whether the body states its known gaps (a heading with only a
+comment under it counts as no section); when your own reading of the body differs, say so and go
+by your reading —
 this `--check-pr` read IS the mandatory pre-merge step: **always run it and read
 the PR's automated-review comments (Codex, leak/CI, the scheduled Claude review)
 before any merge** — never hand-roll a

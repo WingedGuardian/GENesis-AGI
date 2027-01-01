@@ -1010,6 +1010,144 @@ async def test_rekey_unfiltered_moves_every_row_keeping_its_state(db):
     assert await _resume(db, "old-id") is False
 
 
+class _Interleaved:
+    """A connection whose first statement starting with *before* is preceded by
+    one write from elsewhere: what another process does between two statements
+    of a helper that commits after each one."""
+
+    def __init__(self, db, before, elsewhere):
+        self._db, self._before, self._elsewhere = db, before, elsewhere
+        self.statements: list[str] = []
+        self.fired = False
+
+    async def execute(self, sql, params=()):
+        if not self.fired and sql.lstrip().startswith(self._before):
+            self.fired = True
+            await self._elsewhere(self._db)
+        self.statements.append(sql)
+        return await self._db.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+async def _end(db):
+    return await observations.end_period(
+        db,
+        source="tunnel_monitor",
+        type="infrastructure_alert",
+        content_hash="live-id",
+        ended_hash="ended-id",
+        resolved_at="2026-01-06T00:00:00",
+        resolution_notes="condition cleared",
+    )
+
+
+async def test_end_period_closes_the_open_rows_and_moves_every_row(db):
+    await _hashed(db, "open", "live-id")
+    await observations.mark_surfaced(db, ["open"], "2026-01-01T01:00:00")
+    await _hashed(db, "closed", "live-id")
+    await _set_notes(db, "closed", "seen")
+    await _hashed(db, "other-hash", "other-id")
+    await _hashed(db, "other-source", "live-id", source="other_monitor")
+    await _hashed(db, "other-type", "live-id", type="observation")
+
+    assert await _end(db) == 2
+
+    row = await observations.get_by_id(db, "open")
+    assert row["content_hash"] == "ended-id" and row["resolved"] == 1
+    assert row["resolved_at"] == "2026-01-06T00:00:00"
+    assert row["resolution_notes"] == "condition cleared"
+    assert row["surfaced_at"] is not None and row["surfaced_count"] == 1
+    # A row that was already closed keeps who closed it and when.
+    row = await observations.get_by_id(db, "closed")
+    assert row["content_hash"] == "ended-id" and row["resolved"] == 1
+    assert row["resolved_at"] == "2026-01-04T00:00:00" and row["resolution_notes"] == "seen"
+    for untouched in ("other-hash", "other-source", "other-type"):
+        assert await _open(db, untouched)
+    assert await _hash_of(db, "other-source") == "live-id"
+    # Nothing is left under the live identity: the next period starts clean.
+    assert await _resume(db, "live-id") is False
+
+
+async def test_end_period_closes_an_open_row_left_under_the_ended_identity(db):
+    """A row an earlier two-statement period end moved while it was still open
+    is closed by the next period end; closed history there is not rewritten."""
+    await _hashed(db, "stranded", "ended-id")
+    await _hashed(db, "history", "ended-id")
+    await _set_notes(db, "history", "seen")
+
+    assert await _end(db) == 1
+
+    row = await observations.get_by_id(db, "stranded")
+    assert row["resolved"] == 1 and row["resolution_notes"] == "condition cleared"
+    row = await observations.get_by_id(db, "history")
+    assert row["resolved_at"] == "2026-01-04T00:00:00" and row["resolution_notes"] == "seen"
+
+
+async def test_end_period_is_one_statement(db):
+    """Nothing can commit between the close and the move when they are one
+    statement: a second one is where a row created in between was moved open."""
+    await _hashed(db, "open", "live-id")
+    recorder = _Interleaved(db, "no statement starts like this", None)
+    await observations.end_period(
+        recorder,
+        source="tunnel_monitor",
+        type="infrastructure_alert",
+        content_hash="live-id",
+        ended_hash="ended-id",
+        resolved_at="2026-01-06T00:00:00",
+        resolution_notes="condition cleared",
+    )
+    assert len(recorder.statements) == 1, recorder.statements
+
+
+_REOPEN = "UPDATE observations SET resolved = 0"
+
+
+async def test_resume_period_leaves_a_row_whose_period_ended_under_it(db):
+    """Another writer ends the period between the read and the reopen: the row
+    has left the identity it was read under and stays closed."""
+    await _hashed(db, "r1", "hash-a")
+    await _set_notes(db, "r1", "auto-expired (TTL)")
+
+    async def _period_ends(real):
+        await observations.rekey(
+            real,
+            source="tunnel_monitor",
+            type="infrastructure_alert",
+            from_hash="hash-a",
+            to_hash="hash-a:ended",
+        )
+
+    racing = _Interleaved(db, _REOPEN, _period_ends)
+    assert await _resume(racing) is True  # the caller creates nothing this time
+    assert racing.fired, "the reopen statement was never reached"
+
+    row = await observations.get_by_id(db, "r1")
+    assert row["content_hash"] == "hash-a:ended"
+    assert row["resolved"] == 1 and row["resolution_notes"] == "auto-expired (TTL)"
+
+
+async def test_resume_period_does_not_reopen_beside_a_row_opened_under_it(db):
+    """Another writer opens this period's row between the read and the reopen:
+    one open row, not two (two unsurfaced critical rows are two pages)."""
+    await _hashed(db, "r1", "hash-a")
+    await _set_notes(db, "r1", "seen")  # closed before it was surfaced
+
+    async def _another_writer_opens(real):
+        await _hashed(
+            real, "r2", "hash-a", created_at="2026-01-05T00:00:00", skip_if_duplicate=True
+        )
+
+    racing = _Interleaved(db, _REOPEN, _another_writer_opens)
+    assert await _resume(racing) is True
+    assert racing.fired, "the reopen statement was never reached"
+
+    assert not await _open(db, "r1")
+    assert await _open(db, "r2")
+
+
 async def test_refresh_open_expiry_priority_filter(db):
     await _hashed(db, "crit", "hash-a", expires_at="2026-01-02T00:00:00")
     await _hashed(db, "low", "hash-a", priority="low", expires_at="2026-01-02T00:00:00")

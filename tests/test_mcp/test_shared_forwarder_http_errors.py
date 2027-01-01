@@ -27,7 +27,7 @@ def peer_settings():
 
 
 @asynccontextmanager
-async def mock_peer(monkeypatch, backend):
+async def mock_peer(monkeypatch, backend, *, health_reads=False):
     actual_client = httpx2.AsyncClient
 
     def client(*args, **kwargs):
@@ -36,12 +36,107 @@ async def mock_peer(monkeypatch, backend):
     monkeypatch.setattr(_connection.httpx2, "AsyncClient", client)
     settings = peer_settings()
     async with anyio.create_task_group() as owners:
-        peer = _connection.RemotePeer(owners, settings, lambda: {"Authorization": "Bearer fixture"})
+        peer = _connection.RemotePeer(owners, settings, lambda: {"Authorization": "Bearer fixture"},
+                                      health_reads=health_reads)
         try:
             yield peer
         finally:
             await peer.close()
             owners.cancel_scope.cancel()
+
+
+@pytest.mark.parametrize("phase", ["initial", "replay", "queued"])
+async def test_health_initialized_post_must_settle_before_dispatch(monkeypatch, phase):
+    replay = phase == "replay"
+    sessions = []
+    notifications, calls, deleted = [], [], []
+    version = "2025-06-18"
+    stalled = True
+    release_delete = anyio.Event()
+
+    async def backend(request):
+        if request.method == "GET":
+            await anyio.sleep_forever()
+        if request.method == "DELETE":
+            deleted.append(request.headers["mcp-session-id"])
+            if replay and deleted[-1] == "fixture-1":
+                await release_delete.wait()
+            return httpx2.Response(204)
+        body = json.loads(request.content)
+        if body["method"] == "initialize":
+            sessions.append(f"fixture-{len(sessions)}")
+            return httpx2.Response(200, headers={"mcp-session-id": sessions[-1]}, json={
+                "jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": version},
+            })
+        if body["method"] == "notifications/initialized":
+            notifications.append(request.headers["mcp-session-id"])
+            if stalled and len(notifications) == (2 if replay else 1):
+                await anyio.sleep_forever()
+            return httpx2.Response(202)
+        calls.append(body["id"])
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"ok": True}})
+
+    monkeypatch.setattr(_connection, "_NEGOTIATION_SECONDS", .5)
+    with anyio.fail_after(5):
+        async with mock_peer(monkeypatch, backend, health_reads=True) as peer:
+            peer.settings.shutdown_grace_s = 2
+            peer.arm_initialize(version)
+            await peer.request(SimpleNamespace(request_id="init"), "initialize", {"protocolVersion": version})
+            if replay:
+                await peer.notify(None, "notifications/initialized", None)
+                await peer.close()
+            started = anyio.current_time()
+            async def attempt():
+                with pytest.raises(MCPError):
+                    if replay:
+                        await peer.request(SimpleNamespace(request_id="before"), "tools/call", None)
+                    else:
+                        await peer.notify(None, "notifications/initialized", None)
+
+            if phase == "queued":
+                async with peer.lock, anyio.create_task_group() as blocked:
+                    blocked.start_soon(attempt)
+            else:
+                await attempt()
+            release_delete.set()
+            assert anyio.current_time() - started < 1.5
+            assert not calls
+            stalled = False
+            assert await peer.request(SimpleNamespace(request_id="after"), "tools/call", None) == {"ok": True}
+            assert calls == ["after"]
+    assert len(sessions) == (3 if replay else 2)
+    assert notifications == (sessions[1:] if phase == "queued" else sessions)
+    assert deleted == sessions
+
+
+async def test_failed_initialization_does_not_hold_local_handshake_for_delete(monkeypatch):
+    from genesis.mcp.shared_client import _local
+
+    release = anyio.Event()
+    deleted = []
+
+    async def backend(request):
+        if request.method == "DELETE":
+            deleted.append(request.headers["mcp-session-id"])
+            await release.wait()
+            return httpx2.Response(204)
+        return httpx2.Response(200, headers={"mcp-session-id": "retiring"}, json={
+            "jsonrpc": "2.0", "id": "first", "result": {"protocolVersion": "2025-11-25"},
+        })
+
+    async with mock_peer(monkeypatch, backend, health_reads=True) as peer:
+        peer.settings.shutdown_grace_s = 2
+        routes = _local._Routes(SimpleNamespace(remote=peer), None)
+        context = SimpleNamespace(message=SimpleNamespace(params=SimpleNamespace(protocol_version="2025-06-18")))
+        token = _local._FRAME.set(_local._Frame("first", "initialize", {"protocolVersion": "2025-06-18"}))
+        try:
+            with anyio.fail_after(1):
+                assert await routes.on_initialize(context, AsyncMock(return_value="local")) == "local"
+            assert routes.local_only
+        finally:
+            release.set()
+            _local._FRAME.reset(token)
+    assert deleted == ["retiring"]
 
 
 async def exchange(monkeypatch, response, method="tools/call"):
@@ -249,8 +344,9 @@ async def test_one_ended_sse_request_does_not_cancel_pending_neighbor(monkeypatc
 @pytest.mark.parametrize("canonical", [False, True])
 @pytest.mark.parametrize("cancel_first", [False, True])
 @pytest.mark.parametrize("failure", ["sse", "http"])
-async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, version, canonical, cancel_first, failure):
+async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, caplog, version, canonical, cancel_first, failure):
     posts, checks, started, deletions = [], [], [], []
+    offered = "2025-03-26"
     probe_entered = anyio.Event()
 
     async def backend(request):
@@ -258,6 +354,7 @@ async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, version
         session = request.headers.get("mcp-session-id")
         if request.method == "GET":
             assert request.headers["accept"] == "application/json"
+            assert request.headers["mcp-protocol-version"] == version
             checks.append(session)
             if cancel_first and len(checks) == 1:
                 probe_entered.set()
@@ -267,15 +364,22 @@ async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, version
                 "error": {"code": -32600, "message": "Session not found"},
             })
         if request.method == "DELETE":
-            deletions.append((session, request.headers.get("mcp-protocol-version")))
+            deletions.append((session, request.headers.get("mcp-protocol-version"),
+                              request.headers.get("authorization") == "Bearer fixture"))
+            # The expired session accepts 404. A refused final cleanup is
+            # the positive control for the warning capture in the same run.
+            if canonical:
+                return httpx2.Response(404 if session == "fixture-0" else 500)
             return httpx2.Response(204)
         body = json.loads(request.content)
         request_id = body["id"]
         if body["method"] == "initialize":
+            assert body["params"]["protocolVersion"] == offered
             started.append(f"fixture-{len(started)}")
             return httpx2.Response(200, headers={"mcp-session-id": started[-1]}, json={
                 "jsonrpc": "2.0", "id": request_id, "result": {"protocolVersion": version},
             })
+        assert request.headers["mcp-protocol-version"] == version
         posts.append((request_id, session))
         if request_id == "ended":
             if failure == "http":
@@ -285,7 +389,7 @@ async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, version
 
     with anyio.fail_after(5):
         async with mock_peer(monkeypatch, backend) as peer:
-            await peer.request(SimpleNamespace(request_id="init"), "initialize", {"protocolVersion": version})
+            await peer.request(SimpleNamespace(request_id="init"), "initialize", {"protocolVersion": offered})
             with pytest.raises(MCPError, match="Outcome unknown; not resent"):
                 await peer.request(SimpleNamespace(request_id="ended"), "tools/call", None)
             if cancel_first:
@@ -299,7 +403,10 @@ async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, version
                         await peer.request(SimpleNamespace(request_id="cancelled"), "tools/call", None)
                 assert scope.cancelled_caught
             assert await peer.request(SimpleNamespace(request_id="later"), "tools/call", None) == {"fixture": 7}
-            assert deletions == ([("fixture-0", version)] if canonical else [])
+            assert deletions == ([("fixture-0", version, True)] if canonical else [])
     assert checks == ["fixture-0"] * (2 if cancel_first else 1)
     assert posts == [("ended", "fixture-0"), ("later", "fixture-1" if canonical else "fixture-0")]
-    assert deletions == [(session, version) for session in started]
+    assert deletions == [(session, version, True) for session in started]
+    warnings = [record.getMessage() for record in caplog.records
+                if record.name == _connection.__name__ and "session cleanup" in record.getMessage()]
+    assert warnings == (["Shared MCP session cleanup refused (500)"] if canonical else [])

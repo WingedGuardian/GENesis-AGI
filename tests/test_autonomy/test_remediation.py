@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,6 +15,7 @@ from genesis.autonomy.remediation import (
     register_defaults,
 )
 from genesis.observability.types import ProbeResult, ProbeStatus
+from genesis.security.output_scanner import scan_outbound
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -427,3 +429,413 @@ class TestReset:
     def test_reset_nonexistent(self):
         reg = RemediationRegistry()
         reg.reset_failures("nonexistent")  # Should not raise
+
+
+# ---------------------------------------------------------------------------
+# Back-off when a run succeeds and the probe stays DEGRADED (#6030)
+# ---------------------------------------------------------------------------
+
+_LISTING = (
+    b"DISK: 87.3% used; 10.00 GB of 20.00 GB used is under the home directory\n"
+    b"REPORT: 6.00 GB a/big\n"
+    b"REPORT: 2.00 GB b/mid\n"
+    b"UVCACHE: 40.0 MB .cache/uv\n"
+)
+
+
+def _flagged(**overrides) -> RemediationAction:
+    fields = {
+        "name": "cleanup",
+        "probe_name": "disk",
+        "condition": "Disk above the warning level",
+        "command": ["cleanup"],
+        "governance_level": 2,
+        "cooldown_s": 1800,
+        "max_attempts": 2,
+        "backoff_when_ineffective": True,
+        "report_command": ["report"],
+    }
+    return RemediationAction(**{**fields, **overrides})
+
+
+def _disk(status: ProbeStatus, pct: float = 87.3) -> ProbeResult:
+    return ProbeResult(name="disk", status=status, latency_ms=1.0, details={"pct_used": pct})
+
+
+class _Runner:
+    """Stands in for the subprocess layer: one process per command.
+
+    ``hold`` keeps the listing running until the test releases it, so a test
+    can look at the registry while a notice task is in flight.
+    """
+
+    def __init__(self, *, cleanup_rc: int = 0, report_rc: int = 0, report_out: bytes = _LISTING):
+        self.cleanup_rc = cleanup_rc
+        self.report_rc = report_rc
+        self.report_out = report_out
+        self.hold: asyncio.Event | None = None
+        self.commands: list[str] = []
+        self.procs: list[AsyncMock] = []
+
+    async def __call__(self, *command, **_kwargs):
+        self.commands.append(command[0])
+        proc = AsyncMock()
+        proc.kill = MagicMock()
+        self.procs.append(proc)
+        if command[0] == "report":
+            proc.returncode = self.report_rc
+
+            async def communicate():
+                if self.hold is not None:
+                    await self.hold.wait()
+                return self.report_out, b""
+
+            proc.communicate = communicate
+        else:
+            proc.returncode = self.cleanup_rc
+            proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+
+async def _tick(reg, status, runner, *, elapsed: float | None = None, settle: bool = True):
+    """One evaluation. ``elapsed`` ages the last run first; ``settle`` awaits
+    the notice task the evaluation may have started."""
+    if elapsed is not None:
+        reg._last_run["cleanup"] = time.monotonic() - elapsed
+    with patch("asyncio.create_subprocess_exec", runner):
+        (outcome,) = await reg.check_and_remediate({"disk": _disk(status)})
+        if settle:
+            for task in list(reg._notice_tasks.values()):
+                await asyncio.gather(task, return_exceptions=True)
+        else:
+            # Let a task that was just started reach its (held) listing while
+            # the subprocess layer is still the stand-in.
+            await asyncio.sleep(0.01)
+    return outcome
+
+
+def _registry(outreach=None, **overrides) -> RemediationRegistry:
+    reg = RemediationRegistry(outreach_fn=outreach)
+    reg.register(_flagged(**overrides))
+    return reg
+
+
+class TestBackoffWhenIneffective:
+    @pytest.mark.asyncio
+    async def test_first_evaluation_of_an_episode_runs_and_is_never_ineffective(self):
+        outreach = AsyncMock()
+        reg, runner = _registry(outreach), _Runner()
+        outcome = await _tick(reg, ProbeStatus.DEGRADED, runner)
+        assert outcome.executed and outcome.success
+        assert "cleanup" not in reg._backoff
+        assert runner.commands == ["cleanup"]
+        outreach.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_run_that_changes_nothing_doubles_the_cooldown_each_time(self):
+        reg, runner = _registry(AsyncMock()), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        # Inside the base cooldown nothing runs and nothing doubles.
+        held = await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1799)
+        assert not held.executed and "cleanup" not in reg._backoff
+        ran = await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert ran.executed and reg._backoff["cleanup"] == 3600
+        # The doubled value is now the cooldown, and the message reports it.
+        held = await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert not held.executed
+        assert "cooldown" in held.message.lower() and "1799s remaining" in held.message
+        ran = await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=3601)
+        assert ran.executed and reg._backoff["cleanup"] == 7200
+
+    @pytest.mark.asyncio
+    async def test_the_cooldown_stops_growing_at_a_day(self):
+        reg, runner = _registry(AsyncMock()), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        reg._backoff["cleanup"] = 50_000
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=50_001)
+        assert reg._backoff["cleanup"] == 86_400
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=86_401)
+        assert reg._backoff["cleanup"] == 86_400
+
+    @pytest.mark.asyncio
+    async def test_healthy_ends_the_episode_and_the_next_one_starts_clean(self):
+        outreach = AsyncMock()
+        reg, runner = _registry(outreach), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert reg._backoff and reg._ran_ok and reg._notified and reg._episode_start
+        await _tick(reg, ProbeStatus.HEALTHY, runner)
+        for state in (reg._backoff, reg._ran_ok, reg._notified, reg._episode_start):
+            assert "cleanup" not in state
+        # The last run is remembered, so a disk hovering at its threshold cannot
+        # run the action more often than the base cooldown allows.
+        before = outreach.call_count
+        assert "cleanup" in reg._last_run
+        # No `elapsed` here: it would rewrite the very entry under test.
+        held = await _tick(reg, ProbeStatus.DEGRADED, runner)
+        assert not held.executed and "cooldown" in held.message.lower()
+        # Past it, the new episode's first run doubles nothing and notifies nobody.
+        outcome = await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert outcome.executed and "cleanup" not in reg._backoff
+        assert outreach.call_count == before
+
+    @pytest.mark.asyncio
+    async def test_down_keeps_the_base_cooldown_and_the_exhausted_escalation(self):
+        outreach = AsyncMock()
+        reg, runner = _registry(outreach), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        started = reg._episode_start["cleanup"]
+        reg._backoff["cleanup"] = 7200
+        # At DOWN a grown back-off is ignored, and nothing doubles.
+        runner.cleanup_rc = 2
+        first = await _tick(reg, ProbeStatus.DOWN, runner, elapsed=1801)
+        second = await _tick(reg, ProbeStatus.DOWN, runner, elapsed=1801)
+        assert first.executed and second.executed and reg._backoff["cleanup"] == 7200
+        exhausted = await _tick(reg, ProbeStatus.DOWN, runner, elapsed=1801)
+        assert not exhausted.executed and "Max attempts" in exhausted.message
+        assert [c.args[0] for c in outreach.call_args_list] == ["critical"]
+        assert reg._episode_start["cleanup"] == started
+
+    @pytest.mark.asyncio
+    async def test_a_failed_run_is_retried_at_the_base_cooldown(self):
+        reg, runner = _registry(AsyncMock()), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        reg._backoff["cleanup"] = 7200
+        runner.cleanup_rc = 2
+        failed = await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=7201)
+        assert failed.executed and failed.success is False
+        assert reg._backoff["cleanup"] == 14_400
+        runner.cleanup_rc = 0
+        # 1,801 s is past the base cooldown and far inside the back-off.
+        retried = await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert retried.executed
+        # A retry after a failure is not "ineffective": nothing doubled for it.
+        assert reg._backoff["cleanup"] == 14_400
+
+    @pytest.mark.asyncio
+    async def test_an_action_without_the_flag_behaves_as_before(self):
+        outreach = AsyncMock()
+        reg, runner = _registry(outreach, backoff_when_ineffective=False), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        ran = await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert ran.executed
+        await _tick(reg, ProbeStatus.HEALTHY, runner)
+        # HEALTHY keeps the last run, so a relapse inside the cooldown waits.
+        held = await _tick(reg, ProbeStatus.DEGRADED, runner)
+        assert not held.executed and "cooldown" in held.message.lower()
+        assert not reg._backoff and not reg._episode_start and not reg._notice_tasks
+        outreach.assert_not_called()
+        assert "report" not in runner.commands
+
+
+class TestIneffectiveNotice:
+    @pytest.mark.asyncio
+    async def test_one_notice_per_episode_with_the_listing(self, monkeypatch):
+        from zoneinfo import ZoneInfo
+
+        import genesis.util.tz as tz
+
+        monkeypatch.setattr(tz, "_USER_TZ", ZoneInfo("Asia/Tokyo"))
+        outreach = AsyncMock()
+        reg, runner = _registry(outreach), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        started = reg._episode_start["cleanup"]
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        outreach.assert_called_once()
+        severity, key, body = outreach.call_args.args
+        # No HEALTHY reading yet: the episode began at server start.
+        assert severity == "notice-after-start"
+        assert key == f"cleanup:{started.isoformat()}"
+        local = started.astimezone(ZoneInfo("Asia/Tokyo"))
+        assert body.splitlines() == [
+            f"Since {local:%H:%M} JST, disk is at 87.3%. "
+            "Automatic cleanup ran and it is still above 85%.",
+            "Largest directories under the home directory (paths are relative to it):",
+            "REPORT: 6.00 GB a/big",
+            "REPORT: 2.00 GB b/mid",
+            "UVCACHE: 40.0 MB .cache/uv",
+        ]
+        # The next ineffective evaluation doubles again and sends nothing more.
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=3601)
+        assert reg._backoff["cleanup"] == 7200
+        outreach.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_an_episode_after_a_healthy_reading_sends_the_plain_notice(self):
+        outreach = AsyncMock()
+        reg, runner = _registry(outreach), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        await _tick(reg, ProbeStatus.HEALTHY, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert [c.args[0] for c in outreach.call_args_list] == ["notice-after-start", "notice"]
+        first, second = (c.args[1] for c in outreach.call_args_list)
+        assert first != second
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("report_rc", "report_out", "expected"),
+        [
+            (1, _LISTING, ["size listing unavailable", "UVCACHE: unknown"]),
+            (0, b"DISK: 87.3% used\n", ["size listing unavailable", "UVCACHE: unknown"]),
+            (0, b"REPORT: size listing timed out\nUVCACHE: unknown\n",
+             ["REPORT: size listing timed out", "UVCACHE: unknown"]),
+        ],
+    )
+    async def test_a_listing_that_fails_still_sends_the_notice(self, report_rc, report_out, expected):
+        outreach = AsyncMock()
+        reg = _registry(outreach)
+        runner = _Runner(report_rc=report_rc, report_out=report_out)
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert outreach.call_args.args[2].splitlines()[2:] == expected
+
+    @pytest.mark.asyncio
+    async def test_the_listing_gets_its_own_time_limit(self):
+        reg, runner = _registry(AsyncMock(), timeout_s=300), _Runner()
+        limits = []
+        real_wait_for = asyncio.wait_for
+
+        async def recording(awaitable, timeout):
+            limits.append(timeout)
+            return await real_wait_for(awaitable, timeout)
+
+        with patch("genesis.autonomy.remediation.asyncio.wait_for", recording):
+            await _tick(reg, ProbeStatus.DEGRADED, runner)
+            await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert limits == [300, 300, 7260]
+
+    @pytest.mark.asyncio
+    async def test_a_notice_that_could_not_be_queued_is_tried_again(self):
+        outreach = AsyncMock(side_effect=[RuntimeError("queue down"), None])
+        reg, runner = _registry(outreach), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert outreach.call_count == 1 and "cleanup" not in reg._notified
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=3601)
+        assert outreach.call_count == 2 and "cleanup" in reg._notified
+
+    @pytest.mark.asyncio
+    async def test_an_episode_that_ends_while_the_listing_runs_sends_nothing(self):
+        outreach = AsyncMock()
+        reg, runner = _registry(outreach), _Runner()
+        runner.hold = asyncio.Event()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801, settle=False)
+        task = reg._notice_tasks["cleanup"]  # the listing is in flight
+        await _tick(reg, ProbeStatus.HEALTHY, runner, settle=False)
+        runner.hold.set()
+        with patch("asyncio.create_subprocess_exec", runner):
+            await task
+        assert "report" in runner.commands
+        outreach.assert_not_called()
+        assert "cleanup" not in reg._notified and "cleanup" not in reg._notice_tasks
+
+    @pytest.mark.asyncio
+    async def test_one_listing_at_a_time(self):
+        outreach = AsyncMock()
+        reg, runner = _registry(outreach), _Runner()
+        runner.hold = asyncio.Event()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801, settle=False)
+        task = reg._notice_tasks["cleanup"]
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=3601, settle=False)
+        assert reg._notice_tasks["cleanup"] is task and reg._backoff["cleanup"] == 7200
+        runner.hold.set()
+        await task
+        assert runner.commands.count("report") == 1
+        outreach.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_disk_the_cleanup_relieved_gets_no_notice(self):
+        # The probe read 87.3% before the run; the listing, after it, reads 80%.
+        outreach = AsyncMock()
+        reg = _registry(outreach)
+        runner = _Runner(report_out=b"DISK: 80.0% used\n" + _LISTING.split(b"\n", 1)[1])
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert "report" in runner.commands
+        outreach.assert_not_called()
+        # Not marked notified: if the disk climbs again in this episode, it may.
+        assert "cleanup" not in reg._notified
+
+    @pytest.mark.asyncio
+    async def test_the_notice_states_the_reading_taken_after_the_cleanup(self):
+        outreach = AsyncMock()
+        reg = _registry(outreach)
+        runner = _Runner(report_out=b"DISK: 88.1% used\n" + _LISTING.split(b"\n", 1)[1])
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert "disk is at 88.1%." in outreach.call_args.args[2].splitlines()[0]
+
+    @pytest.mark.asyncio
+    async def test_a_line_the_content_scan_flags_is_left_out_not_the_notice(self):
+        outreach = AsyncMock()
+        reg = _registry(outreach)
+        runner = _Runner(report_out=_LISTING + b"REPORT: 1.00 GB backups/192.168.1.20\n")
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        body = outreach.call_args.args[2]
+        assert "192.168.1.20" not in body and "REPORT: 6.00 GB a/big" in body
+        assert body.splitlines()[-1].startswith("1 line(s) left out")
+        assert scan_outbound(body).safe
+
+    @pytest.mark.asyncio
+    async def test_a_held_back_notice_leaves_the_episode_eligible(self):
+        # The route returns False when it held the notice back after a restart.
+        outreach = AsyncMock(side_effect=[False, True])
+        reg, runner = _registry(outreach), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert outreach.call_count == 1 and "cleanup" not in reg._notified
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=3601)
+        assert outreach.call_count == 2 and "cleanup" in reg._notified
+
+    @pytest.mark.asyncio
+    async def test_aclose_stops_a_listing_in_flight_and_its_process(self):
+        outreach = AsyncMock()
+        reg, runner = _registry(outreach), _Runner()
+        runner.hold = asyncio.Event()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801, settle=False)
+        task = reg._notice_tasks["cleanup"]
+        await reg.aclose()
+        assert task.cancelled() and not reg._notice_tasks
+        runner.procs[-1].kill.assert_called_once()
+        outreach.assert_not_called()
+        await reg.aclose()  # nothing in flight: a no-op
+
+    @pytest.mark.asyncio
+    async def test_no_notice_starts_after_aclose(self):
+        # A tick still mid-flight at shutdown reaches an ineffective run after
+        # aclose(): it starts no listing.
+        outreach = AsyncMock()
+        reg, runner = _registry(outreach), _Runner()
+        await _tick(reg, ProbeStatus.DEGRADED, runner)
+        await reg.aclose()
+        await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+        assert not reg._notice_tasks and "report" not in runner.commands
+        outreach.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_without_an_outreach_route_it_warns_once_per_episode(self, caplog):
+        reg, runner = _registry(None), _Runner()
+        with caplog.at_level("WARNING", logger="genesis.autonomy.remediation"):
+            await _tick(reg, ProbeStatus.DEGRADED, runner)
+            await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=1801)
+            await _tick(reg, ProbeStatus.DEGRADED, runner, elapsed=3601)
+        assert reg._backoff["cleanup"] == 7200  # two ineffective evaluations
+        warned = [r for r in caplog.records if "no notice" in r.getMessage()]
+        assert len(warned) == 1
+        assert not reg._notice_tasks and "report" not in runner.commands
+
+
+class TestDiskCleanupDefaults:
+    def test_only_disk_cleanup_backs_off_and_it_reports_through_the_reclaim_script(self):
+        flagged = [a for a in DEFAULT_REMEDIATIONS if a.backoff_when_ineffective]
+        assert [a.name for a in flagged] == ["disk_cleanup"]
+        (action,) = flagged
+        assert action.report_command[-1] == "--report-largest"
+        assert action.report_command[:-1] == action.command[:2]
+        assert [a.name for a in DEFAULT_REMEDIATIONS if a.report_command] == ["disk_cleanup"]

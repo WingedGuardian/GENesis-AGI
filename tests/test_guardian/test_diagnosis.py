@@ -219,6 +219,40 @@ class TestCCResponseParsing:
         assert result is not None
         assert result.recommended_action == RecoveryAction.ESCALATE
 
+    @pytest.mark.parametrize(("index", "warned"), [(1, True), (0, False), (None, False)])
+    def test_a_later_result_logs_one_warning_and_parses_the_same(
+        self, engine: DiagnosisEngine, caplog, index, warned
+    ) -> None:
+        """#5948 A11: a result whose result_index is 1 is logged once at
+        WARNING; the diagnosis parsed from its text is the same either way."""
+        import logging
+
+        envelope = {
+            "result": json.dumps({
+                "likely_cause": "disk full",
+                "confidence_pct": 70,
+                "evidence": ["root at 99%"],
+                "recommended_action": "ESCALATE",
+                "reasoning": "needs a human decision",
+            }),
+        }
+        if index is not None:
+            envelope["result_index"] = index
+        caplog.set_level(logging.WARNING, logger="genesis.guardian.diagnosis")
+
+        result = engine._parse_cc_response(json.dumps(envelope))
+
+        assert result is not None
+        assert result.likely_cause == "disk full"
+        assert result.recommended_action == RecoveryAction.ESCALATE
+        later = [
+            r for r in caplog.records
+            if r.name == "genesis.guardian.diagnosis"
+            and r.levelno == logging.WARNING
+            and "later turn" in r.getMessage()
+        ]
+        assert len(later) == (1 if warned else 0)
+
     def test_parse_invalid_json(self, engine: DiagnosisEngine) -> None:
         result = engine._parse_cc_response("not json at all")
         assert result is None
@@ -559,8 +593,9 @@ class TestCCSubprocessTreeKill:
     it. Same for the `claude auth status` pre-flight probe."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["prevent", "allow", "split"])
     @pytest.mark.parametrize("resolved", [None, {"CLAUDE_CODE_OAUTH_TOKEN": "tok"}])
-    async def test_diagnosis_timeout_group_kills(self, tmp_path, monkeypatch, resolved) -> None:
+    async def test_diagnosis_timeout_group_kills(self, tmp_path, monkeypatch, resolved, mode) -> None:
         import asyncio as _asyncio
         from unittest.mock import AsyncMock, MagicMock
 
@@ -590,6 +625,15 @@ class TestCCSubprocessTreeKill:
             AsyncMock(return_value=resolved),
         )
         monkeypatch.setenv("CLAUDE_CODE_ENABLE_FUNCTION_HOOKS", "1")
+        if mode == "split":
+            # The lever changes between two reads: the deny must still follow
+            # the env the launch carries, one read per launch (#5948).
+            reads = iter(["allow"])
+            monkeypatch.setattr(
+                "genesis.cc.child_env.effective_mode", lambda: next(reads, "prevent")
+            )
+        else:
+            monkeypatch.setenv("GENESIS_HEADLESS_BACKGROUND", mode)
 
         captured: dict = {}
         proc = MagicMock()
@@ -621,7 +665,13 @@ class TestCCSubprocessTreeKill:
         # No fork subagents in the owner-absent recovery brain; the exact rule,
         # never a bare "Agent" (that would remove every subagent).
         argv = captured["argv"]
-        assert argv[argv.index("--disallowedTools") + 1] == "Agent(fork)"
+        # One value, comma-joined: the fork entry, and in prevent the tools that
+        # schedule a later turn (#5948, A5); the one-turn assignments in its env.
+        pinned = captured["env"].get("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") == "1"
+        expected = "Agent(fork),ScheduleWakeup,CronCreate,CronDelete,RemoteTrigger,Monitor,PushNotification" if pinned else "Agent(fork)"
+        assert argv[argv.index("--disallowedTools") + 1] == expected
+        if mode != "split":
+            assert pinned is (mode == "prevent")
         # The flag is variadic: an option must follow it, never the prompt.
         assert argv[argv.index("--disallowedTools") + 2].startswith("-")
         if resolved:

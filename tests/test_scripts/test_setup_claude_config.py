@@ -264,6 +264,57 @@ def test_a_dispatch_only_server_in_an_existing_file_is_still_removed(tmp_path):
     assert "discord-bot" not in json.loads((root / ".mcp.json").read_text())["mcpServers"]
 
 
+def test_graph_client_retirement_on_bootstrap(tmp_path, _scratch_home):
+    mod = _module()
+    root = _root(tmp_path)
+    current = _render(mod, root)
+    assert {"gitnexus", "codebase-memory-mcp"}.isdisjoint(current["mcpServers"])
+    assert {"gitnexus", "codebase-memory-mcp"}.isdisjoint(_template_servers())
+    current["mcpServers"]["serena"] = _SERENA
+    previous = json.dumps({
+        **current,
+        "mcpServers": {
+            **current["mcpServers"],
+            "codebase-memory-mcp": {"command": "/old/.claude/mcp/run-codebase-memory"},
+        },
+    })
+    target = root / ".mcp.json"
+    target.write_text(previous)
+    assert mod.render_mcp_config(root, dry_run=False) is True
+    assert json.loads(target.read_text()) == current
+    assert mod.render_mcp_config(root, dry_run=False) is False
+    assert [f.read_text() for f in _backups(_scratch_home)] == [previous]
+
+
+def test_graph_client_repeat_install_preserves_custom_servers(tmp_path, _scratch_home):
+    root = _root(tmp_path)
+    (root / "scripts").mkdir()
+    shutil.copyfile(SCRIPT, root / "scripts" / SCRIPT.name)
+    target = root / ".mcp.json"
+    current = {"mcpServers": {"genesis-health": {"command": "mine"}, "other": _SERENA}}
+    previous = json.dumps({
+        "mcpServers": {**current["mcpServers"], "codebase-memory-mcp": {"command": "old"}}
+    })
+    target.write_text(previous)
+    text = INSTALL.read_text()
+    block = text[text.index('MCP_TEMPLATE="$REPO_DIR/config/mcp.json.template"') :]
+    block = block[: block.index("\nfi\n") + 4]
+    for _ in range(2):
+        subprocess.run(
+            ["bash", "-euc", block], check=True,
+            env=dict(os.environ, REPO_DIR=str(root), VENV_PYTHON=sys.executable),
+        )
+        assert json.loads(target.read_text()) == current
+    assert [f.read_text() for f in _backups(_scratch_home)] == [previous]
+    target.write_text("{")
+    subprocess.run(
+        ["bash", "-euc", block], check=True,
+        env=dict(os.environ, REPO_DIR=str(root), VENV_PYTHON=sys.executable),
+    )
+    assert target.read_text() == "{"
+    assert [f.read_text() for f in _backups(_scratch_home)] == [previous]
+
+
 def test_a_retired_genesis_server_is_removed(tmp_path, monkeypatch):
     mod = _module()
     monkeypatch.setattr(mod, "RETIRED_SERVERS", frozenset({"old-genesis"}))

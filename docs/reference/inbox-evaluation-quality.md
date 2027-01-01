@@ -116,8 +116,16 @@ final scans. It runs on the note and facts together
 left out and named). A setup line such as `export OPENAI_API_KEY="..."` goes out
 with its value cut. Text whose escaped line breaks would reveal a credential
 once decoded is withheld. The shared scrubber still misses some shapes
-(standalone JWTs, non-English password labels, values that continue on later
-lines without a bracket, keys its vocabulary does not name), tracked in #6028.
+(standalone JWTs, non-English password labels, keys its vocabulary does not
+name, and values that sit on later lines: a YAML block value under `key: |` or
+`key: >`, a value continued on an indented next line, a list-item key whose
+value is such a block, and a credential more than 256 lines into a structure),
+tracked in
+#6028. A value from the install's secrets file is cut wherever it appears,
+whatever its layout, when it is at least 16 characters long and its variable
+name marks it as a secret (or it is a URL carrying credentials); a shorter
+stored secret is not matched by value and is cut only by the label rules
+above.
 
 **What turning it on sends, and where.** It is on by default. Each completed
 evaluation sends the owner's note, the evaluation's facts and the fetched pages,
@@ -129,7 +137,35 @@ or point the call site at another provider, to change that.
 Only the response file carries the section. The URL checks, follow-ups, the
 build lane, the baseline, triage and memory extraction read the evaluation
 alone, so the second model's wording cannot trigger a retry, hide an uncovered
-URL or create a follow-up. Its strings are written as quoted lines with
+URL or create a follow-up.
+
+**When the two recommendations differ.** The file starts with one line,
+"Split verdict: <evaluation model> <X>, <second model> <Y>" (with several
+items, one line per differing item, "Split verdict (item N): ...", where N
+counts the evaluation's recommendations in order), then the evaluation
+unchanged. `<evaluation model>` is the model the evaluation ran on: the
+inbox's `model` setting, or the fallback model when the setting is not one the
+monitor can use;
+`<second model>` is the model id the routing configuration gives the provider
+that answered (the section's `Model:` line can show a different name: the one
+the provider reports serving). A name that is not 1 to 64 letters, digits or
+`._:-` is shown as "the evaluation" or "the second model" instead.
+A capability-build item is never compared. An item whose own action is not a
+word of its list is compared too, shown as "(unlisted action)"; its text never
+reaches the line or a follow-up. Follow-up creation takes only the
+second model's recommendation word, never its text: the follow-up the
+evaluation creates for that item ends its reason with "<second model>
+recommends <Y>.", and when the evaluation would leave the item without a
+visible row (IGNORE or potential_skip, or WATCH and bookmark, whose rows are
+tabled) while the second model recommends adopt, adapt or explore, one
+low-priority, unpinned follow-up is created: "[SPLIT] <title>: <second model>
+recommends <Y>, <evaluation model> <X>. Both are in <response file>." It is
+created once per page and recommendation, whatever the model names (the page
+is named by the item's Source URL, or by its title when it has none, so two
+pages with one title get a row each), and only when the response file was
+written and shows the second opinion.
+
+The section's model-written strings are written as quoted lines with
 backticks removed and asterisks escaped, and the section is checked against the
 recommendation parser and the Source-field reader; a section that would change
 either is replaced by "not available (render check)". Every failure (an

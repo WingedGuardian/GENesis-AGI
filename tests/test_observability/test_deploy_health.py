@@ -259,6 +259,34 @@ def test_derive_findings_quiet_when_healthy():
     )
 
 
+@pytest.mark.parametrize(
+    ("spool", "expected"),
+    [
+        (None, []),
+        ({"waiting": 0, "bad": 0}, []),
+        ({"waiting": 2, "bad": 0}, ["update_history_spooled:2"]),
+        ({"waiting": 0, "bad": 1}, ["update_history_spool_bad:1"]),
+        ({"waiting": 3, "bad": 0, "stuck": 2}, ["update_history_spooled:3", "update_history_spool_stuck:2"]),
+        (
+            {"waiting": None, "bad": None, "unreadable": True},
+            ["update_history_spool_unreadable"],
+        ),
+    ],
+)
+def test_derive_findings_reports_the_update_history_spool(spool, expected):
+    assert (
+        derive_findings(
+            missing_units=[],
+            tier2_pending=None,
+            host_gateway={"status": "ok"},
+            commits_behind=3,
+            update_age_days=0.5,
+            history_spool=spool,
+        )
+        == expected
+    )
+
+
 def test_stale_update_fires_below_behind_threshold():
     """Review BLOCKER regression guard: 7+ days stale and 20-49 commits behind
     must produce a finding — previously the only behind-axis finding required
@@ -1107,3 +1135,61 @@ def test_derive_findings_main_checkout_keys():
     ]
     for quiet in ("clean", "not_deploy_root", "deploying"):
         assert derive_findings(**common, main_checkout={"status": quiet}) == []
+
+
+def test_guardian_host_paths_match_what_update_redeploys():
+    """Both host-drift checks (this health report and the host watchdog's alert)
+    read the list update.sh redeploys the host on: a file that triggers a
+    redeploy and is missing from a check leaves it calling the host current
+    while it differs (#5948, #6168)."""
+    import re
+
+    from genesis.guardian.watchdog import GuardianWatchdog
+
+    text = (Path(__file__).resolve().parents[2] / "scripts" / "update.sh").read_text()
+    [paths] = re.findall(r'^\s*GUARDIAN_PATHS="([^"]+)"', text, re.MULTILINE)
+    assert set(GUARDIAN_HOST_PATHS) == set(paths.split())
+    assert set(GuardianWatchdog._GUARDIAN_PATHS) == set(paths.split())
+
+
+def test_an_unreadable_spool_is_reported_never_read_as_empty(monkeypatch):
+    """c5100697079: a spool that cannot be read must not clear a standing
+    spooled-row alert as if the files were gone."""
+    import importlib
+
+    from genesis.db import update_history_spool
+
+    dh = importlib.import_module("genesis.observability.snapshots.deploy_health")
+
+    def broken(sdir):
+        raise PermissionError("spool unreadable")
+
+    monkeypatch.setattr(update_history_spool, "counts", broken)
+    assert dh._history_spool_counts() == {"waiting": None, "bad": None, "unreadable": True}
+
+
+def test_an_unreadable_spool_warns_once_until_it_reads_again(monkeypatch, caplog):
+    """A spool that stays unreadable is a finding on every snapshot, not a
+    traceback in the journal every 30 s."""
+    import importlib
+    import logging
+
+    from genesis.db import update_history_spool
+
+    dh = importlib.import_module("genesis.observability.snapshots.deploy_health")
+    real = update_history_spool.counts
+
+    def broken(sdir):
+        raise PermissionError("spool unreadable")
+
+    monkeypatch.setattr(dh, "_spool_unreadable_warned", False)
+    monkeypatch.setattr(update_history_spool, "counts", broken)
+    with caplog.at_level(logging.WARNING, logger=dh.logger.name):
+        for _ in range(3):
+            dh._history_spool_counts()
+        monkeypatch.setattr(update_history_spool, "counts", real)
+        dh._history_spool_counts()
+        monkeypatch.setattr(update_history_spool, "counts", broken)
+        dh._history_spool_counts()
+    warned = [r for r in caplog.records if "spool unreadable" in r.getMessage()]
+    assert len(warned) == 2  # once, and once more after it read again

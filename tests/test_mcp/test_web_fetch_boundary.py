@@ -34,7 +34,7 @@ def single(monkeypatch):
     return set_result
 
 
-@pytest.mark.parametrize("backend", ["tinyfish", "firecrawl", "crawl4ai", "ladder"])
+@pytest.mark.parametrize("backend", ["tinyfish", "firecrawl", "crawl4ai"])
 async def test_a_page_from_any_backend_is_wrapped(single, backend):
     single({"content": "page text", "backend_used": backend, "error": None})
     out = await _tool()(url="https://example.com/a", backend="auto")

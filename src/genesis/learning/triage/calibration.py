@@ -1,4 +1,9 @@
-"""Daily triage calibration cycle — reviews recent triage decisions and updates rules."""
+"""Daily triage calibration cycle — reviews recent triage decisions and updates rules.
+
+Each daily regeneration is capped against the current calibration file so at most
+a small number of examples can change per run, preventing a single bad generation
+from rewriting the entire file.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +11,7 @@ import contextlib
 import json
 import logging
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -66,6 +72,12 @@ _CANONICAL_BIAS_RULE = (
     "User praise or satisfaction = QUICK_NOTE (1) unless genuinely novel "
     "information is present."
 )
+
+# A day may change a handful of examples, never the whole file.
+_MAX_CHANGED_EXAMPLES = 3
+# Hard ceiling on the merged example set so capped updates cannot grow the file
+# without bound (each accepted run can add at most _MAX_CHANGED_EXAMPLES).
+_MAX_EXAMPLES = 24
 
 
 class TriageCalibrator:
@@ -133,8 +145,14 @@ class TriageCalibrator:
                 )
             return None
 
-        # 4. Parse and validate
-        rules = self._parse_and_validate(result.content)
+        # 4. Parse and validate. Record the provider the router actually used
+        # rather than the model's self-reported name.
+        routed_provider = (
+            getattr(result, "provider_used", None)
+            or getattr(result, "served_model", None)
+            or getattr(result, "model_id", None)
+        )
+        rules = self._parse_and_validate(result.content, routed_provider=routed_provider)
         if rules is None:
             logger.warning("Calibration output failed validation")
             if self._event_bus:
@@ -146,23 +164,248 @@ class TriageCalibrator:
                 )
             return None
 
-        # 5. Write atomically (via the cognitive self-mod ledger)
+        # 5. Cap the diff against the current file instead of accepting a full
+        # rewrite. If an existing file is present on disk but its table cannot
+        # be parsed, fail closed instead of treating it as empty and bypassing
+        # the cap. A candidate that would drop required depth coverage is also
+        # rejected and the current file is kept.
+        old_examples = self._parse_calibration_examples(current_calibration)
+        if current_calibration.strip() and not old_examples:
+            logger.warning(
+                "Existing calibration file has no parseable examples — keeping current file"
+            )
+            if self._event_bus:
+                await self._event_bus.emit(
+                    subsystem=Subsystem.LEARNING,
+                    severity=Severity.WARNING,
+                    event_type=LEARNING_EVENTS["CALIBRATION_SKIPPED"],
+                    message="Existing calibration table unreadable; keeping current file",
+                )
+            return None
+        capped = self._cap_changed_examples(old_examples, rules.examples)
+        if capped is None:
+            logger.warning("Capped calibration lost required depth coverage — keeping current file")
+            if self._event_bus:
+                await self._event_bus.emit(
+                    subsystem=Subsystem.LEARNING,
+                    severity=Severity.WARNING,
+                    event_type=LEARNING_EVENTS["CALIBRATION_SKIPPED"],
+                    message="Capped calibration lost required depth coverage",
+                )
+            return None
+        rules = replace(rules, examples=capped)
+
+        # 6. Write calibration file atomically
         await self._write_calibration(rules)
 
+        # 7. Emit completion event
         if self._event_bus:
             await self._event_bus.emit(
                 subsystem=Subsystem.LEARNING,
                 severity=Severity.INFO,
                 event_type=LEARNING_EVENTS["CALIBRATION_COMPLETED"],
-                message=f"Calibration updated with {len(rules.examples)} examples",
-                example_count=len(rules.examples),
-                rule_count=len(rules.rules),
+                message=(
+                    f"Calibration updated with {len(rules.examples)} examples "
+                    f"and {len(rules.rules)} rules (by {rules.source_model})"
+                ),
             )
 
         return rules
 
+    @staticmethod
+    def _example_key(example: dict) -> str:
+        return " ".join(str(example.get("scenario", "")).lower().split())
+
+    @classmethod
+    def _same_example(cls, left: dict, right: dict) -> bool:
+        return (
+            left.get("depth") == right.get("depth")
+            and " ".join(str(left.get("rationale", "")).lower().split())
+            == " ".join(str(right.get("rationale", "")).lower().split())
+        )
+
+    def _cap_changed_examples(
+        self, old_examples: list[dict], new_examples: list[dict]
+    ) -> list[dict] | None:
+        """Merge at most _MAX_CHANGED_EXAMPLES edits from the candidate into the old set.
+
+        Preserves distinct existing rows even when normalized scenario keys collide.
+        Omitted examples stay unless the table is already at _MAX_EXAMPLES and the
+        candidate proposes a replacement within budget that preserves depth coverage.
+        Returns None when the merged set no longer covers every required depth.
+        """
+        if not old_examples:
+            return new_examples
+
+        old_buckets: dict[str, list[int]] = {}
+        for idx, ex in enumerate(old_examples):
+            old_buckets.setdefault(self._example_key(ex), []).append(idx)
+
+        matched_old_indices: set[int] = set()
+        merged: list[dict] = []
+        seen_new_keys: set[str] = set()
+        pending_new: list[dict] = []
+        budget = _MAX_CHANGED_EXAMPLES
+        room = max(0, _MAX_EXAMPLES - len(old_examples))
+
+        for example in new_examples:
+            key = self._example_key(example)
+            bucket = old_buckets.get(key)
+            if bucket:
+                candidates = [i for i in bucket if i not in matched_old_indices]
+                if not candidates:
+                    continue
+                exact = next(
+                    (i for i in candidates if old_examples[i].get("scenario") == example.get("scenario")),
+                    candidates[0],
+                )
+                matched_old_indices.add(exact)
+                old = old_examples[exact]
+                if self._same_example(old, example):
+                    merged.append(old)
+                elif budget > 0:
+                    merged.append(example)
+                    budget -= 1
+                else:
+                    merged.append(old)
+            else:
+                if key in seen_new_keys:
+                    continue
+                seen_new_keys.add(key)
+                if budget > 0 and room > 0:
+                    merged.append(example)
+                    budget -= 1
+                    room -= 1
+                elif budget > 0:
+                    pending_new.append(example)
+
+        omitted = [ex for idx, ex in enumerate(old_examples) if idx not in matched_old_indices]
+        if pending_new and budget > 0 and omitted:
+            depth_counts: dict[int, int] = {}
+            for ex in merged + omitted:
+                d = ex.get("depth")
+                if isinstance(d, int):
+                    depth_counts[d] = depth_counts.get(d, 0) + 1
+            for new_ex in pending_new:
+                if budget <= 0 or not omitted:
+                    break
+                new_d = new_ex.get("depth")
+                evict_idx = None
+                for oi, old_ex in enumerate(omitted):
+                    od = old_ex.get("depth")
+                    if od not in _REQUIRED_DEPTHS or depth_counts.get(od, 0) > 1 or od == new_d:
+                        evict_idx = oi
+                        break
+                if evict_idx is None:
+                    continue
+                evicted = omitted.pop(evict_idx)
+                od = evicted.get("depth")
+                if isinstance(od, int):
+                    depth_counts[od] = depth_counts.get(od, 0) - 1
+                if isinstance(new_d, int):
+                    depth_counts[new_d] = depth_counts.get(new_d, 0) + 1
+                merged.append(new_ex)
+                budget -= 1
+
+        merged.extend(omitted)
+
+        depths = {ex.get("depth") for ex in merged}
+        if len(merged) < _MIN_EXAMPLES or not _REQUIRED_DEPTHS.issubset(depths):
+            return None
+        return merged
+
+    @staticmethod
+    def _escape_cell(text) -> str:
+        """Escape a table cell so pipes/newlines in content survive the round-trip."""
+        return (
+            str(text)
+            .replace("\\", "\\\\")
+            .replace("|", "\\|")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+        )
+
+    @staticmethod
+    def _split_table_row(line: str) -> list[str]:
+        """Split one rendered table row on unescaped pipes and unescape each cell."""
+        stripped = line.strip()
+        if stripped.startswith("|"):
+            stripped = stripped[1:]
+        if stripped.endswith("|"):
+            stripped = stripped[:-1]
+        cells: list[str] = []
+        current: list[str] = []
+        index = 0
+        while index < len(stripped):
+            char = stripped[index]
+            if char == "\\" and index + 1 < len(stripped):
+                nxt = stripped[index + 1]
+                if nxt == "n":
+                    current.append("\n")
+                elif nxt == "r":
+                    current.append("\r")
+                elif nxt in ("|", "\\"):
+                    current.append(nxt)
+                else:
+                    current.append(char)
+                    current.append(nxt)
+                index += 2
+                continue
+            if char == "|":
+                cells.append("".join(current).strip())
+                current = []
+            else:
+                current.append(char)
+            index += 1
+        cells.append("".join(current).strip())
+        return cells
+
+    @staticmethod
+    def _parse_calibration_examples(text: str) -> list[dict]:
+        """Read the few-shot table back out of a rendered calibration file."""
+        examples: list[dict] = []
+        in_table = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not in_table:
+                if stripped.startswith("|"):
+                    hdr = [c.lower() for c in TriageCalibrator._split_table_row(stripped)]
+                    if len(hdr) >= 3 and hdr[0] == "#" and "scenario" in hdr[1]:
+                        in_table = True
+                continue
+            if not stripped.startswith("|"):
+                break
+            cells = TriageCalibrator._split_table_row(stripped)
+            if len(cells) < 3 or not cells[0].isdigit():
+                continue
+            if len(cells) == 4:
+                if not cells[2].isdigit() or int(cells[2]) not in _REQUIRED_DEPTHS:
+                    continue
+                examples.append({
+                    "scenario": cells[1],
+                    "depth": int(cells[2]),
+                    "rationale": cells[3],
+                })
+                continue
+            depth_index = next(
+                (
+                    i
+                    for i in range(len(cells) - 2, 0, -1)
+                    if cells[i].isdigit() and int(cells[i]) in _REQUIRED_DEPTHS
+                ),
+                None,
+            )
+            if depth_index is None:
+                continue
+            examples.append({
+                "scenario": " | ".join(cells[1:depth_index]),
+                "depth": int(cells[depth_index]),
+                "rationale": " | ".join(cells[depth_index + 1:]),
+            })
+        return examples
+
     async def _query_recent_observations(self) -> list[dict]:
-        """Query observations table for recent triage-related entries."""
+        """Query triage-related observations from the last 24 hours."""
         cursor = await self._db.execute(
             "SELECT content, created_at FROM observations "
             "WHERE source = 'retrospective' AND type LIKE '%triage%' "
@@ -172,7 +415,9 @@ class TriageCalibrator:
         rows = await cursor.fetchall()
         return [{"content": row[0], "created_at": row[1]} for row in rows]
 
-    def _parse_and_validate(self, content: str) -> CalibrationRules | None:
+    def _parse_and_validate(
+        self, content: str, *, routed_provider: str | None = None
+    ) -> CalibrationRules | None:
         """Parse LLM output and validate minimum requirements."""
         data = None
 
@@ -193,7 +438,9 @@ class TriageCalibrator:
 
         examples = data.get("examples", [])
         rules = data.get("rules", [])
-        source_model = data.get("source_model", "unknown")
+        # The provider the router reports is authoritative over the model's
+        # self-report; the self-report is only a fallback when routing is unknown.
+        source_model = routed_provider or data.get("source_model", "unknown")
 
         # Defensive: the model returns arbitrary JSON. Guard against non-list
         # examples/rules (e.g. null) so a malformed response fails gracefully
@@ -232,13 +479,8 @@ class TriageCalibrator:
             source_model=source_model,
         )
 
-    async def _write_calibration(self, rules: CalibrationRules) -> None:
-        """Render the calibration file and write it atomically.
-
-        The write is routed through the cognitive self-mod ledger
-        (:mod:`genesis.learning.cognitive_ledger`) so the prior version is
-        captured and a degrading regeneration can be rolled back.
-        """
+    @staticmethod
+    def _render_calibration(rules: CalibrationRules) -> str:
         lines = [
             "---",
             # TODO(triage-calibration C): derive/bump the version instead of hardcoding
@@ -256,7 +498,9 @@ class TriageCalibrator:
         ]
         for i, ex in enumerate(rules.examples, 1):
             lines.append(
-                f"| {i} | {ex.get('scenario', '')} | {ex.get('depth', '?')} | {ex.get('rationale', '')} |"
+                f"| {i} | {TriageCalibrator._escape_cell(ex.get('scenario', ''))} "
+                f"| {ex.get('depth', '?')} "
+                f"| {TriageCalibrator._escape_cell(ex.get('rationale', ''))} |"
             )
 
         lines.extend([
@@ -268,11 +512,20 @@ class TriageCalibrator:
             lines.append(f"- {rule}")
         lines.append("")
 
+        return "\n".join(lines)
+
+    async def _write_calibration(self, rules: CalibrationRules) -> None:
+        """Render the calibration file and write it atomically.
+
+        The write is routed through the cognitive self-mod ledger
+        (:mod:`genesis.learning.cognitive_ledger`) so the prior version is
+        captured and a degrading regeneration can be rolled back.
+        """
         await record_file_modification(
             self._db,
             actor="triage_calibration_daily",
             path=self._calibration_path,
-            new_content="\n".join(lines),
+            new_content=self._render_calibration(rules),
             summary=f"triage calibration regen by {rules.source_model}",
             metadata={
                 "example_count": len(rules.examples),

@@ -1,8 +1,9 @@
 """Shared `gh` CLI runner for recon jobs.
 
 Single source of truth for invoking the GitHub CLI via subprocess with a
-timeout and uniform failure handling (the process-kill sequence on timeout is
-easy to get subtly wrong, so it lives here rather than being copy-pasted).
+timeout and uniform failure handling (the process-kill sequence on timeout or
+cancellation is easy to get subtly wrong, so it lives here rather than being
+copy-pasted).
 Both ``ReconGatherer`` and ``github_discovery`` use ``run_gh``; the account
 activity monitor uses ``run_gh_checked`` where it must tell a real error apart
 from an empty result.
@@ -24,8 +25,9 @@ async def _exec_gh(args: tuple[str, ...], timeout: int | float) -> tuple[bool, s
     """Run a ``gh`` command. Returns ``(ok, stdout)``.
 
     ``ok`` is False on non-zero exit, timeout, or spawn error (with ``stdout``
-    then ``""``). The timeout process-kill/reap sequence lives here so both
-    public wrappers share exactly one implementation.
+    then ``""``). Cancellation kills and reaps the child before propagating.
+    The process-kill/reap sequence lives here so both public wrappers share
+    exactly one implementation.
     """
     proc: asyncio.subprocess.Process | None = None
     try:
@@ -52,6 +54,13 @@ async def _exec_gh(args: tuple[str, ...], timeout: int | float) -> tuple[bool, s
             with contextlib.suppress(ProcessLookupError):
                 await proc.wait()
         return False, ""
+    except asyncio.CancelledError:
+        if proc is not None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(ProcessLookupError):
+                await proc.wait()
+        raise
     except OSError:
         logger.warning("gh command failed to start: %s", " ".join(args), exc_info=True)
         return False, ""

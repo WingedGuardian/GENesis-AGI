@@ -88,6 +88,10 @@ GUARDIAN_HOST_PATHS = (
     "src/genesis/guardian",
     "src/genesis/util",
     "src/genesis/env.py",
+    # The guardian's diagnosis and canary launches import these (#5948).
+    "src/genesis/cc/child_env.py",
+    "src/genesis/cc/headless_background_config.py",
+    "src/genesis/cc/later_turn.py",
     "src/genesis/observability",
     "src/genesis/db",
     "config/guardian-claude.md",
@@ -1274,6 +1278,7 @@ def derive_findings(
     main_checkout: dict | None = None,
     live: dict | None = None,
     live_repairs: dict | None = None,
+    history_spool: dict | None = None,
 ) -> list[str]:
     """Stable, order-deterministic finding keys — the alert/dedup contract.
 
@@ -1290,7 +1295,12 @@ def derive_findings(
     an unreadable tree cannot clear a standing dirty finding. ``clean``,
     ``not_deploy_root`` and ``deploying`` add nothing. ``live``
     (:func:`collect_live`) adds the ``live_*`` keys of :func:`live_findings`, and
-    ``live_repairs`` (:func:`collect_live_repairs`) the ``live_repair_*`` keys."""
+    ``live_repairs`` (:func:`collect_live_repairs`) the ``live_repair_*`` keys.
+    ``history_spool`` (``update_history_spool.counts``) adds
+    ``update_history_spooled:<n>`` while update.sh rows wait to be written,
+    ``update_history_spool_bad:<n>`` for files set aside as unreadable, and
+    ``update_history_spool_unreadable`` when the spool itself could not be read
+    (never nothing, so a read failure cannot clear a standing spooled finding)."""
     findings: list[str] = []
     if missing_units:
         findings.append("missing_units:" + ",".join(sorted(missing_units)))
@@ -1312,6 +1322,14 @@ def derive_findings(
     findings.extend(main_checkout_findings(main_checkout))
     findings.extend(live_findings(live))
     findings.extend(live_repair_findings(live_repairs))
+    if (history_spool or {}).get("waiting"):
+        findings.append(f"update_history_spooled:{history_spool['waiting']}")
+    if (history_spool or {}).get("stuck"):
+        findings.append(f"update_history_spool_stuck:{history_spool['stuck']}")
+    if (history_spool or {}).get("bad"):
+        findings.append(f"update_history_spool_bad:{history_spool['bad']}")
+    if (history_spool or {}).get("unreadable"):
+        findings.append("update_history_spool_unreadable")
     return findings
 
 
@@ -1364,7 +1382,36 @@ def _collect_sync(repo: Path, genesis_home_dir: Path) -> dict:
             if main_checkout.get("status") == "not_deploy_root"
             else collect_live_repairs(genesis_home_dir, repo)
         ),
+        "history_spool": (
+            None if main_checkout.get("status") == "not_deploy_root" else _history_spool_counts()
+        ),
     }
+
+
+#: Whether the current unreadable spell has been logged: once per spell, since
+#: the finding repeats on every snapshot.
+_spool_unreadable_warned = False
+
+
+def _history_spool_counts() -> dict:
+    """update.sh rows waiting in the spool beside the database (#6234). A spool
+    that cannot be read is reported as such (``unreadable``), never as empty:
+    an empty reading would clear a standing spooled-row finding."""
+    global _spool_unreadable_warned
+    try:
+        from genesis.db.update_history_spool import counts, spool_dir
+        from genesis.env import genesis_db_path
+
+        found = counts(spool_dir(genesis_db_path()))
+    except Exception:
+        if not _spool_unreadable_warned:
+            logger.warning("deploy_health: update_history spool unreadable", exc_info=True)
+            _spool_unreadable_warned = True
+        else:
+            logger.debug("deploy_health: update_history spool unreadable", exc_info=True)
+        return {"waiting": None, "bad": None, "unreadable": True}
+    _spool_unreadable_warned = False
+    return found
 
 
 async def deploy_health(db: aiosqlite.Connection | None) -> dict:
@@ -1387,6 +1434,7 @@ async def deploy_health(db: aiosqlite.Connection | None) -> dict:
             main_checkout=collected["main_checkout"],
             live=collected["live"],
             live_repairs=collected["live_repairs"],
+            history_spool=collected["history_spool"],
         )
         return {
             "status": "attention" if findings else "healthy",
@@ -1399,6 +1447,7 @@ async def deploy_health(db: aiosqlite.Connection | None) -> dict:
             "main_checkout": collected["main_checkout"],
             "live": collected["live"],
             "live_repairs": collected["live_repairs"],
+            "history_spool": collected["history_spool"],
         }
     except Exception:
         logger.error("deploy_health snapshot failed", exc_info=True)

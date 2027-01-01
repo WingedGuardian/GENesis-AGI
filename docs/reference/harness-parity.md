@@ -11,6 +11,7 @@ the working directory can affect which tools and instructions a session gets.
 | [Managed versions](harness-version-pins.md) | [Claude Code pin](../../scripts/lib/cc_version.sh) | Verified Linux x64 executable pair with startup checks disabled | Optional verified Linux x64 release with automatic updates disabled |
 | Genesis MCP | Health, memory, outreach and recon | Same four servers for the owner, with client attribution and per-tool approvals | Restricted stdio support available for qualification. Project activation and write approvals remain pending. |
 | Checkout and secret guards | Shared repository hooks | [Shared guards](../../scripts/codex_shared_guards.py) and post-shell reporting | [Pre-tool guard](../../scripts/hooks/antigravity_guard.py) protects secrets, blocks tracked primary file edits and denies commands starting in the primary checkout |
+| Commit review | Staged review, depth, reflection and review budgets | Review budgets by default. Staged review, depth and reflection with the [foreground opt-in](codex-review-stop.md) | No shared commit-review adapter yet |
 | Session context and continuity | Startup and prompt hooks, session registration, charter and ledger | No Genesis registration or equivalent context injection | No Genesis registration or equivalent context injection |
 
 Native approval settings still matter. See the [Codex client contract](../../.agents/skills/genesis-external-client/SKILL.md)
@@ -27,10 +28,10 @@ covers the full [version-change procedure](harness-version-pins.md#bumping-a-pin
 ## MCP tool classification
 
 The [shared classification](../../config/mcp_tool_classification.toml) lists
-the existing Codex preapprovals by Genesis server and tool. Update the file,
-the explicit Codex approvals and the [reviewed test expectations](../../tests/test_scripts/test_codex_owner_mcp.py)
-together when changing that policy. The tests compare the sets in both
-directions and preserve the prompt default on all four Genesis servers.
+the existing Codex preapprovals by Genesis server and tool. Update the file
+and Codex's explicit approval entries together when changing that policy. The
+[owner launcher tests](../../tests/test_scripts/test_codex_owner_mcp.py) check
+both directions and preserve the prompt default on all four Genesis servers.
 
 The file also records which tools Antigravity will load eagerly when its MCP
 wiring lands. Eager loading controls when tool schemas are available. Writes
@@ -46,9 +47,12 @@ roles use the primary checkout. An older server rejects this invocation.
 The shared launcher ignores inherited Git location overrides. A linked
 worktree whose common Git directory has a nonstandard name must launch
 from the primary checkout instead.
-Keep shared CLI attachment out of qualification until dispatch identity has
-been verified across sessions. The Genesis shared HTTP route is separate and
-does not accept this launch mode.
+This opt-in route assumes a dedicated test process. An unmarked direct
+invocation selects owner reads without checking the parent. Do not point a
+workspace or shared CLI at it. Step 5A.2 must verify the dedicated parent
+before selecting owner reads (AM-10) and reconcile the user's read grants
+(AM-11). Shared and ambiguous workspace launches must take the restricted
+profile. The Genesis shared HTTP route does not accept this launch mode.
 
 An owner sees the four catalogs. Genesis admits only the exact preapproved
 server and tool pairs. It refuses all other calls before tool execution,
@@ -108,3 +112,25 @@ The controls omitted the marker. A separate Antigravity read from the worktree
 root resolved the nested skill with permission to read the inventory. These
 checks cover fresh sessions with the project files in isolation. They leave
 interactive clients, existing sessions and other combinations of rules untested.
+
+## Genesis hook event v1
+
+The shared [guard dispatcher](../../scripts/hooks/guard_dispatch.py) accepts the
+Claude Code tool event shape. Client adapters validate native input, preserve
+the action's absolute working directory, and map tools into these fields.
+
+| Field | Meaning |
+| --- | --- |
+| `hook_event_name` | `PreToolUse` for shell and file checks. `PostToolUse` for shell reporting. |
+| `tool_name` | `Bash` for shell, `Write` for a file target. |
+| `tool_input` | `command` for Bash or an absolute lexical `file_path` for Write. |
+| `cwd` | Absolute action working directory. A post-shell event can name a directory the command moved. |
+| `session_id`, `tool_use_id` | Native identifiers when present. An adapter can supply a separate, client-qualified identifier to pair checkout snapshots and reports. |
+
+The Codex adapter passes through Bash events and produces one Write event for
+each possible patch target. It keeps Codex's native replies and exit codes.
+Ordinary guard child failures produce warnings. A hard denial or an unfinished
+dispatcher deadline blocks a pre-tool action. Post-tool checks report failures
+as advisories. Active commit review uses the existing checker directly and
+requires its explicit allow. It does not fall back to the budget-only check
+when the active checker is unavailable.

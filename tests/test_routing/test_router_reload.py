@@ -282,12 +282,12 @@ async def test_scan_dlq_orphans_no_dlq_wired_returns_zero():
 @pytest.mark.asyncio
 async def test_scan_dlq_orphans_preserves_all_sentinel():
     """Chain-exhausted items enqueue with target_provider='all' (router.py) — a
-    SENTINEL meaning 'retry the whole chain', NOT a removed provider. The orphan
+    SENTINEL meaning 'the whole chain failed', NOT a removed provider. The orphan
     scan must NOT expire them on config reload.
 
     Regression (routing-dlq-orphan-nukes-all): 'all' is never in the active
     provider set, so the NOT IN filter expired 100% of chain-exhausted items on
-    EVERY config reload — before the 6-hourly redispatch job could replay them.
+    EVERY config reload, emptying the failure record the health snapshot counts.
     """
     import aiosqlite
 

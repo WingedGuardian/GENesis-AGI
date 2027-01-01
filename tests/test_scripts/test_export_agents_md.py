@@ -399,20 +399,20 @@ def test_export_moves_inventory_without_expanding_it_again(tmp_path):
     skill = tmp_path / ".claude/skills/example"
     _mk_skill(skill, "example")
     block = _exp.render_block(_exp.collect_skills(tmp_path), [])
-    agents.write_text(f"before\n{block}after\n", encoding="utf-8")
+    agents.write_text(f"before\n{block}after\n")
     _exp.export(tmp_path)
-    assert document.read_text(encoding="utf-8") == block
-    first = agents.read_text(encoding="utf-8")
+    assert document.read_text() == block
+    first = agents.read_text()
     assert first.startswith("before\n") and first.endswith("after\n")
     assert "](docs/reference/capability-surface.md)" in first
     assert "@[" not in first and "### Skills" not in first
     _exp.export(tmp_path)
-    assert agents.read_text(encoding="utf-8") == first
-    assert document.read_text(encoding="utf-8") == block
+    assert agents.read_text() == first
+    assert document.read_text() == block
     _mk_skill(skill, "example", "Updated description")
     _exp.export(tmp_path)
-    assert "Updated description" in document.read_text(encoding="utf-8")
-    assert agents.read_text(encoding="utf-8") == first
+    assert "Updated description" in document.read_text()
+    assert agents.read_text() == first
 
 
 @pytest.mark.parametrize("location", ["AGENTS.md", "docs/reference", _exp.INVENTORY])

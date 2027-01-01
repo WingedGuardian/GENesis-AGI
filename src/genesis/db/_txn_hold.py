@@ -97,7 +97,15 @@ How to read it:
   landed meanwhile) is left to the next operation observed, and that credit
   says ``up to``. A COMMIT or ROLLBACK that ran right behind the fetch is
   observed after it and settles the fetch's rows like any others. A fetch
-  that did not make its cursor's row count grow reads no counter.
+  that did not make its cursor's row count grow reads no counter. Nor does a
+  fetch credit rows once an observation has seen the statement's
+  transaction end since the statement ran: they are not pending in whatever
+  transaction is open by then. While such a statement is in progress SQLite
+  refuses every commit (MEASURED: COMMIT, END, a script's implicit commit and
+  RELEASE; SQLite's transaction documentation: a COMMIT fails while write
+  operations are pending), so that end discarded them (a rollback, a close or a reconnect;
+  a cancelled ROLLBACK counts once the next operation settles it, a
+  cancelled COMMIT does not).
 - A statement or a fetch cancelled mid-run finishes on the worker thread, so
   its rows are credited to the next operation.
 - An operation that raised is credited only when it was an ``executemany``
@@ -130,8 +138,17 @@ when the rollback comes (its rows are not counted yet; a close credits them to
 whichever operation is observed next); a ``WITH``-led ``... RETURNING`` whose
 rows are fetched separately (the driver keeps no row count for it); a
 ``... RETURNING`` statement whose fetch resumes after another task's
-operation was observed (that operation is credited its rows and the fetch
-credits none); a ``RELEASE`` cancelled mid-run (it is not remembered: if it
+operation was observed (that operation takes its rows: it is credited them,
+or, when it ended the transaction, as a ROLLBACK cancelled while queued
+behind the fetch can, they are lost unnamed; the fetch credits none); a
+``... RETURNING`` statement whose transaction another task
+rolled back before its cursor was fetched (its rows were not counted when
+that rollback was observed, and the fetch credits none); a transaction that
+ended where no operation is observed (SQLite's transaction documentation
+lists errors after which it may roll the whole transaction back on its own,
+and a cursor's fetch is not observed), when a new transaction is open by the
+time a stale fetch credits its rows; a ``RELEASE``
+cancelled mid-run (it is not remembered: if it
 ended the transaction, the next operation reports the pending rows as
 ``unknown`` though they were committed); an
 ``executescript`` whose own implicit commit
@@ -327,6 +344,7 @@ class TxnHoldTracker:
         "untracked",
         "cancelled_closer",
         "spill",
+        "ended",
     )
 
     def __init__(self) -> None:
@@ -347,6 +365,11 @@ class TxnHoldTracker:
         # A fetch left part of the counter's move uncredited: the next credit
         # may hold rows that are not its operation's own.
         self.spill = False
+        # How many times an observation has seen a transaction end. A cursor
+        # remembers it when its statement has run, and a fetch credits rows
+        # only while it is unchanged: once the statement's transaction ended,
+        # the rows the fetch counts are not pending in whatever is open now.
+        self.ended = 0
 
     def observe(
         self,
@@ -414,12 +437,19 @@ class TxnHoldTracker:
             logger.debug("txn-hold tracking failed", exc_info=True)
 
     def credit_fetch(
-        self, in_transaction: bool | None, sql: object, changes: int | None, rows: int
+        self,
+        in_transaction: bool | None,
+        sql: object,
+        changes: int | None,
+        rows: int,
+        ended: int,
     ) -> None:
         """A fetch made its cursor's own row count grow by ``rows`` (``sql`` is
         the statement): a ``... RETURNING`` statement's rows are counted only
         when its cursor is exhausted, which is here. Credits that many to the
-        fetching task and leaves the rest of the counter's move where it is."""
+        fetching task, unless the statement's transaction has ended since it
+        ran (``ended`` is :attr:`ended` as its cursor saw it then), and leaves
+        the rest of the counter's move where it is."""
         try:
             if changes is None or self.changes is None or changes < self.changes:
                 return
@@ -429,12 +459,15 @@ class TxnHoldTracker:
                 # moved since is some other operation's.
                 self.spill = self.spill or moved > 0
                 return
+            # The rows are this fetch's own either way: the next operation is
+            # not credited them.
             self.changes += rows
             self.spill = self.spill or moved > rows
-            # Credited also when no transaction is open by now: the rows were
-            # pending when they were counted, and the closer that ran right
-            # behind the fetch is observed after it and settles them.
-            if in_transaction is not None:
+            # Credited also when no transaction is open by now: the closer
+            # that ran right behind the fetch is observed after it and settles
+            # them. Not once an observation has seen the statement's
+            # transaction end: a rollback discarded them then.
+            if in_transaction is not None and ended == self.ended:
                 self._credit(rows, sql, False)
         except Exception:  # noqa: BLE001 - observability must not break reads
             logger.debug("write attribution failed", exc_info=True)
@@ -463,21 +496,28 @@ class TxnHoldTracker:
         operation raised and SQLite undid all of it. ``committed_first``: it
         was a script, and the driver committed what was pending before it."""
         earlier, self.cancelled_closer = self.cancelled_closer, None
-        if (
-            earlier is not None
-            and (self.writes or self.untracked)
-            and (not in_transaction or committed_first or _verb(sql) in _OPENERS)
+        if earlier is not None and (
+            not in_transaction or committed_first or _verb(sql) in _OPENERS
         ):
             # The worker thread runs operations in order, so the cancelled
             # COMMIT or ROLLBACK ran before this one did, and no transaction is
             # open now, or this operation may have opened it: what was pending
             # then is settled. (A transaction still open after an operation
             # that cannot open one is the old one: the closer did not end it.)
-            pending, untracked = self.writes, self.untracked
-            self.writes, self.untracked = {}, {}
             if earlier[0] == "ROLLBACK":
-                closer = (earlier[2], earlier[3], "(cancelled)", "(cancelled)")
-                self._report(pending, "discarded", f"{earlier[1]} (cancelled)", closer, untracked)
+                # Ended even with nothing pending: a `... RETURNING` statement
+                # not fetched yet has no rows counted. A cancelled COMMIT is
+                # not counted: SQLite refuses a commit while such a statement
+                # is in progress (MEASURED), so it did not end that one.
+                self.ended += 1
+            if self.writes or self.untracked:
+                pending, untracked = self.writes, self.untracked
+                self.writes, self.untracked = {}, {}
+                if earlier[0] == "ROLLBACK":
+                    closer = (earlier[2], earlier[3], "(cancelled)", "(cancelled)")
+                    self._report(
+                        pending, "discarded", f"{earlier[1]} (cancelled)", closer, untracked
+                    )
         if committed_first:
             # Whatever the script then left open is its own, new transaction.
             self.writes, self.untracked = {}, {}
@@ -498,6 +538,7 @@ class TxnHoldTracker:
                 ):
                     self.cancelled_closer = (verb, label, *_task())
             return
+        self.ended += 1
         if not self.writes and not self.untracked:
             return
         # Out of a transaction: whatever was pending is settled, one way or the other.

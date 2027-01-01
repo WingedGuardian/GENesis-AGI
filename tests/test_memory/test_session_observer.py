@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -471,9 +472,16 @@ class TestRecoverStaleProcessingFiles:
 # ── read position: nothing read is discarded (owner plan rev 3, 2026-12-09) ──
 
 
+# Hook stamps an hour old: recent enough that the backlog age limit (default
+# 14 days, session_observer.backlog_max_age_days) never drops them by accident.
+# frozen-clock-ok: the stamps start 1 h old and age out only at 14 days, so the
+# suite would have to run for about 14 days before one is dropped.
+_T0 = time.time() - 3600
+
+
 def _obs(i: int, session: str = "sid-a") -> str:
     return json.dumps(
-        {"tool_name": "Read", "key_info": {"file_path": f"/f{i}.py"}, "ts": float(i),
+        {"tool_name": "Read", "key_info": {"file_path": f"/f{i}.py"}, "ts": _T0 + i,
          "session_id": session}
     )
 
@@ -1212,13 +1220,21 @@ def test_the_observer_profile_fits_inside_the_run_budget():
     timeout before the run budget would cancel route_call — which is what
     used to lose the breaker failure and strand the chain."""
     import genesis.memory.session_observer as mod
+    import genesis.memory.session_observer_config as cfg
 
-    site, profile = _shipped_observer_profile()
+    _site, profile = _shipped_observer_profile()
 
     assert profile.max_retries == 0
-    assert profile.max_total_s is not None
-    assert len(site.chain) * mod._PER_ATTEMPT_TIMEOUT_SECONDS <= mod.MAX_PROCESSING_TIME_S
-    assert profile.max_total_s + mod._PER_ATTEMPT_TIMEOUT_SECONDS <= mod.MAX_PROCESSING_TIME_S
+    assert profile.max_total_s == 170
+    # The longest attempt the setting allows still finishes inside the run when
+    # its rate gate lets it through at once (a gate wait is not covered: #6154)...
+    assert profile.max_total_s + cfg.ATTEMPT_TIMEOUT_MAX_S <= mod.MAX_PROCESSING_TIME_S
+    # ...and the shipped default leaves at least 10 s of slack.
+    assert cfg.DEFAULTS["attempt_timeout_s"] == 60
+    assert (
+        profile.max_total_s + cfg.DEFAULTS["attempt_timeout_s"]
+        <= mod.MAX_PROCESSING_TIME_S - 10
+    )
 
 
 @pytest.mark.asyncio
@@ -1314,7 +1330,10 @@ async def test_a_cut_off_call_still_advances_the_chain_to_a_fallback(
     f = _session_file(sessions_root, "sid-a", 3)
     monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
     monkeypatch.setattr(mod, "MAX_PROCESSING_TIME_S", 2.0)  # scaled run budget
-    monkeypatch.setattr(mod, "_PER_ATTEMPT_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(
+        mod, "_load_settings",
+        lambda: mod.session_observer_config.ObserverSettings(attempt_timeout_s=0.05),
+    )
 
     result = await process_pending_observations(store=AsyncMock(), router=router)
 
@@ -1335,14 +1354,16 @@ async def test_a_cut_off_call_still_advances_the_chain_to_a_fallback(
 def test_attempt_timeout_is_allocated_from_the_remaining_budget():
     import genesis.memory.session_observer as mod
 
-    cap = mod._PER_ATTEMPT_TIMEOUT_SECONDS
-    assert mod._attempt_timeout_seconds(None) == cap
-    assert mod._attempt_timeout_seconds(mod.MAX_PROCESSING_TIME_S) == cap
+    limit = 60.0  # the attempt_timeout_s setting
+    assert mod._attempt_timeout_seconds(None, limit) == limit
+    assert mod._attempt_timeout_seconds(mod.MAX_PROCESSING_TIME_S, limit) == limit
     # A late batch with only seconds left: the attempt is cut at half the
     # remainder, reserving the other half for the fallback attempt and for
     # recording the cut-off provider's breaker failure.
-    assert mod._attempt_timeout_seconds(8.0) == 4.0
-    assert mod._attempt_timeout_seconds(0.0) == 0.0
+    assert mod._attempt_timeout_seconds(8.0, limit) == 4.0
+    assert mod._attempt_timeout_seconds(0.0, limit) == 0.0
+    # The limit is the setting, not a constant: a shorter one is honoured.
+    assert mod._attempt_timeout_seconds(mod.MAX_PROCESSING_TIME_S, 25.0) == 25.0
 
 
 @pytest.mark.asyncio
@@ -1500,3 +1521,429 @@ async def test_an_empty_scan_prunes_failure_streaks(sessions_root, monkeypatch):
     assert result.files_processed == 0
     assert mod._FAILED_RUNS == {}
     assert mod.stuck_sessions() == {}
+
+
+# ── #6118: the backlog is the observer's only retry path ──
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_run_writes_no_dead_letter_and_keeps_its_batch(
+    sessions_root, monkeypatch, db
+):
+    """Every provider fails: the batch stays in the observer's backlog and
+    the router writes no dead-letter row for it. Through the REAL Router and
+    a real dead-letter queue, with the shipped observer profile. The same
+    router is then shown to dead-letter a call that does not ask otherwise,
+    so the zero is the observer's doing and not an unwired queue."""
+    import genesis.memory.session_observer as mod
+    from genesis.db.crud import dead_letter as dl_crud
+    from genesis.routing.circuit_breaker import CircuitBreakerRegistry
+    from genesis.routing.dead_letter import DeadLetterQueue
+    from genesis.routing.degradation import DegradationTracker
+    from genesis.routing.router import Router
+    from genesis.routing.types import (
+        BudgetStatus,
+        CallResult,
+        CallSiteConfig,
+        ProviderConfig,
+        RoutingConfig,
+    )
+
+    site_cfg, profile = _shipped_observer_profile()
+    providers = {
+        "down": ProviderConfig(
+            name="down", provider_type="test", model_id="m",
+            is_free=True, rpm_limit=None, open_duration_s=120,
+        )
+    }
+    config = RoutingConfig(
+        providers=providers,
+        call_sites={
+            "21_session_observer": CallSiteConfig(
+                id="21_session_observer", chain=["down"],
+                retry_profile=site_cfg.retry_profile,
+            )
+        },
+        retry_profiles={site_cfg.retry_profile: profile},
+    )
+
+    class _Delegate:
+        def __init__(self):
+            self.calls = 0
+
+        async def call(self, provider, model_id, messages, **kwargs):
+            self.calls += 1
+            return CallResult(success=False, status_code=503, error="down")
+
+    class _CostTracker:
+        db = None
+
+        async def check_budget(self):
+            return BudgetStatus.UNDER_LIMIT
+
+        async def record(self, *args, **kwargs):
+            pass
+
+    delegate = _Delegate()
+    router = Router(
+        config=config,
+        breakers=CircuitBreakerRegistry(providers, persist=False, restore_state=False),
+        cost_tracker=_CostTracker(), degradation=DegradationTracker(),
+        delegate=delegate, dead_letter=DeadLetterQueue(db),
+    )
+
+    f = _session_file(sessions_root, "sid-a", 3)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+
+    result = await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert delegate.calls == 1 and result.errors == 1
+    assert await dl_crud.count_pending(db) == 0
+    assert _kept(f) == [_obs(i) for i in range(3)]
+
+    # The queue is wired: a call that does not suppress it is dead-lettered.
+    await router.route_call("21_session_observer", [{"role": "user", "content": "x"}])
+    assert await dl_crud.count_pending(db) == 1
+
+
+# ── #6024: the attempt limit is a setting (session_observer.attempt_timeout_s) ──
+
+
+@pytest.fixture
+def observer_config(tmp_path, monkeypatch):
+    """Point the real settings loader at a config file this test writes."""
+    import genesis.memory.session_observer_config as cfg
+
+    path = tmp_path / "config" / "session_observer.yaml"
+    path.parent.mkdir()
+    monkeypatch.setattr(cfg, "_base_path", lambda: path)
+    monkeypatch.setattr(cfg, "_WARNED", set())
+    return path
+
+
+@pytest.mark.asyncio
+async def test_the_attempt_timeout_setting_reaches_the_provider_call(
+    sessions_root, monkeypatch, observer_config
+):
+    import genesis.memory.session_observer as mod
+
+    observer_config.write_text("attempt_timeout_s: 45\n")
+    f = _session_file(sessions_root, "sid-a", 3)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    router = _router()
+
+    await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert router.route_call.await_args.kwargs["timeout"] == 45.0
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_attempt_timeout_uses_60_seconds_and_logs_once(
+    sessions_root, monkeypatch, observer_config, caplog
+):
+    """A non-number is not a limit: the run uses 60 s, and the bad value is
+    named in one warning however many runs read it."""
+    import genesis.memory.session_observer as mod
+
+    observer_config.write_text("attempt_timeout_s: fast\n")
+    router = _router()
+    with caplog.at_level("WARNING", logger="genesis.memory.session_observer_config"):
+        for run in range(2):
+            f = _session_file(sessions_root, f"sid-{run}", 3)
+            monkeypatch.setattr(mod, "_find_observation_files", lambda f=f: [f])
+            await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert [c.kwargs["timeout"] for c in router.route_call.await_args_list] == [60.0, 60.0]
+    warnings = [r.getMessage() for r in caplog.records if "attempt_timeout_s" in r.getMessage()]
+    assert len(warnings) == 1 and "'fast'" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_a_settings_read_that_raises_does_not_stop_the_observer(
+    sessions_root, monkeypatch, caplog
+):
+    import genesis.memory.session_observer as mod
+
+    def _boom():
+        raise RuntimeError("settings store is gone")
+
+    monkeypatch.setattr(mod, "_load_settings", _boom)
+    f = _session_file(sessions_root, "sid-a", 3)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    router = _router()
+
+    with caplog.at_level("WARNING", logger="genesis.memory.session_observer"):
+        result = await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert result.observations_sent == 3
+    assert router.route_call.await_args.kwargs["timeout"] == 60.0
+    assert any("settings could not be read" in r.getMessage() for r in caplog.records)
+
+
+# ── #6118, PR-1b: backlog age limit (D4), memory-lookup skip (D8), tool tags (D7) ──
+
+_DAY = 86400.0
+
+
+def _line(tool: str, ts: object, sid: str = "sid-a", **extra) -> str:
+    obs = {"tool_name": tool, "key_info": {"command": f"{tool} {ts!r}"}, "session_id": sid}
+    if ts is not ...:  # Ellipsis: no timestamp at all
+        obs["ts"] = ts
+    obs.update(extra)
+    return json.dumps(obs)
+
+
+def _write(path: Path, lines: list[str]) -> Path:
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def _summary(caplog) -> str:
+    (line,) = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("Session observer: read")
+    ]
+    return line
+
+
+@pytest.mark.asyncio
+async def test_an_age_limit_of_0_keeps_a_400_day_old_line(sessions_root, monkeypatch, observer_config):
+    """A3: 0 means no age limit."""
+    import genesis.memory.session_observer as mod
+
+    observer_config.write_text("backlog_max_age_days: 0\n")
+    old = _line("Bash", time.time() - 400 * _DAY)
+    f = _write(sessions_root / "sid-a" / "tool_observations.jsonl", [old])
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+
+    result = await process_pending_observations(store=AsyncMock(), router=_router(success=False))
+
+    assert _kept(f) == [old]
+    assert result.aged_out == 0
+
+
+@pytest.mark.asyncio
+async def test_a_15_day_old_line_is_aged_out_and_a_13_day_old_line_kept(
+    sessions_root, monkeypatch, observer_config, caplog
+):
+    """A4: the default limit is 14 days, applied at settle, and the summary counts it."""
+    import genesis.memory.session_observer as mod
+
+    observer_config.write_text("attempt_timeout_s: 60\n")  # age limit absent: default 14
+    now = time.time()
+    old, young = _line("Bash", now - 15 * _DAY), _line("Edit", now - 13 * _DAY)
+    f = _write(sessions_root / "sid-a" / "tool_observations.jsonl", [old, young])
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+
+    with caplog.at_level("INFO", logger="genesis.memory.session_observer"):
+        result = await process_pending_observations(store=AsyncMock(), router=_router(success=False))
+
+    assert _kept(f) == [young]
+    assert result.aged_out == 1 and result.observations_kept == 1
+    assert "aged out 1" in _summary(caplog)
+
+
+@pytest.mark.asyncio
+async def test_a_line_without_a_usable_timestamp_is_never_aged_out(
+    sessions_root, monkeypatch, observer_config
+):
+    """D4: a line with no parseable timestamp is kept; so is one from the future."""
+    import genesis.memory.session_observer as mod
+
+    observer_config.write_text("backlog_max_age_days: 14\n")
+    now = time.time()
+    keep = [
+        _line("Bash", "yesterday"),
+        _line("Bash", ...),
+        _line("Bash", True),
+        _line("Bash", None),
+        _line("Bash", now + 2 * _DAY),
+    ]
+    gone = _line("Bash", now - 30 * _DAY)
+    f = _write(sessions_root / "sid-a" / "tool_observations.jsonl", [gone, *keep])
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+
+    result = await process_pending_observations(store=AsyncMock(), router=_router(success=False))
+
+    assert sorted(_kept(f)) == sorted(keep)
+    assert result.aged_out == 1
+
+
+@pytest.mark.asyncio
+async def test_a_backlog_only_session_is_rewritten_when_lines_are_removed(
+    sessions_root, monkeypatch, observer_config
+):
+    """With no hook file, the backlog is still rewritten when lines were aged
+    out or skipped, or they would be counted again every run and never removed."""
+    import genesis.memory.session_observer as mod
+
+    observer_config.write_text("backlog_max_age_days: 14\n")
+    now = time.time()
+    old = _line("Bash", now - 15 * _DAY)
+    young = _line("Bash", now - 1 * _DAY)
+    memory = _line("mcp__genesis-memory__memory_recall", now - 2 * _DAY)
+    hook_file = sessions_root / "sid-a" / "tool_observations.jsonl"
+    _write(hook_file.with_name(mod.BACKLOG_NAME), [old, memory, young])
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [hook_file])
+
+    result = await process_pending_observations(store=AsyncMock(), router=_router(success=False))
+
+    assert _kept(hook_file) == [young]
+    assert result.aged_out == 1 and result.memory_lookups_skipped == 1
+
+    again = await process_pending_observations(store=AsyncMock(), router=_router(success=False))
+    assert again.aged_out == 0 and again.memory_lookups_skipped == 0
+
+
+def test_folding_a_stranded_snapshot_never_ages_a_line_out(sessions_root):
+    """The fold only moves a crashed run's lines into the backlog; the age limit
+    is applied by the run that settles them, which reports the count."""
+    import genesis.memory.session_observer as mod
+
+    old = _line("Bash", time.time() - 30 * _DAY)
+    snapshot = _write(sessions_root / "sid-a" / "tool_observations.jsonl.processing", [old])
+
+    assert mod._fold_stranded(snapshot) is True
+    assert _kept(sessions_root / "sid-a" / "tool_observations.jsonl") == [old]
+
+
+@pytest.mark.asyncio
+async def test_a_memory_lookup_is_not_sent_and_is_counted(sessions_root, monkeypatch, caplog):
+    """A5: an mcp__genesis-memory__ observation never reaches the model."""
+    import genesis.memory.session_observer as mod
+
+    memory = _line("mcp__genesis-memory__memory_recall", _T0)
+    bash = _line("Bash", _T0 + 1)
+    f = _write(sessions_root / "sid-a" / "tool_observations.jsonl", [memory, bash])
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    router = _router()
+
+    with caplog.at_level("INFO", logger="genesis.memory.session_observer"):
+        result = await process_pending_observations(store=AsyncMock(), router=router)
+
+    router.route_call.assert_awaited_once()
+    prompt = router.route_call.await_args.kwargs["messages"][0]["content"]
+    # The prompt's own example names memory_recall; check the activity only.
+    activity = prompt.split("Here is the tool activity to analyze:")[1]
+    assert "[Bash]" in activity and "memory_recall" not in activity
+    assert result.memory_lookups_skipped == 1
+    assert result.observations_read == 2 and result.observations_sent == 1
+    assert "memory lookups skipped 1" in _summary(caplog)
+    assert _kept(f) == []
+
+
+@pytest.mark.asyncio
+async def test_a_session_of_only_memory_lookups_makes_no_model_call(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    lines = [_line("mcp__genesis-memory__memory_recall", _T0 + i) for i in range(3)]
+    f = _write(sessions_root / "sid-a" / "tool_observations.jsonl", lines)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    router = _router()
+
+    result = await process_pending_observations(store=AsyncMock(), router=router)
+
+    router.route_call.assert_not_awaited()
+    assert result.memory_lookups_skipped == 3
+    assert _kept(f) == [] and not f.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_memory_lookup_kept_behind_a_failed_batch_leaves_the_queue(sessions_root, monkeypatch):
+    """The skip happens at load, not at send: a failed batch's memory lookups
+    are not written back to the backlog."""
+    import genesis.memory.session_observer as mod
+
+    memory = _line("mcp__genesis-memory__memory_store", _T0)
+    bash = _line("Bash", _T0 + 1)
+    f = _write(sessions_root / "sid-a" / "tool_observations.jsonl", [memory, bash])
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+
+    await process_pending_observations(store=AsyncMock(), router=_router(success=False))
+
+    assert _kept(f) == [bash]
+
+
+@pytest.mark.asyncio
+async def test_a_note_carries_one_tag_per_tool_class_in_its_batch(sessions_root, monkeypatch):
+    """A6/D7: obs_tool:<class>, once each; an MCP tool's class is its server."""
+    import genesis.memory.session_observer as mod
+
+    lines = [
+        _line("Bash", _T0),
+        _line("Bash", _T0 + 1),
+        _line("Edit", _T0 + 2),
+        _line("mcp__genesis-health__health_status", _T0 + 3),
+    ]
+    f = _write(sessions_root / "sid-a" / "tool_observations.jsonl", lines)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    store = AsyncMock()
+
+    await process_pending_observations(store=store, router=_router(notes=1))
+
+    tags = store.store.await_args.kwargs["tags"]
+    obs_tags = [t for t in tags if t.startswith("obs_tool:")]
+    assert obs_tags == ["obs_tool:Bash", "obs_tool:Edit", "obs_tool:genesis-health"]
+    assert tags[:2] == ["session_note", "discovery"]
+
+
+@pytest.mark.parametrize(
+    "tool, tag",
+    [
+        ("Read", "obs_tool:Read"),
+        ("mcp__serena__find_symbol", "obs_tool:serena"),
+        ("mcp__solo", "obs_tool:mcp__solo"),
+        ("mcp____x", "obs_tool:mcp____x"),
+        ("", None),
+        (None, None),
+        (7, None),
+    ],
+)
+def test_the_tool_class_of_one_observation(tool, tag):
+    from genesis.memory.session_observer_lines import tool_class_tags
+
+    assert tool_class_tags([{"tool_name": tool}]) == ([tag] if tag else [])
+
+
+@pytest.mark.asyncio
+async def test_an_age_limit_too_large_for_a_float_drops_nothing_and_settles(
+    sessions_root, monkeypatch, observer_config
+):
+    """A huge whole number is a valid limit: it must compare, not crash the
+    settle (which would put sent lines back to be sent again)."""
+    import genesis.memory.session_observer as mod
+
+    observer_config.write_text(f"backlog_max_age_days: {10**400}\n")
+    old = _line("Bash", time.time() - 400 * _DAY)
+    f = _write(sessions_root / "sid-a" / "tool_observations.jsonl", [old, _line("Edit", _T0)])
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+
+    result = await process_pending_observations(store=AsyncMock(), router=_router(notes=1))
+
+    assert result.observations_sent == 2 and result.aged_out == 0
+    assert _kept(f) == [] and not f.with_suffix(".jsonl.processing").exists()
+def test_the_observer_tool_tags_are_never_searched():
+    """Every tag the observer adds for D7 is provenance only (tag_policy), so
+    the store keeps it off the keyword index and the embedding text."""
+    from genesis.memory.session_observer_lines import tool_class_tags
+    from genesis.memory.tag_policy import searchable_tags
+
+    tags = tool_class_tags([{"tool_name": "Bash"}, {"tool_name": "mcp__genesis-health__x"}])
+    assert tags and searchable_tags(["session_note", *tags]) == ["session_note"]
+@pytest.mark.asyncio
+async def test_a_settings_read_that_raises_turns_the_age_limit_off(sessions_root, monkeypatch):
+    """Settings that cannot be read never turn deletion on (owner ruling
+    2026-12-27): the run keeps a 30-day-old line instead of the default 14."""
+    import genesis.memory.session_observer as mod
+
+    def _boom():
+        raise RuntimeError("settings store is gone")
+
+    monkeypatch.setattr(mod, "_load_settings", _boom)
+    old = _line("Bash", time.time() - 30 * _DAY)
+    f = _write(sessions_root / "sid-a" / "tool_observations.jsonl", [old])
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+
+    result = await process_pending_observations(store=AsyncMock(), router=_router(success=False))
+
+    assert _kept(f) == [old] and result.aged_out == 0
