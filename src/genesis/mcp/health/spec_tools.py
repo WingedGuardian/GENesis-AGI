@@ -38,8 +38,11 @@ async def spec_list(state: str | None = None) -> dict:
     building (a linked pull request is open); verified; merged, not verified;
     started, PRs closed; approved, not started.
 
-    ``counts`` always covers every spec beside the total; ``state`` narrows only
-    the ``specs`` listing. Also returns the plans that name each spec, plan
+    ``counts`` covers every spec beside the total; ``state`` narrows only the
+    ``specs`` listing. ``counts``, ``orphan_spec_names`` and
+    ``plans.without_a_listed_spec`` are null when ``specs_complete`` is false: the
+    specs folder, or a file in it, could not be read (``unreadable_files`` names
+    it), so which files are specs is not known. Also returns the plans that name each spec, plan
     counts, ``Spec:`` names that match no spec, and ``strays``: spec- or
     plan-shaped files outside the specs and plans folders. Read-only.
     """

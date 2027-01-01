@@ -165,6 +165,10 @@ def _scan_folders(today: date) -> dict:
 
     failed: set[str] = set()
     stray_gap = False  # a file a stray rule needed to read could not be read
+    # A file in the specs folder whose spec-ness needs its text, and could not
+    # be read: which files are specs is then not known, as for an unreadable
+    # folder. A -design.md name settles it without the text.
+    specs_gap = False
     plans_short = False  # a plan file could not be read: the counts are short
 
     specs: list[dict] = []
@@ -174,6 +178,7 @@ def _scan_folders(today: date) -> dict:
         if kind == "other":
             text = read(e.path)
             stray_gap = stray_gap or text is None  # its spec-ness could not be judged
+            specs_gap = specs_gap or text is None
             kind = sh.classify(e.name, text)
         if kind == "spec":
             specs.append({"name": e.name, "text": read(e.path)})
@@ -257,6 +262,7 @@ def _scan_folders(today: date) -> dict:
     return {
         "folders": folder_status,
         "specs_status": folder_status["specs"]["status"],
+        "specs_complete": folder_status["specs"]["status"] != "unknown" and not specs_gap,
         "specs": specs,
         "plans_status": plans_status,
         "plans": plans,
@@ -396,12 +402,13 @@ def _issue_numbers(value: str | None) -> list[int] | None:
     numbers that are not issues (measured: 4 of 41 real values), so a bare
     number elsewhere never counts.
     """
-    v = re.split(r"\s#(?!\d)", value or "", maxsplit=1)[0]  # a trailing YAML comment
-    marked = re.findall(r"(?<![\w/])#(\d+)\b", v)
+    v = re.split(r"\s#(?![0-9])", value or "", maxsplit=1)[0]  # a trailing YAML comment
+    marked = re.findall(r"(?<![\w/])#([0-9]+)\b", v)
     if not marked:
         m = re.fullmatch(r"\s*\[(.*)\]\s*", v)
         items = [x.strip(" '\"") for x in m.group(1).split(",")] if m else []
-        marked = [x for x in items if x.isdigit()]
+        # ASCII digits only: isdigit() alone passes "²", which int() refuses.
+        marked = [x for x in items if x.isascii() and x.isdigit()]
     return sorted({int(n) for n in marked}) or None
 
 
@@ -499,24 +506,31 @@ async def build_spec_list(db, *, now: datetime | None = None, state: str | None 
             )
         specs.append(entry)
 
-    specs_known = scanned["specs_status"] != "unknown"
+    # Counts, orphan names and plans without a listed spec all compare against
+    # the set of specs, so all are unknown while that set is (R-39).
+    specs_known = scanned["specs_complete"]
     counts = (
         {s: sum(1 for x in specs if x["state"] == s) for s in STATES} | {"total": len(specs)}
         if specs_known
         else None
     )
     orphans = (
-        sorted({r["spec_name"] for r in links["rows"]} - spec_names) if links["trusted"] else None
+        sorted({r["spec_name"] for r in links["rows"]} - spec_names)
+        if links["trusted"] and specs_known
+        else None
     )
     return {
         "computed_at": now.isoformat(),
         "folders": scanned["folders"],
         "links": {k: links[k] for k in ("trusted", "reason", "last_read", "last_complete")},
         "counts": counts,
+        # False when the specs folder, or a file in it whose spec-ness needs its
+        # text, could not be read: counts and the names-based fields are then null.
+        "specs_complete": specs_known,
         "specs": [s for s in specs if state is None or s["state"] == state],
         "plans": {
             "total": len(scanned["plans"]) if plans_known else None,
-            "without_a_listed_spec": unlinked if plans_known else None,
+            "without_a_listed_spec": unlinked if plans_known and specs_known else None,
             "neither_spec_form": neither if plans_known else None,
             "no_header": scanned["plans_no_header"] if plans_known else None,
         },
