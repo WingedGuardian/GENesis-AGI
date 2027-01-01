@@ -203,7 +203,8 @@ EXCLUDING = {
     "chain_int": lambda raw: raw["call_sites"][SITE].update(chain=[]),
     "chain_str": lambda raw: raw["call_sites"][SITE].update(chain=[]),
     "provider_str": lambda raw: raw["providers"]["paid-a"].update(enabled=False),
-    "free_string": lambda raw: raw["providers"]["free-b"].update(free=False),
+    # ... and keeps the egress scrub the base gave it (#6303 round 3)
+    "free_string": lambda raw: raw["providers"]["free-b"].update(free=False, data_policy="trains"),
     "never_pays_string": lambda raw: raw["call_sites"][SITE].update(never_pays=True),
     "never_pays_zero": lambda raw: raw["call_sites"][SITE].update(never_pays=True),
     # an unreadable limit on a named provider disables it
@@ -308,6 +309,25 @@ def test_the_fallback_is_loud(tmp_path, recorded, caplog):
 
 #: An unrelated error elsewhere in the file: an undefined retry profile entry.
 _UNRELATED_ERROR = "retry:\n  custom:\n"
+
+
+def test_an_unreadable_type_on_a_local_provider_keeps_the_other_restrictions(tmp_path, recorded):
+    """#6303 round 3 review: the scrub pass reads the overlay's raw type; a list
+    there must not crash the fallback and hand back the unrestricted base."""
+    base = _BASE.replace(
+        "\ncall_sites:\n",
+        "\n  local-c:\n    type: ollama\n    model: m\n    free: true\n    data_policy: local\ncall_sites:\n",
+        1,
+    )
+    assert "local-c" in base, "fixture: the base must hold a local provider"
+    local = (
+        "providers:\n  local-c:\n    type: [ollama]\n  paid-a:\n    data_policy: trains\n"
+        f"call_sites:\n  {SITE}:\n    never_pays: true\n" + _UNRELATED_ERROR
+    )
+    loaded = load_config(_write(tmp_path, local, base=base), check_api_keys=False)
+    assert loaded.call_sites[SITE].never_pays is True
+    assert loaded.providers["paid-a"].data_policy == "trains"
+    assert "exclusions failed" not in recorded[0]["content"]
 
 
 def test_a_rejected_overlay_keeps_its_disabled_providers(tmp_path, recorded):
@@ -960,7 +980,7 @@ def test_every_overlay_settable_field_has_a_restrictiveness_rule():
 
 def test_every_rule_names_a_known_operation_and_says_why():
     applicable = {
-        "providers": {"off_wins", "lower", "higher", "same_or_excluded", "scrub_wins", "neutral"},
+        "providers": {"off_wins", "lower", "higher", "same_or_excluded", "neutral"},
         "call_sites": {"on_wins", "chain", "dispatch", "retry_profile", "neutral"},
         "retry": {"lower", "higher"},
     }

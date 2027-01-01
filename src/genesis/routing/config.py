@@ -23,6 +23,7 @@ from genesis.routing.types import (
     ProviderConfig,
     RetryPolicy,
     RoutingConfig,
+    scrub_required,
 )
 
 logger = logging.getLogger(__name__)
@@ -810,6 +811,8 @@ class _Rule(NamedTuple):
         site is BLOCKED (kept as API-only with no providers, so nothing runs).
       * ``retry_profile``  the tighter of the two profiles' caps.
       * ``neutral``     bounds nothing the router does; the base value is used.
+                          (``data_policy`` is neutral here and set instead by the
+                          scrub pass at the end of ``_restrict_providers``.)
         ``why`` must say why.
     """
 
@@ -841,7 +844,8 @@ _FALLBACK_RULES: dict[str, dict[str, _Rule]] = {
             "neutral", "how long a local model stays loaded: changes neither the call nor its cost"
         ),
         "data_policy": _Rule(
-            "scrub_wins", "the policy that scrubs more: an overlay may add the egress scrub, never remove it"
+            "neutral",
+            "set by the scrub pass after the field rules, which keeps the egress scrub the base or the overlay asks for",
         ),
     },
     "call_sites": {
@@ -878,7 +882,6 @@ _RULE_KINDS = frozenset(
         "chain",
         "dispatch",
         "retry_profile",
-        "scrub_wins",
         "neutral",
     }
 )
@@ -1048,6 +1051,12 @@ def _restrict_providers(base_providers: dict, local_providers: dict, kept: list[
             base_entry["enabled"] = False
             kept.append(f"provider {name} disabled (unreadable entry)")
             continue
+        # Scrubbing depends on free, data_policy and type together, and each rule
+        # below narrows one field alone (turning `free` off reads a no_train
+        # provider as paid and unscrubbed). So, after the rules, a provider is
+        # scrubbed when the base scrubs it or the overlay would have: a rejected
+        # overlay never removes the egress scrub and can still add it (#6303).
+        wants_scrub = _entry_scrubbed(base_entry) or _entry_scrubbed({**base_entry, **entry}, lenient=True)
         for key, value in entry.items():
             rule = _FALLBACK_RULES["providers"].get(key)
             if rule is None or rule.kind == "neutral":
@@ -1098,36 +1107,22 @@ def _restrict_providers(base_providers: dict, local_providers: dict, kept: list[
                 if effective != current and _is_enabled(base_entry.get("enabled", True)):
                     base_entry["enabled"] = False
                     kept.append(f"provider {name} disabled (the overlay changes its {key})")
-            elif rule.kind == "scrub_wins":
-                stricter = _stricter_data_policy(
-                    base_entry.get(key), value, base_entry.get("type"), base_entry.get("free") is True
-                )
-                if stricter is not None:
-                    base_entry[key] = stricter
-                    kept.append(f"provider {name} {key} {stricter}")
             else:  # pragma: no cover - the coverage test pins the kinds per section
                 msg = f"no provider handling for rule kind {rule.kind!r}"
                 raise AssertionError(msg)
+        if wants_scrub and _is_enabled(base_entry.get("enabled", True)) and not _entry_scrubbed(base_entry):
+            base_entry["data_policy"] = "trains"
+            kept.append(f"provider {name} data_policy trains")
 
 
-def _stricter_data_policy(current: object, wanted: object, ptype: object, is_free: bool) -> str | None:
-    """The overlay's data_policy when it makes the egress scrub cover more than
-    the base does, else None. Both values are read as ``_parse`` reads them (an
-    unknown value, or ``local`` on a hosted type, is trains; an unset one is
-    trains on a free provider), so an overlay never loosens the scrub."""
-
-    def read(value: object) -> str | None:
-        return _data_policy_reading(value, ptype, is_free)[0]
-
-    def scrubbed(policy: str | None) -> bool:
-        return policy == "trains" or (is_free and policy not in (None, "local"))
-
-    cur, want = read(current), read(wanted)
-    if want == "trains" and cur != "trains":
-        return "trains"
-    if scrubbed(want) and not scrubbed(cur):
-        return want
-    return None
+def _entry_scrubbed(entry: dict, *, lenient: bool = False) -> bool:
+    """``scrubs_before_send`` for a raw provider entry, read as ``_parse`` reads
+    it. ``lenient`` reads a ``free`` value ``_parse`` would refuse as free, so
+    an unreadable overlay value asks for the scrub rather than losing it."""
+    free = entry.get("free")
+    is_free = free is True or (lenient and free is not False and free is not None)
+    policy = _data_policy_reading(entry.get("data_policy"), entry.get("type"), is_free)[0]
+    return scrub_required(policy, is_free)
 
 
 def _restrict_call_sites(
@@ -1513,8 +1508,10 @@ _data_policy_warned: set[tuple[str, str]] = set()
 def _data_policy(provider: str, value: object, ptype: object, is_free: bool) -> str | None:
     """A provider's ``data_policy``. A free provider with none, any provider
     with an unknown value, and ``local`` on a provider type that sends text off
-    this machine all read as ``trains`` (one warning each per process), so no
-    config, overlay or typo can turn the egress scrub off for a hosted provider."""
+    this machine all read as ``trains`` (one warning each per process), so a
+    missing or mistyped value never turns the egress scrub off for a hosted
+    provider. (An accepted overlay may still mark a provider paid and
+    ``no_train``, which AM-7 leaves unscrubbed.)"""
     policy, reason = _data_policy_reading(value, ptype, is_free)
     if reason is None:
         return policy
@@ -1531,7 +1528,7 @@ def _data_policy_reading(value: object, ptype: object, is_free: bool) -> tuple[s
         return (None, None) if not is_free else ("trains", "free provider sets no data_policy")
     if not isinstance(value, str) or value not in _DATA_POLICIES:
         return "trains", f"unknown data_policy {value!r}"
-    if value == "local" and ptype not in _LOCAL_PROVIDER_TYPES:
+    if value == "local" and not (isinstance(ptype, str) and ptype in _LOCAL_PROVIDER_TYPES):
         return "trains", f"data_policy local on a {ptype} provider"
     return value, None
 

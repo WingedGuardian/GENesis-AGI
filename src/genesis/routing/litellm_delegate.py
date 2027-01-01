@@ -21,6 +21,7 @@ from genesis.routing.types import (
     CallResult,
     ProviderConfig,
     RoutingConfig,
+    scrub_required,
 )
 
 logger = logging.getLogger(__name__)
@@ -302,8 +303,7 @@ def _load_profile_registry():
 def scrubs_before_send(cfg) -> bool:
     """Whether a call to this provider is scrubbed first (spec AM-7): one that
     may keep what it receives, or any free provider not on this machine."""
-    policy = getattr(cfg, "data_policy", None)
-    return policy == "trains" or (cfg.is_free and policy != "local")
+    return scrub_required(getattr(cfg, "data_policy", None), cfg.is_free)
 
 
 class LiteLLMDelegate:

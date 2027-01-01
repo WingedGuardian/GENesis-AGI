@@ -145,26 +145,54 @@ def test_a_non_string_value_reads_as_trains(value):
     assert _one(entry).data_policy == "trains"
 
 
+def _scrubbed_after_fallback(base_entry: dict, overlay_entry: dict) -> bool:
+    """Run a rejected overlay's provider entry through the real fallback, then
+    read the result as the loader and the delegate do."""
+    from genesis.routing.config import _data_policy
+    from genesis.routing.litellm_delegate import scrubs_before_send
+    from genesis.routing.types import ProviderConfig
+
+    base = {"p": {"model": "m", **base_entry}}
+    routing_config._restrict_providers(base, {"p": dict(overlay_entry)}, [])
+    entry = base["p"]
+    is_free = entry.get("free") is True
+    cfg = ProviderConfig(
+        name="p", provider_type=entry["type"], model_id="m", is_free=is_free, rpm_limit=None, open_duration_s=120,
+        data_policy=_data_policy("p", entry.get("data_policy"), entry["type"], is_free),
+    )
+    return scrubs_before_send(cfg)
+
+
 @pytest.mark.parametrize(
-    ("base", "overlay", "ptype", "free", "kept"),
+    ("base", "overlay", "scrubbed"),
     [
-        (None, "trains", "openrouter", False, "trains"),  # paid, marked trains: stays scrubbed
-        ("no_train", "trains", "openrouter", False, "trains"),
-        ("local", "no_train", "ollama", True, "no_train"),
-        ("local", ["trains"], "ollama", True, "trains"),
-        ("local", "no_train", "openrouter", False, None),  # local on a hosted type reads as trains
-        ("trains", "no_train", "groq", True, None),  # an overlay never loosens it
-        ("trains", "local", "groq", True, None),
-        ("no_train", None, "groq", True, "trains"),  # an explicit null on a free provider reads as trains
-        (None, "no_train", "groq", True, None),  # unset on a free provider already reads as trains
+        # Round 1 (c5113607351): an overlay asks for the scrub on a paid provider.
+        ({"type": "openrouter", "free": False}, {"data_policy": "trains"}, True),
+        ({"type": "openrouter", "free": False, "data_policy": "no_train"}, {"data_policy": "trains"}, True),
+        ({"type": "ollama", "free": True, "data_policy": "local"}, {"data_policy": "no_train"}, True),
+        ({"type": "ollama", "free": True, "data_policy": "local"}, {"data_policy": ["trains"]}, True),
+        # An overlay never loosens it.
+        ({"type": "groq", "free": True, "data_policy": "trains"}, {"data_policy": "no_train"}, True),
+        ({"type": "groq", "free": True, "data_policy": "trains"}, {"data_policy": "local"}, True),
+        ({"type": "groq", "free": True, "data_policy": "no_train"}, {"data_policy": None}, True),
+        # Round 3 (Codex 5114169820 and its class audit): through another field.
+        ({"type": "groq", "free": True, "data_policy": "no_train"}, {"free": "true", "data_policy": "no_train"}, True),
+        ({"type": "groq", "free": True, "data_policy": "no_train"}, {"free": "true"}, True),
+        ({"type": "groq", "free": True, "data_policy": "no_train"}, {"free": False}, True),
+        ({"type": "groq", "free": True, "data_policy": "no_train"}, {"free": None}, True),
+        ({"type": "groq", "free": True}, {"free": False}, True),
+        ({"type": "openrouter", "free": False, "data_policy": "no_train"}, {"free": True}, True),
+        ({"type": "openrouter", "free": False}, {"free": "yes"}, True),
+        # Nothing asks for it: it stays off.
+        ({"type": "openrouter", "free": False, "data_policy": "no_train"}, {"keep_alive": "5m"}, False),
+        ({"type": "ollama", "free": True, "data_policy": "local"}, {"free": "yes"}, False),
+        ({"type": "openrouter", "free": False, "data_policy": "no_train"}, {"free": False}, False),
     ],
 )
-def test_a_rejected_overlay_keeps_the_stricter_policy(base, overlay, ptype, free, kept):
-    """#6303 review (c5113607351) and its audit: the policy that scrubs more wins,
-    with both values read as the loader reads them."""
-    from genesis.routing.config import _stricter_data_policy
-
-    assert _stricter_data_policy(base, overlay, ptype, free) == kept
+def test_a_rejected_overlay_keeps_any_scrub_the_base_or_the_overlay_asks_for(base, overlay, scrubbed):
+    """#6303 rounds 1 and 3: after the field rules, one pass keeps the egress
+    scrub when the base scrubs the provider or the overlay would have."""
+    assert _scrubbed_after_fallback(base, overlay) is scrubbed
 
 
 def test_a_rejected_overlay_marking_a_paid_provider_trains_keeps_it_scrubbed():
@@ -174,4 +202,3 @@ def test_a_rejected_overlay_marking_a_paid_provider_trains_keeps_it_scrubbed():
     routing_config._restrict_providers(base, {"paid": {"data_policy": "trains"}}, kept)
     assert base["paid"]["data_policy"] == "trains"
     assert kept == ["provider paid data_policy trains"]
-

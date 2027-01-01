@@ -103,6 +103,14 @@ class BudgetStatus(StrEnum):
     EXCEEDED = "exceeded"
 
 
+def scrub_required(data_policy: str | None, is_free: bool) -> bool:
+    """Whether a call to a provider is scrubbed before it is sent (spec AM-7):
+    one that may keep what it receives, or any free provider not on this
+    machine. The one statement of the rule; the delegate and the overlay
+    fallback both read it."""
+    return data_policy == "trains" or (is_free and data_policy != "local")
+
+
 @dataclass(frozen=True)
 class ProviderConfig:
     name: str
