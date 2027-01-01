@@ -6504,11 +6504,20 @@ logger or unrelated exceptions with copied text and no provenance.
   `merge-tree` against origin/main), a leftover `live` branch, edits and the host
   Guardian through deploy health's own collectors (no Guardian configured reads
   as none here). No network; the only writes are the unreachable objects
-  `merge-tree` stores, as deploy health's squash check does. 2-3 s, kept 30 s
-  while a cheap fingerprint (HEAD, origin/main, genesis-server's InvocationID,
-  whether an update's state files exist) still matches (an unreadable fingerprint
-  leaves it to the 30 s TTL, and requests queued behind a reading share it); the update check retires
-  it without waiting for a reading in progress. Git reads are typed (a value;
+  `merge-tree` stores, as deploy health's squash check does. 2-3 s. `collect()`
+  reads the reading's `identity()` (HEAD, origin/main, live and local main,
+  genesis-server's InvocationID, whether an update's state files exist, the stat
+  of the deploy manifest and of the host's state file) before and after it reads:
+  equal, the reading is `settled`; unequal, it reads once more; still unequal,
+  the server step, behind/ahead, the commits not on origin/main, the live rows and
+  the host row read unknown ("the checkout moved while it was read"). The status
+  script's HEAD is also compared with the checkout's. The route keeps a settled
+  reading 30 s and serves it, queued requests included, only while a fresh
+  identity equals the one it read (an unreadable identity leaves it to the TTL;
+  worktree edits are TTL-bounded); the page shows the reading's time and applies
+  only the newest reply. An engine manifest state other than ok/absent leaves the
+  listed candidates unknown. The update check retires the kept reading without
+  waiting for a reading in progress. Git reads are typed (a value;
   absent by git's documented rc 1; or failed, with a reason), so a failed read is
   never taken for "not there". An unreadable part is `None` with a reason;
   `verdicts()` gives each card row ok, attention or unknown (ok only for what the

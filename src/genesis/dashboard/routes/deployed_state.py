@@ -10,19 +10,21 @@ dashboard password is set and a logged-in session when one is (owner ruling,
 2026-12-30). Everyone else gets the counts-only ``summary``.
 
 The reading takes about 2-3 s (a status script, the engine and a few git reads),
-so it is kept 30 s: two tabs, or the overview and the Backup tab, share one. It is
-kept only while what it describes has not moved: each request first takes a cheap
-fingerprint (HEAD and origin/main, genesis-server's invocation, whether an update's
-state files exist) and reads afresh when it differs from the kept reading's. A
-fingerprint that cannot be taken leaves the reading to the TTL alone, and a request
-queued behind a reading takes that reading. ``invalidate()`` retires it without waiting for a reading in
-progress (the update check calls it after a fetch); a reading begun before the
-retirement is not kept.
+so it is kept 30 s: two tabs, or the overview and the Backup tab, share one. The
+collector reads the reading's identity (HEAD, origin/main, live and local main,
+genesis-server's invocation, an update's state files, the deploy manifest and the
+host's state file) before and after it reads, and marks a reading that spans a
+move. Only a reading that did not span one is kept, and a kept reading is served
+only while a fresh identity equals the one it read; a request queued behind a
+reading checks the same way. When the identity cannot be read the kept reading
+stands for the TTL alone. Worktree edits are not in the identity: their rows are
+bounded by the TTL, and the page shows the reading's time. ``invalidate()``
+retires the kept reading without waiting for a reading in progress (the update
+check calls it after a fetch); a reading begun before the retirement is not kept.
 """
 
 from __future__ import annotations
 
-import subprocess
 import threading
 import time
 
@@ -32,13 +34,10 @@ from genesis.dashboard._blueprint import blueprint
 from genesis.dashboard.auth import has_internal_bearer, is_authenticated
 
 _CACHE_TTL_S = 30.0
-#: Bounds each fingerprint read, as the watchdog bounds its systemctl reads: a
-#: wedged git or systemd must not hold the one-reading lock for long.
-_FINGERPRINT_TIMEOUT_S = 5
 _lock = threading.Lock()  # one reading at a time
 _generation_lock = threading.Lock()  # held for an increment only
 _generation = 0
-_cached: tuple[float, int, tuple | None, dict] | None = None
+_cached: tuple[float, int, dict] | None = None
 
 
 def invalidate() -> None:
@@ -50,72 +49,34 @@ def invalidate() -> None:
         _generation += 1
 
 
-def _server_invocation() -> str | None:
-    """genesis-server's InvocationID (empty while it is not running), or None when
-    systemd cannot be asked."""
-    from genesis.util.systemd import systemctl_env
-
-    try:
-        proc = subprocess.run(
-            ["systemctl", "--user", "show", "genesis-server", "-p", "InvocationID", "--value"],
-            capture_output=True,
-            text=True,
-            timeout=_FINGERPRINT_TIMEOUT_S,
-            env=systemctl_env(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return proc.stdout.strip() if proc.returncode == 0 else None
-
-
-def _fingerprint() -> tuple | None:
-    """What the kept reading describes, read cheaply: HEAD and origin/main, the
-    server's invocation, and whether an update's state files exist. None when a
-    part cannot be read; such a fingerprint vouches for nothing."""
-    from genesis.env import genesis_home, repo_root
-    from genesis.observability.git_health import _run_git
-
-    rc, out, _ = _run_git(
-        repo_root(), "rev-parse", "HEAD", "refs/remotes/origin/main", timeout=_FINGERPRINT_TIMEOUT_S
-    )
-    invocation = _server_invocation()
-    if rc < 0 or invocation is None:  # -1 timeout, -2 could not run
-        return None
-    home = genesis_home()
-    updating = tuple(
-        (home / name).exists() for name in ("update_state.json", "update_in_progress.pid")
-    )
-    return (rc, out, invocation, updating)
-
-
 def _reading() -> dict:
-    """The kept reading, recomputed when older than the TTL, retired, or when what
-    it describes moved. One computation at a time: a second request waits for it
-    instead of starting another, and takes that reading when it finished after the
-    request arrived (it is as fresh as one this request would take). With no
-    fingerprint the kept reading stands for the TTL alone, as before fingerprints:
-    a wedged git or systemd is when a reading is slowest, so it must not cost every
-    queued request a reading of its own."""
+    """The kept reading while it is younger than the TTL, not retired, and its
+    identity still holds; otherwise a new one. One computation at a time: a second
+    request waits for it, then checks the identity like any other request. With
+    no identity the kept reading stands for the TTL alone: a wedged git or systemd
+    is when a reading is slowest, so it must not cost every queued request a
+    reading of its own."""
     global _cached
-    arrived = time.monotonic()
+    from genesis.env import genesis_home, repo_root
+    from genesis.observability.snapshots import deployed_state as ds
+
     with _lock:
         with _generation_lock:
             generation = _generation
-        if _cached is not None and _cached[1] == generation and _cached[0] >= arrived:
-            return _cached[3]
-        fingerprint = _fingerprint()
+        repo, home = repo_root(), genesis_home()
         if (
             _cached is not None
             and _cached[1] == generation
-            and (fingerprint is None or _cached[2] == fingerprint)
             and time.monotonic() - _cached[0] < _CACHE_TTL_S
         ):
-            return _cached[3]
-        from genesis.env import genesis_home, repo_root
-        from genesis.observability.snapshots.deployed_state import collect
-
-        reading = collect(repo_root(), genesis_home())
-        _cached = (time.monotonic(), generation, fingerprint, reading)
+            now = ds.identity(repo, home)
+            if now is None or now == _cached[2].get("identity"):
+                return _cached[2]
+        reading = ds.collect(repo, home)
+        # A reading that spanned a move is served once and never kept.
+        _cached = (
+            (time.monotonic(), generation, reading) if reading.get("settled") is not False else None
+        )
         return reading
 
 

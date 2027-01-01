@@ -167,12 +167,13 @@
 
     <!-- What this machine runs vs origin/main (one line; the card is on Backup & Updates). -->
     <template x-if="$store.genesisDashboard.activeTab === 'overview' && $store.genesisDashboard.deployedLine()">
-      <div class="panel" x-data="{s: $store.genesisDashboard}" style="padding:0.5rem 1rem;cursor:pointer;"
-           @click="s.navigateTo('backup')" title="Open Backup & Updates for the details">
+      <button type="button" class="panel deployed-shortcut" x-data="{s: $store.genesisDashboard}"
+              @click="s.navigateTo('backup')" title="Open Backup & Updates for the details">
         <span class="material-symbols-outlined" style="vertical-align:middle;font-size:1rem;"
               :style="s.deployedAllGreen() ? 'color:#4caf50' : 'color:#f0ad4e'">deployed_code</span>
         <span style="font-size:0.85rem;" x-text="s.deployedLine()"></span>
-      </div>
+        <span style="font-size:0.75rem; color:var(--color-text-secondary);" x-text="s.deployedAsOf()"></span>
+      </button>
     </template>
 
     <!-- Panel 1: System Health [Tab: overview] -->

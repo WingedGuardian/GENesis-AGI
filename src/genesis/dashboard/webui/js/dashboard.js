@@ -286,6 +286,10 @@
         // (/api/genesis/deployed-state): the full reading, or counts only.
         deployedState: null,
         _deployedStateInterval: null,
+        // Each fetch's sequence number, and the newest one applied: a slower,
+        // older reply never overwrites a newer reading or error.
+        _deployedSeq: 0,
+        _deployedApplied: 0,
         updateProgress: null,
         _updating: false,
         _updateReconnecting: false,
@@ -621,7 +625,8 @@
               this._cognitiveInterval = setInterval(() => this.fetchCognitive(), 60000);
               this._ekInterval = setInterval(() => this.fetchEssentialKnowledge(), 120000);
               this._modulesInterval = setInterval(() => { this.fetchModules(); this.fetchProvidersDetail(); }, 30000);
-              if (first) { this.fetchDeployedState(); }
+              // Every activation reads again: the interval stopped while away.
+              this.fetchDeployedState();
               // The route keeps a reading 30 s; a minute is often enough for one line.
               this._deployedStateInterval = setInterval(() => this.fetchDeployedState(), 60000);
               break;
@@ -2499,14 +2504,33 @@
           this.fetchDeployedState();  // the check fetched origin/main
         },
         async fetchDeployedState() {
+          const seq = ++this._deployedSeq;
+          let next;
           try {
             const resp = await fetchApi("/api/genesis/deployed-state");
             // A failed read replaces the last reading: an old one would still show green.
-            this.deployedState = resp && resp.ok ? await resp.json() : { error: "the server did not answer" };
+            next = resp && resp.ok ? await resp.json() : { error: "the server did not answer" };
           } catch (e) {
             console.warn("Deployed state failed:", e);
-            this.deployedState = { error: "the server could not be reached" };
+            next = { error: "the server could not be reached" };
           }
+          // Judged after the body is parsed: only a reply newer than the last one
+          // applied (success or error) replaces it.
+          if (seq <= this._deployedApplied) return;
+          this._deployedApplied = seq;
+          this.deployedState = next;
+        },
+        // The reading's own time ("as of 14:05"), from read_at: the page shows
+        // how old a reading is and computes nothing else from it.
+        deployedAsOf() {
+          const d = this.deployedState;
+          const at = d && d.read_at ? new Date(d.read_at) : null;
+          if (!at || isNaN(at.getTime())) return "";
+          // The server's fixed words when the reading was not checked for
+          // changes, or changed while it was read.
+          const check = d.facts && d.facts.reading && d.facts.reading.words;
+          const when = "as of " + at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+          return check ? when + " (" + check + ")" : when;
         },
         // The server's facts block, the same in the full reading and the
         // counts-only summary: every count and its words are computed there once,

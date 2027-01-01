@@ -14,7 +14,16 @@ itself uses, so the card cannot disagree with them:
 - uncommitted edits and the host Guardian: deploy health's own collectors.
 
 Each part is ``None`` with a ``*_reason`` when it could not be read, never a
-silent empty or zero. ``verdicts`` turns the reading into one verdict per card
+silent empty or zero.
+
+The reading is one moment. Its parts are read over 2-3 s, so ``collect`` reads
+the reading's ``identity`` (the refs, the server's invocation, an update's files,
+the manifest and the host's state file) before and after: equal, the reading is
+``settled`` under that identity; unequal, it is read once more; still unequal, it
+is kept with ``settled`` False and every fact the move could change reads unknown
+("the checkout moved while it was read"). ``settled`` is None when the identity
+could not be read. The status script's HEAD is also compared with the checkout's
+own, so the server's step is never judged against a commit the rows do not show. ``verdicts`` turns the reading into one verdict per card
 row, ``ok`` only for a state the reading established, and the page renders those
 verdicts and nothing else, so every green is decided (and tested) here. The scope
 is the deploy checkout (``genesis.env.repo_root()``). Nothing here writes, except
@@ -63,15 +72,127 @@ _OUT_OF_STEP = (
 #: Git plumbing, bounded like deploy health's (genesis.observability.git_health).
 _GIT_TIMEOUT_S = 10
 _FIELD = "\x1f"
+#: Bounds each identity read, as the watchdog bounds its systemctl reads: a
+#: wedged git or systemd must not hold the dashboard's one-reading lock for long.
+_IDENTITY_TIMEOUT_S = 5
+#: The identity covers the checkout, its refs, the server, the manifest and the
+#: host's report, so the words name none of them in particular.
+MOVED = "what this card describes changed while it was read"
+UNCHECKED = "not checked for changes while it was read"
 
 
 def collect(repo: Path, genesis_home: Path) -> dict:
     """The full reading (see the module docstring). Never raises."""
     try:
-        return _collect(repo, genesis_home)
+        for _attempt in range(2):
+            before = identity(repo, genesis_home)
+            reading = _collect(repo, genesis_home)
+            after = identity(repo, genesis_home)
+            if before is None or after is None:
+                reading.update(identity=None, settled=None)
+                break
+            if before == after:
+                reading.update(identity=after, settled=True)
+                break
+        else:
+            reading.update(identity=after, settled=False)
+            _mark_moved(reading)
+        reading["verdict"] = verdicts(reading)
+        reading["facts"] = facts(reading)
+        return reading
     except Exception as exc:
         logger.warning("deployed_state: collector failed", exc_info=True)
         return {"error": f"collector failed: {type(exc).__name__}"}
+
+
+# --- the reading's identity ----------------------------------------------------
+
+
+def _server_invocation() -> str | None:
+    """genesis-server's InvocationID (empty while it is not running), or None when
+    systemd cannot be asked."""
+    import subprocess
+
+    from genesis.util.systemd import systemctl_env
+
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "show", "genesis-server", "-p", "InvocationID", "--value"],
+            capture_output=True,
+            text=True,
+            timeout=_IDENTITY_TIMEOUT_S,
+            env=systemctl_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _manifest_path() -> Path:
+    """The deploy manifest, where the engine reads it (``$HOME/.genesis``)."""
+    return Path.home() / ".genesis" / "deploy_manifest.json"
+
+
+def _stat(path: Path) -> tuple[int, int] | None:
+    """(mtime_ns, size), None for a missing file; any other failure raises."""
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def identity(repo: Path, genesis_home: Path) -> tuple | None:
+    """What a reading describes, read cheaply: HEAD; origin/main, live and local
+    main; genesis-server's invocation; whether an update's state files exist; and
+    the stat of the deploy manifest and of the host's state file. None when any
+    part cannot be read: such an identity vouches for nothing. Worktree edits are
+    not in it (a reading of them is bounded by the route's TTL alone)."""
+    # Each part stops the read when it fails: a wedged git must not also cost
+    # the systemd probe's bound while the route's lock is held.
+    rc, head, _ = _run_git(repo, "rev-parse", "HEAD", timeout=_IDENTITY_TIMEOUT_S)
+    if rc != 0:
+        return None
+    rc_refs, refs, _ = _run_git(
+        repo,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        _BASE_REF,
+        _LIVE_REF,
+        _MAIN_REF,
+        timeout=_IDENTITY_TIMEOUT_S,
+    )
+    if rc_refs != 0:
+        return None
+    invocation = _server_invocation()
+    if invocation is None:
+        return None
+    try:
+        files = (
+            _stat(_manifest_path()),
+            _stat(genesis_home / dh._HOST_STATE_FILE),
+            *((genesis_home / name).exists() for name in ("update_state.json", "update_in_progress.pid")),
+        )
+    except OSError:
+        return None
+    return (head.strip(), refs.strip(), invocation, files)
+
+
+def _mark_moved(reading: dict) -> None:
+    """The identity moved in both attempts: every fact that depends on HEAD, a ref,
+    the manifest or the host's report is unknown, with why."""
+    serving, checkout, live = reading["serving"], reading["checkout"], reading["live"]
+    serving.update(commit=None, in_step=None, not_in_step_because=MOVED)
+    reading["dirty"] = {"status": "unknown", "reason": MOVED}
+    checkout.update(behind=None, ahead=None, counts_reason=MOVED)
+    if checkout.get("main_vs_origin") is not None:
+        checkout["main_vs_origin"] = {"behind": None, "ahead": None}
+    reading.update(not_on_main=None, not_on_main_reason=MOVED, running_reason=None)
+    live.update(
+        branch_tip=None, branch_tip_reason=MOVED, listed=None, held_unlisted=None, reason=MOVED
+    )
+    if (reading.get("host_guardian") or {}).get("status") != "not_installed":
+        reading["host_guardian"] = {"status": "unknown", "reason": MOVED}
 
 
 @dataclass(frozen=True)
@@ -115,6 +236,15 @@ def _collect(repo: Path, genesis_home: Path) -> dict:
     core = _engine_core(repo)
     serving = _serving(repo, core)
     checkout = _checkout(repo, now)
+    # The status script judged the server against the HEAD it read; a step with
+    # that commit says nothing about another one the checkout holds now.
+    if serving.get("in_step") is not None and serving.get("head") != checkout.get("head"):
+        serving["in_step"] = None
+        serving["not_in_step_because"] = (
+            MOVED
+            if serving.get("head") and checkout.get("head")
+            else "the status script's HEAD and the checkout's cannot be compared"
+        )
     engine = dh._observe_engine(repo, dh._CHEAP_TIMEOUT_S)
     live = _live(repo, engine, checkout)
     labels, fallback = _labels(repo, engine)
@@ -129,8 +259,6 @@ def _collect(repo: Path, genesis_home: Path) -> dict:
     reading.update(
         _not_on_main(repo, serving.get("commit"), labels, fallback, core.IDENTITY_EMAIL)
     )
-    reading["verdict"] = verdicts(reading)
-    reading["facts"] = facts(reading)
     return reading
 
 
@@ -203,14 +331,14 @@ def _serving(repo: Path, core) -> dict:
 # --- the checkout ------------------------------------------------------------------
 
 
-def _counts(repo: Path, left: str, right: str) -> tuple[int | None, int | None]:
-    """(behind, ahead) of ``right`` against ``left``."""
-    out = _git(repo, "rev-list", "--left-right", "--count", f"{left}...{right}").value
+def _counts(repo: Path, left: str, right: str) -> tuple[int | None, int | None, str | None]:
+    """(behind, ahead) of ``right`` against ``left``, and why they are unknown."""
+    got = _git(repo, "rev-list", "--left-right", "--count", f"{left}...{right}")
     try:
-        behind, ahead = (int(n) for n in (out or "").split())
+        behind, ahead = (int(n) for n in (got.value or "").split())
     except ValueError:
-        return None, None
-    return behind, ahead
+        return None, None, got.failed or "git rev-list printed no counts"
+    return behind, ahead, None
 
 
 def _bare_url(url: str) -> str:
@@ -251,8 +379,17 @@ def _checkout(repo: Path, now: datetime) -> dict:
     # rc 1: a detached HEAD, no branch. Any other failure: the branch is unknown.
     branch = _git(repo, "symbolic-ref", "-q", "--short", "HEAD", absent_rc=(1,))
     head = _rev(repo, "HEAD").value
-    origin = _rev(repo, _BASE_REF).value
-    behind, ahead = _counts(repo, _BASE_REF, "HEAD") if origin else (None, None)
+    origin_read = _rev(repo, _BASE_REF)
+    origin = origin_read.value
+    if origin:
+        behind, ahead, counts_reason = _counts(repo, _BASE_REF, "HEAD")
+    else:
+        behind = ahead = None
+        counts_reason = (
+            f"origin/main is unreadable ({origin_read.failed})"
+            if origin_read.failed
+            else "origin/main does not resolve here"
+        )
     read_at = _origin_read_at(repo)
     out: dict = {
         "branch": branch.value.strip() if branch.value else None,
@@ -263,6 +400,7 @@ def _checkout(repo: Path, now: datetime) -> dict:
         "origin_main": origin,
         "behind": behind,
         "ahead": ahead,
+        "counts_reason": counts_reason,
         "origin_read_at": (
             datetime.fromtimestamp(read_at, UTC).isoformat() if read_at is not None else None
         ),
@@ -272,13 +410,16 @@ def _checkout(repo: Path, now: datetime) -> dict:
     unread = {"behind": None, "ahead": None}
     if branch.failed:
         out["main_vs_origin"] = unread  # on live or not is unknown
+        out["counts_reason"] = out["counts_reason"] or out["branch_reason"]
     elif out["branch"] == "live" and origin:
         main = _rev(repo, _MAIN_REF)
         if main.failed:
             out["main_vs_origin"] = unread
+            out["counts_reason"] = out["counts_reason"] or f"local main is unreadable ({main.failed})"
         elif main.value:
-            behind_m, ahead_m = _counts(repo, _BASE_REF, _MAIN_REF)
+            behind_m, ahead_m, why = _counts(repo, _BASE_REF, _MAIN_REF)
             out["main_vs_origin"] = {"behind": behind_m, "ahead": ahead_m}
+            out["counts_reason"] = out["counts_reason"] or why
     return out
 
 
@@ -331,6 +472,18 @@ def _live(repo: Path, engine: dict | None, checkout: dict) -> dict:
             reason="the engine (deploy_candidates list --json) did not answer",
         )
         return out
+    state = engine["manifest"]["state"]
+    if state not in _MANIFEST_READ:
+        # The engine lists [] for a manifest it could not read ("error") or that
+        # names another repository ("foreign"): nothing is listed as read, and
+        # no hold can be judged no longer listed.
+        out.update(
+            manifest=state,
+            listed=None,
+            held_unlisted=None,
+            reason=engine["manifest"].get("reason") or f"the deploy manifest is unreadable ({state})",
+        )
+        return out
     holds = engine["live"].get("holds")
     # None: the engine could not read what `live` holds; unknown, never "none".
     # A candidate is held only at its pinned head: re-pinned since the rebuild,
@@ -379,7 +532,9 @@ def _labels(repo: Path, engine: dict | None) -> tuple[dict[str, list[str]], str]
     holds = engine["live"].get("holds")
     if holds is None:
         return {}, "unlabelled (what live holds is unreadable)"
-    prs = {c["branch"]: c.get("pr") for c in engine["listed"]}
+    # A PR only for the head the manifest pins: re-pinned since the rebuild, live
+    # still holds the old head, which is the branch's but not that PR's.
+    prs = {(c["branch"], c["head"]): c.get("pr") for c in engine["listed"]}
     labels: dict[str, list[str]] = {}
     unread: list[str] = []
     for hold in holds:
@@ -390,7 +545,7 @@ def _labels(repo: Path, engine: dict | None) -> tuple[dict[str, list[str]], str]
         if out is None:
             unread.append(branch)
             continue
-        pr = prs.get(branch)
+        pr = prs.get((branch, head))
         label = f"{branch} (PR #{pr})" if pr else branch
         for sha in out.split():
             labels.setdefault(sha, []).append(label)
@@ -451,11 +606,14 @@ def _not_on_main(
     in_server = {sha for sha, _, _ in running}
     rows = []
     for sha, email, subject in disk + [r for r in running if r[0] not in on_disk]:
-        where = (
-            "both"
-            if sha in on_disk and sha in in_server
-            else ("disk" if sha in on_disk else "running")
-        )
+        if running_reason:  # on disk; whether the server runs it is unread
+            where = "disk_running_unread"
+        else:
+            where = (
+                "both"
+                if sha in on_disk and sha in in_server
+                else ("disk" if sha in on_disk else "running")
+            )
         sources = labels.get(sha) or (
             ["live rebuild merge"] if email == rebuild_email else [fallback]
         )
@@ -597,12 +755,17 @@ def facts(reading: dict) -> dict:
     edited = in_step is False and (serving.get("not_in_step_because") or "").startswith(
         "uncommitted runtime edits"
     )
+    # The status script's detour: HEAD held other runtime files since the boot,
+    # which the server imports lazily and MAY run; HEAD's own may equal the boot's.
+    detour = in_step is False and (serving.get("not_in_step_because") or "").startswith(_OUT_OF_STEP[1])
     server = {
         "in_step": in_step,
         "commit_known": known,
         "reason": serving.get("not_in_step_because") or serving.get("reason"),
         "words": "the checkout has uncommitted runtime edits"
         if edited
+        else "may run runtime files HEAD held since the boot (restart first)"
+        if detour
         else {True: "runs what the checkout holds", False: "does not run what the checkout holds"}.get(
             in_step, "step unknown" if known else "commit unknown"
         ),
@@ -610,6 +773,8 @@ def facts(reading: dict) -> dict:
     server_line = (
         "Server: the checkout has uncommitted runtime edits"
         if edited
+        else "Server may run runtime files HEAD held since the boot"
+        if detour
         else {True: "Server in step", False: "Server not in step with the checkout"}.get(
             in_step, "Server step unknown" if known else "Server commit unknown"
         )
@@ -639,6 +804,8 @@ def facts(reading: dict) -> dict:
 
     behind, ahead = scalar(checkout.get("behind")), scalar(checkout.get("ahead"))
     versus = checkout.get("main_vs_origin")
+    if behind["n"] is None or (versus is not None and None in (versus.get("behind"), versus.get("ahead"))):
+        behind["reason"] = ahead["reason"] = checkout.get("counts_reason")
     behind["main_vs_origin"] = (
         None if versus is None else {"behind": versus.get("behind"), "ahead": versus.get("ahead")}
     )
@@ -689,9 +856,11 @@ def facts(reading: dict) -> dict:
     }
 
     status = dirty.get("status")
+    omitted = dirty.get("paths_omitted")
     if status == "clean":
+        # Untracked files are not checked (deploy health's predicate drops them).
         edits, edits_line = _count(0, 0), None
-        edits["words"] = "none"
+        edits["words"] = "no tracked edits"
     elif status == "dirty" and isinstance(dirty.get("count"), int):
         edits = _count(dirty["count"], 0)
         edits["words"] = f"{dirty['count']} tracked file(s)"
@@ -701,17 +870,31 @@ def facts(reading: dict) -> dict:
         edits, edits_line = _count(None, None, dirty.get("reason") or word), "edits ?"
         edits["words"] = f"? tracked file(s) ({word})"
     edits["status"] = status if status in ("clean", "dirty", *_DIRTY_UNREAD) else None
+    # The card names at most deploy health's display budget of files.
+    edits["omitted_words"] = (
+        f"and {omitted} more" if status == "dirty" and isinstance(omitted, int) and omitted > 0 else None
+    )
 
     age = checkout.get("origin_read_age_s")
     origin_read = {
         "at_least_as_recent_as": checkout.get("origin_read_at"),
         "age_s_at_most": age,
+        # Relative to the reading, whose own time the page shows: an "ago" fixed
+        # at read time would read fresher than it is on a reading kept or shown later.
         "words": "origin/main read time unknown"
         if age is None
-        else f"origin/main read no earlier than {math.ceil(age / 60)} min ago",
+        else f"origin/main read at most {math.ceil(age / 60)} min before this reading",
     }
 
     host_status = host.get("status")
+    host_words = _HOST_WORDS.get(host_status, "?")
+    age_h = host.get("age_hours")
+    if host_status in ("ok", "drift", "unknown_commit"):  # judged from the host's report
+        host_words += (
+            " (host report age unknown)"
+            if not isinstance(age_h, (int, float)) or age_h < 0
+            else f" (host report {age_h:g} h before this reading)"
+        )
     line = [server_line, nom_line, _say(behind, "behind")]
     if edits_line:
         line.append(edits_line)
@@ -730,9 +913,14 @@ def facts(reading: dict) -> dict:
         "host_guardian": {
             "status": host_status if host_status in _HOST_WORDS else None,
             "reason": host.get("reason"),
-            "words": _HOST_WORDS.get(host_status, "?"),
+            "report_age_h": age_h if host_status in ("ok", "drift", "unknown_commit") and isinstance(age_h, (int, float)) and age_h >= 0 else None,
+            "words": host_words,
         },
         "origin_read": origin_read,
+        "reading": {
+            "settled": reading.get("settled"),
+            "words": {True: None, False: MOVED}.get(reading.get("settled"), UNCHECKED),
+        },
         "line": " · ".join(line),
     }
 

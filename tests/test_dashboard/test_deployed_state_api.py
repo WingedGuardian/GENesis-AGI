@@ -6,6 +6,7 @@ when one is; owner ruling 2026-12-30); everyone else gets counts only."""
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 
 import pytest
 from flask import Flask
@@ -15,6 +16,8 @@ from genesis.dashboard.api import blueprint
 from genesis.dashboard.routes import deployed_state as route
 
 ds = importlib.import_module("genesis.observability.snapshots.deployed_state")
+#: The collector's own identity reader, before any fixture stubs it.
+_REAL_IDENTITY = getattr(ds, "identity", lambda repo, home: None)
 
 READING = {
     "read_at": "2026-12-30T23:00:00+00:00",
@@ -44,6 +47,12 @@ READING = {
 }
 
 
+def _settled(repo, home) -> dict:
+    """READING as the collector returns it: under the identity it read."""
+    identity = getattr(ds, "identity", lambda r, h: None)(repo, home)
+    return {**READING, "identity": identity, "settled": True}
+
+
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     token_file = tmp_path / "internal_api_token"
@@ -53,11 +62,11 @@ def client(tmp_path, monkeypatch):
 
     def collect(repo, home):
         calls.append(1)
-        return dict(READING)
+        return _settled(repo, home)
 
     monkeypatch.setattr(ds, "collect", collect)
     # What the kept reading describes does not move unless a test says so.
-    monkeypatch.setattr(route, "_fingerprint", lambda: ("unchanged",), raising=False)
+    monkeypatch.setattr(ds, "identity", lambda repo, home: ("unchanged",), raising=False)
     route.invalidate()
     app = Flask(__name__)
     app.secret_key = "test-secret-key"  # pragma: allowlist secret
@@ -222,7 +231,10 @@ def test_the_page_drops_a_reading_it_could_not_refresh():
 
     js = (Path(__file__).resolve().parents[2] / "src" / "genesis" / "dashboard" / "webui" / "js" / "dashboard.js").read_text()
     fetch = js[js.index("async fetchDeployedState()") : js.index("deployedFacts()")]
-    assert fetch.count("this.deployedState = ") >= 2 and "error:" in fetch
+    # Both failures become an error reading, applied like any reply (round 3: the
+    # sequence guard applies success and error alike).
+    assert fetch.count("next = ") >= 2 and fetch.count("error:") >= 2
+    assert "this.deployedState = next" in fetch
     green = js[js.index("deployedAllGreen()") :][:400]
     assert '=== "ok"' in green
 
@@ -276,42 +288,168 @@ def test_m15_a_kept_reading_is_recomputed_when_what_it_describes_moved(client, m
     since the reading: it is read again, whatever the TTL says. A fingerprint that
     cannot be read leaves the kept reading to the TTL alone."""
     monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
-    prints = iter([("a",), ("a",), ("b",), ("b",), None, None])
-    monkeypatch.setattr(route, "_fingerprint", lambda: next(prints))
-    for _ in range(6):
+    current = {"id": ("a",)}
+    monkeypatch.setattr(ds, "identity", lambda repo, home: current["id"])
+    for now in [("a",), ("a",), ("b",), ("b",), None, None]:
+        current["id"] = now
         client.get("/api/genesis/deployed-state")
     assert len(client.calls) == 2
     monkeypatch.setattr(route, "_CACHE_TTL_S", 0.0)
-    monkeypatch.setattr(route, "_fingerprint", lambda: None)
     client.get("/api/genesis/deployed-state")
-    assert len(client.calls) == 3  # past the TTL, an unreadable fingerprint keeps nothing
+    assert len(client.calls) == 3  # past the TTL, an unreadable identity keeps nothing
+
+
+class _CountingLock:
+    """route._lock that counts the callers waiting on it, so a test can release a
+    reading only once every caller has reached the lock (review 827)."""
+
+    def __init__(self):
+        import threading
+
+        self._lock = threading.Lock()
+        self.arrived = 0
+        self.changed = threading.Condition()
+
+    def __enter__(self):
+        with self.changed:
+            self.arrived += 1
+            self.changed.notify_all()
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self._lock.release()
+
+    def wait_for(self, n: int) -> bool:
+        with self.changed:
+            return self.changed.wait_for(lambda: self.arrived >= n, timeout=10)
+
+
+def _queue_behind_one_reading(client, monkeypatch, identity):
+    """One reading in progress and four requests queued behind it; the reading
+    ends only after all five callers reached the lock."""
+    import threading
+
+    lock = _CountingLock()
+    monkeypatch.setattr(route, "_lock", lock)
+    release = threading.Event()
+
+    def slow(repo, home):
+        client.calls.append(1)
+        if len(client.calls) == 1:
+            assert release.wait(10)
+        return {**READING, "identity": identity(), "settled": True}
+
+    monkeypatch.setattr(ds, "collect", slow)
+    monkeypatch.setattr(ds, "identity", lambda repo, home: identity())
+    threads = [threading.Thread(target=route._reading) for _ in range(5)]
+    threads[0].start()
+    assert lock.wait_for(1)
+    for t in threads[1:]:
+        t.start()
+    assert lock.wait_for(5), "the queued callers never reached the lock"
+    release.set()
+    for t in threads:
+        t.join(10)
 
 
 def test_queued_requests_share_one_reading_when_the_fingerprint_cannot_be_read(client, monkeypatch):
     """A wedged git or systemd is when a reading is slowest: requests queued behind
     one reading take it, instead of each running its own under the lock."""
-    import threading
-    import time as _time
+    _queue_behind_one_reading(client, monkeypatch, lambda: None)
+    assert len(client.calls) == 1
 
-    monkeypatch.setattr(route, "_fingerprint", lambda: None)
-    started = threading.Event()
+
+def test_queued_requests_share_a_reading_whose_identity_still_holds(client, monkeypatch):
+    _queue_behind_one_reading(client, monkeypatch, lambda: ("same",))
+    assert len(client.calls) == 1
+
+
+def test_r5_a_queued_request_never_takes_a_reading_the_checkout_has_moved_past(client, monkeypatch):
+    """The reading began before the move; a request queued behind it reads again
+    rather than take a reading of what no longer holds (audit R5)."""
+    import threading
+
+    state = {"id": ("before",)}
+    lock = _CountingLock()
+    monkeypatch.setattr(route, "_lock", lock)
+    monkeypatch.setattr(ds, "identity", lambda repo, home: state["id"])
+    release = threading.Event()
 
     def slow(repo, home):
         client.calls.append(1)
-        started.set()
-        _time.sleep(0.3)
-        return dict(READING)
+        read = state["id"]
+        if len(client.calls) == 1:
+            assert release.wait(10)
+        return {**READING, "identity": read, "settled": True}
 
     monkeypatch.setattr(ds, "collect", slow)
     first = threading.Thread(target=route._reading)
     first.start()
-    assert started.wait(5)
-    queued = [threading.Thread(target=route._reading) for _ in range(4)]
-    for t in queued:
-        t.start()
-    for t in [first, *queued]:
+    assert lock.wait_for(1)
+    queued = threading.Thread(target=route._reading)
+    queued.start()
+    assert lock.wait_for(2)
+    state["id"] = ("after",)  # the checkout moves while the first reading is in progress
+    release.set()
+    for t in (first, queued):
         t.join(10)
+    assert len(client.calls) == 2
+
+
+def test_a_kept_reading_is_not_served_after_the_manifest_live_ref_or_host_state_changes(
+    client, tmp_path, monkeypatch
+):
+    """The identity covers the manifest, refs/heads/live and refs/heads/main and
+    the host's state file, not only HEAD and origin/main (audit R6)."""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org", *args],
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q", "-b", "main")
+    git("commit", "-q", "--allow-empty", "-m", "one")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    monkeypatch.setattr("genesis.env.repo_root", lambda: repo)
+    monkeypatch.setattr("genesis.env.genesis_home", lambda: home)
+    monkeypatch.setattr(ds, "_server_invocation", lambda: "inv-1", raising=False)
+    monkeypatch.setattr(ds, "_manifest_path", lambda: home / "deploy_manifest.json", raising=False)
+    monkeypatch.setattr(ds, "identity", _REAL_IDENTITY, raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+    client.get("/api/genesis/deployed-state")
+    client.get("/api/genesis/deployed-state")
     assert len(client.calls) == 1
+    (home / "deploy_manifest.json").write_text('{"candidates": []}')
+    client.get("/api/genesis/deployed-state")
+    assert len(client.calls) == 2, "a manifest change kept the reading"
+    git("branch", "live", "HEAD")
+    client.get("/api/genesis/deployed-state")
+    assert len(client.calls) == 3, "a new live branch kept the reading"
+    (home / "host_gateway_state.json").write_text("{}")
+    client.get("/api/genesis/deployed-state")
+    assert len(client.calls) == 4, "a new host report kept the reading"
+
+
+def test_an_unsettled_reading_is_served_once_and_never_kept(client, monkeypatch):
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+
+    def unsettled(repo, home):
+        client.calls.append(1)
+        return {**READING, "identity": ("unchanged",), "settled": False}
+
+    monkeypatch.setattr(ds, "collect", unsettled)
+    client.get("/api/genesis/deployed-state")
+    client.get("/api/genesis/deployed-state")
+    assert len(client.calls) == 2
 
 
 def test_no_name_in_a_reason_or_a_field_reaches_the_summary():
@@ -334,41 +472,11 @@ def test_no_name_in_a_reason_or_a_field_reaches_the_summary():
     assert mark not in json.dumps(ds.summary(reading))
 
 
-def test_the_fingerprint_moves_with_head_origin_the_server_and_an_update(tmp_path, monkeypatch):
-    import subprocess
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    home = tmp_path / "home"
-    home.mkdir()
-
-    def git(*args):
-        subprocess.run(
-            ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org", *args],
-            check=True,
-            capture_output=True,
-        )
-
-    git("init", "-q", "-b", "main")
-    git("commit", "-q", "--allow-empty", "-m", "one")
-    git("update-ref", "refs/remotes/origin/main", "HEAD")
-    monkeypatch.setattr("genesis.env.repo_root", lambda: repo)
-    monkeypatch.setattr("genesis.env.genesis_home", lambda: home)
-    invocation = {"id": "inv-1"}
-    monkeypatch.setattr(route, "_server_invocation", lambda: invocation["id"])
-    first = route._fingerprint()
-    assert first is not None and first == route._fingerprint()
-    git("commit", "-q", "--allow-empty", "-m", "two")
-    second = route._fingerprint()
-    assert second != first
-    git("update-ref", "refs/remotes/origin/main", "HEAD")
-    third = route._fingerprint()
-    assert third != second
-    invocation["id"] = "inv-2"
-    fourth = route._fingerprint()
-    assert fourth != third
-    (home / "update_state.json").write_text("{}")
-    assert route._fingerprint() != fourth
+def test_the_route_keeps_no_fingerprint_of_its_own():
+    """The reading's identity is read by the collector, before and after it reads
+    (tests/test_observability/test_deployed_state.py); the route compares it."""
+    assert not hasattr(route, "_fingerprint")
+    assert callable(getattr(ds, "identity", None))
 
 
 def test_the_card_js_and_template_read_counts_from_the_facts_block():
@@ -388,3 +496,117 @@ def test_the_card_js_and_template_read_counts_from_the_facts_block():
     assert "?? '?'" not in block and "running_reason" not in block
     for key in ("server", "not_on_main", "behind", "live", "dirty", "host_guardian", "origin_read"):
         assert f"s.deployedWords('{key}')" in block, key
+# --- round 3: the page shows the reading's time and applies only the newest reply ----
+
+_ROOT = Path(__file__).resolve().parents[2] / "src" / "genesis" / "dashboard"
+_JS = _ROOT / "webui" / "js" / "dashboard.js"
+
+_SEQ_HARNESS = r"""
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+const pending = [];
+globalThis.fetchApi = () => new Promise(resolve => pending.push(resolve));
+const store = { deployedState: null, _deployedSeq: 0, _deployedApplied: 0 };
+store.fetchDeployedState = new AsyncFunction(BODY).bind(store);
+const reply = (body) => ({ok: true, json: async () => body});
+const out = {};
+(async () => {
+  // An older poll answers after a newer refresh: the newer reading stays.
+  const older = store.fetchDeployedState(); const newer = store.fetchDeployedState();
+  pending[1](reply({read_at: "new"})); await newer;
+  pending[0](reply({read_at: "old"})); await older;
+  out.olderAfterNewer = store.deployedState.read_at;
+  // A newer error replaces an older reading.
+  const a = store.fetchDeployedState(); const b = store.fetchDeployedState();
+  pending[3]({ok: false}); await b;
+  pending[2](reply({read_at: "stale"})); await a;
+  out.newerError = store.deployedState.error || null;
+  // An older error never replaces a newer reading.
+  const c = store.fetchDeployedState(); const d = store.fetchDeployedState();
+  pending[5](reply({read_at: "fresh"})); await d;
+  pending[4]({ok: false}); await c;
+  out.olderError = store.deployedState.read_at;
+  // A completed error applies while an older request is still pending.
+  const e = store.fetchDeployedState(); const f = store.fetchDeployedState();
+  pending[7]({ok: false}); await f;
+  out.errorWhilePending = store.deployedState.error || null;
+  pending[6](reply({read_at: "late"})); await e;
+  out.afterIt = store.deployedState.error ? "error" : store.deployedState.read_at;
+  console.log(JSON.stringify(out));
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+
+
+def test_r4_only_the_newest_reply_is_applied():
+    """Review 801: each fetch has a sequence number; a reply, success or error,
+    applies only when newer than the last one applied, judged after its body."""
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    js = _JS.read_text()
+    sig = "async fetchDeployedState() {"
+    start = js.index(sig) + len(sig)
+    body = js[start : js.index("\n        },", start)]
+    script = f"const BODY = {json.dumps(body)};\n" + _SEQ_HARNESS
+    ran = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=10)
+    assert ran.returncode == 0, ran.stderr
+    out = json.loads(ran.stdout)
+    assert out["olderAfterNewer"] == "new"
+    assert out["newerError"]
+    assert out["olderError"] == "fresh"
+    assert out["errorWhilePending"]
+    assert out["afterIt"] == "error"
+    # Judged after the body is parsed: the check follows resp.json().
+    assert body.index("await resp.json()") < body.index("_deployedApplied")
+
+
+def test_r3_every_overview_activation_fetches_the_deployed_state():
+    """Review 797: leaving Overview stops its interval; returning must read again,
+    as the Backup tab does, not show the kept reading until the next tick."""
+    js = _JS.read_text()
+    case = js[js.index('case "overview":') : js.index('case "internals":')]
+    lines = [
+        ln.strip()
+        for ln in case.splitlines()
+        if "fetchDeployedState()" in ln and "setInterval" not in ln
+    ]
+    assert lines == ["this.fetchDeployedState();"], lines
+
+
+def test_r3_the_card_and_the_line_show_the_readings_time():
+    js = _JS.read_text()
+    as_of = js[js.index("deployedAsOf() {") :][:600]
+    assert "read_at" in as_of and "as of " in as_of
+    # An unchecked or moved reading says so beside its time (review LOW 4).
+    assert "facts.reading" in as_of and ".words" in as_of
+    card = (_ROOT / "templates" / "partials" / "tabs" / "backup.html").read_text()
+    block = card[card.index("What this machine runs") : card.index("<!-- Updating overlay -->")]
+    assert "s.deployedAsOf()" in block
+    assert (
+        "s.deployedAsOf()"
+        in (_ROOT / "templates" / "partials" / "tabs" / "overview.html").read_text()
+    )
+
+
+def test_793_the_overview_shortcut_is_a_keyboard_button():
+    overview = (_ROOT / "templates" / "partials" / "tabs" / "overview.html").read_text()
+    start = overview.index("What this machine runs vs origin/main")
+    block = overview[start : overview.index("</template>", start)]
+    assert '<button type="button"' in block and "deployed-shortcut" in block
+    assert "@click=\"s.navigateTo('backup')\"" in block
+    css = (_ROOT / "webui" / "css" / "dashboard.css").read_text()
+    assert ".deployed-shortcut:focus-visible" in css
+
+
+def test_r12_the_card_says_how_many_edited_files_are_not_named():
+    card = (_ROOT / "templates" / "partials" / "tabs" / "backup.html").read_text()
+    block = card[card.index("What this machine runs") : card.index("<!-- Updating overlay -->")]
+    assert "omitted_words" in block
+
+
+def test_r9_the_card_labels_a_commit_whose_running_side_is_unread():
+    card = (_ROOT / "templates" / "partials" / "tabs" / "backup.html").read_text()
+    assert "disk_running_unread: 'on disk (running side unread)'" in card
