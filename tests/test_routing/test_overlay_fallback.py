@@ -960,7 +960,7 @@ def test_every_overlay_settable_field_has_a_restrictiveness_rule():
 
 def test_every_rule_names_a_known_operation_and_says_why():
     applicable = {
-        "providers": {"off_wins", "lower", "higher", "same_or_excluded", "neutral"},
+        "providers": {"off_wins", "lower", "higher", "same_or_excluded", "scrub_wins", "neutral"},
         "call_sites": {"on_wins", "chain", "dispatch", "retry_profile", "neutral"},
         "retry": {"lower", "higher"},
     }

@@ -335,10 +335,10 @@ def test_a_scrubber_that_cannot_load_is_not_withheld(monkeypatch):
 
 def test_a_shape_left_next_to_a_placeholder_is_caught_on_a_later_pass():
     """Measured in a real backlog: once an address becomes a placeholder, the
-    tail beside it ("-@host.tld") reads as an address of its own."""
+    tail beside it ("-@host.example.com") reads as an address of its own."""
     from genesis.security.output_scanner import _LEAVING_LOCATIONS
 
-    text = "addr dana@mail.example.org-@relay.example9 end"
+    text = "addr dana@mail.example.org-@relay.example.com end"
     out, restore = es.scrub_for_egress([{"role": "user", "content": text}])
     sent = out[0]["content"]
     assert not dict(_LEAVING_LOCATIONS)["email"].search(sent)
@@ -594,4 +594,42 @@ def test_a_cached_failed_load_does_not_drop_known_values(monkeypatch, tmp_path):
     for _ in range(2):
         out, _ = es.scrub_for_egress([{"role": "user", "content": "say bluefinch orchard meadow example"}])
         assert "bluefinch" not in out[0]["content"]
+
+
+def test_a_match_ending_inside_a_placeholder_covers_all_of_it(_isolated):
+    """#6303 review (c5113634834): a fingerprint that ends inside a held address
+    takes the whole placeholder; nothing of a hold mark reaches the provider."""
+    (_isolated / "release-fingerprints.txt").write_text("ACME-HOST \\S{2}\n")
+    text = "ACME-HOST bob.x@corp.example.com now"
+    out, restore = es.scrub_for_egress([{"role": "user", "content": text}])
+    sent = out[0]["content"]
+    assert all(ord(c) < 0xF0000 for c in sent)
+    assert "ACME" not in sent and "bob.x" not in sent
+    assert restore(sent) == text
+
+
+def test_a_text_full_of_placeholder_marks_is_withheld_not_looped(monkeypatch):
+    """#6303 review (c5113634837): too few free marks refuses instead of looping."""
+    monkeypatch.setattr(es, "_SENTINEL_FIRST", 0xF0000)
+    monkeypatch.setattr(es, "_SENTINEL_LAST", 0xF0010)
+    crowded = "".join(chr(c) for c in range(0xF0000, 0xF000A))
+    with pytest.raises(es.ScrubFailed) as caught:
+        es._sentinels(crowded)
+    assert caught.value.withheld is True
+
+
+def test_many_placeholders_round_trip():
+    """#6303 audit 3: thousands of placeholders in one text still round-trip."""
+    rows = "\n".join(f"row {i}: user{i}@mail.example.com from 10.0.{i % 250}.{i % 200}" for i in range(2000))
+    out, restore = es.scrub_for_egress([{"role": "user", "content": rows}])
+    assert "user1@" not in out[0]["content"]
+    assert restore(out[0]["content"]) == rows
+
+
+def test_an_empty_fingerprint_match_holds_nothing(_isolated):
+    """#6303 audit 5: a pattern that can match nothing never re-holds a placeholder."""
+    (_isolated / "release-fingerprints.txt").write_text("x{0}\n")
+    out, restore = es.scrub_for_egress([{"role": "user", "content": "mail dana@mail.example.org"}])
+    assert restore.counts.get("EMAIL") == 1
+    assert "PRIVATE" not in out[0]["content"]
 

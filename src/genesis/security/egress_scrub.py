@@ -14,6 +14,7 @@ back in the answer. Nothing is decoded or stripped from what is sent.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import importlib.util
 import logging
@@ -382,10 +383,10 @@ def scrub_for_egress(messages: list[dict], *, salt: str | None = None) -> tuple[
         held_span = re.compile(f"{re.escape(opening)}([{re.escape(''.join(digits))}]+){re.escape(closing)}")
 
         def hold(cls: str):
-            def replace(match: re.Match[str]) -> str:
+            def replace(found: str) -> str:
                 # A wide pattern (a home path runs to the end of its line) can
                 # swallow placeholders held earlier: record the text as written.
-                value = held_span.sub(lambda m: originals.get(unhold(m), unhold(m)), match.group(0))
+                value = held_span.sub(lambda m: originals.get(unhold(m), unhold(m)), found)
                 if _UNSAFE_TO_RESTORE.search(value):
                     counts[cls] = counts.get(cls, 0) + 1
                     held.append(f"[{cls.lower()} withheld]")
@@ -404,13 +405,13 @@ def scrub_for_egress(messages: list[dict], *, salt: str | None = None) -> tuple[
             return replace
 
         # A replacement can leave a new shape behind: the tail of a value next
-        # to a placeholder reads as a value of its own ("<EMAIL_..>-@host.tld"
+        # to a placeholder reads as a value of its own ("<EMAIL_..>-@example.com"
         # was measured in a real backlog). Run again until a pass replaces
         # nothing, a few passes at most.
         for _ in range(_PASSES):
             before = len(held)
             for cls, pattern in patterns:
-                text = pattern.sub(hold(cls), text)
+                text = _sub_whole_spans(pattern, text, held_span, hold(cls))
             if len(held) == before:
                 break
         text = held_span.sub(unhold, text)
@@ -520,10 +521,46 @@ def log_altered(provider: str, restore: Restore) -> None:
         logger.info("egress scrub for %s: %d altered placeholders in the answer", provider, restore.altered)
 
 
+def _sub_whole_spans(pattern: re.Pattern[str], text: str, held_span: re.Pattern[str], repl) -> str:
+    """``pattern.sub(repl, text)``, except that a match starting or ending inside
+    a held placeholder is widened to the whole placeholder, so no later match can
+    cut one apart, and an empty match replaces nothing."""
+    spans = [(m.start(), m.end()) for m in held_span.finditer(text)]
+    starts = [a for a, _ in spans]
+
+    def inside(point: int) -> tuple[int, int] | None:
+        i = bisect.bisect_right(starts, point) - 1
+        return spans[i] if i >= 0 and spans[i][0] < point < spans[i][1] else None
+
+    out: list[str] = []
+    pos = 0
+    for match in pattern.finditer(text):
+        start, end = match.start(), match.end()
+        if start == end:
+            continue
+        if span := inside(start):
+            start = span[0]
+        if span := inside(end):
+            end = span[1]
+        # A match overlapping the previous replacement keeps its tail; ``pos``
+        # always sits on a span boundary here.
+        start = max(start, pos)
+        if start >= end:
+            continue
+        out.append(text[pos:start])
+        out.append(repl(text[start:end]))
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _sentinels(text: str) -> list[str]:
     """Twelve distinct private-use characters absent from ``text``: an opening
     mark, a closing mark and ten digits."""
     present = set(text)
+    taken = sum(1 for c in present if _SENTINEL_FIRST <= ord(c) <= _SENTINEL_LAST)
+    if _SENTINEL_LAST - _SENTINEL_FIRST + 1 - taken < 12:
+        raise ScrubFailed("text holds the placeholder marks", withheld=True)
     chosen: list[str] = []
     while len(chosen) < 12:
         char = chr(secrets.randbelow(_SENTINEL_LAST - _SENTINEL_FIRST + 1) + _SENTINEL_FIRST)

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from genesis.routing import config as routing_config
-from genesis.routing.config import load_config, load_config_from_string
+from genesis.routing.config import load_config_from_string
 from genesis.security import egress_scrub as es
 
 _SHIPPED = Path(__file__).resolve().parents[2] / "config" / "model_routing.yaml"
@@ -27,7 +27,7 @@ def _fresh_warnings():
 
 def test_shipped_values():
     """D18, per provider type; every free provider carries a value (D17)."""
-    cfg = load_config(_SHIPPED, check_api_keys=False)
+    cfg = load_config_from_string(_SHIPPED.read_text(encoding="utf-8"), check_api_keys=False)
     expected = {
         "groq": "no_train",
         "google": "trains",
@@ -136,4 +136,42 @@ async def test_the_alert_stands_when_the_scrub_module_will_not_load(monkeypatch)
     monkeypatch.setattr(builtins, "__import__", failing)
     alerts, ids = await health_errors._compute_alerts()
     assert "egress_scrub:failed" in ids
+
+
+@pytest.mark.parametrize("value", ["[trains]", "{policy: trains}", "7"])
+def test_a_non_string_value_reads_as_trains(value):
+    """#6303 review (c5113607358): a list, mapping or number never raises."""
+    entry = f"    type: groq\n    model: m\n    free: true\n    data_policy: {value}\n"
+    assert _one(entry).data_policy == "trains"
+
+
+@pytest.mark.parametrize(
+    ("base", "overlay", "ptype", "free", "kept"),
+    [
+        (None, "trains", "openrouter", False, "trains"),  # paid, marked trains: stays scrubbed
+        ("no_train", "trains", "openrouter", False, "trains"),
+        ("local", "no_train", "ollama", True, "no_train"),
+        ("local", ["trains"], "ollama", True, "trains"),
+        ("local", "no_train", "openrouter", False, None),  # local on a hosted type reads as trains
+        ("trains", "no_train", "groq", True, None),  # an overlay never loosens it
+        ("trains", "local", "groq", True, None),
+        ("no_train", None, "groq", True, "trains"),  # an explicit null on a free provider reads as trains
+        (None, "no_train", "groq", True, None),  # unset on a free provider already reads as trains
+    ],
+)
+def test_a_rejected_overlay_keeps_the_stricter_policy(base, overlay, ptype, free, kept):
+    """#6303 review (c5113607351) and its audit: the policy that scrubs more wins,
+    with both values read as the loader reads them."""
+    from genesis.routing.config import _stricter_data_policy
+
+    assert _stricter_data_policy(base, overlay, ptype, free) == kept
+
+
+def test_a_rejected_overlay_marking_a_paid_provider_trains_keeps_it_scrubbed():
+    """#6303 review (c5113607351), through the real fallback path."""
+    base = {"paid": {"type": "openrouter", "model": "m", "free": False}}
+    kept: list[str] = []
+    routing_config._restrict_providers(base, {"paid": {"data_policy": "trains"}}, kept)
+    assert base["paid"]["data_policy"] == "trains"
+    assert kept == ["provider paid data_policy trains"]
 

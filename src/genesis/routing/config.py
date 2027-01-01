@@ -841,7 +841,7 @@ _FALLBACK_RULES: dict[str, dict[str, _Rule]] = {
             "neutral", "how long a local model stays loaded: changes neither the call nor its cost"
         ),
         "data_policy": _Rule(
-            "neutral", "the base value is used, so a rejected overlay cannot turn the egress scrub off"
+            "scrub_wins", "the policy that scrubs more: an overlay may add the egress scrub, never remove it"
         ),
     },
     "call_sites": {
@@ -878,6 +878,7 @@ _RULE_KINDS = frozenset(
         "chain",
         "dispatch",
         "retry_profile",
+        "scrub_wins",
         "neutral",
     }
 )
@@ -1097,9 +1098,40 @@ def _restrict_providers(base_providers: dict, local_providers: dict, kept: list[
                 if effective != current and _is_enabled(base_entry.get("enabled", True)):
                     base_entry["enabled"] = False
                     kept.append(f"provider {name} disabled (the overlay changes its {key})")
+            elif rule.kind == "scrub_wins":
+                stricter = _stricter_data_policy(
+                    base_entry.get(key), value, base_entry.get("type"), base_entry.get("free") is True
+                )
+                if stricter is not None:
+                    base_entry[key] = stricter
+                    kept.append(f"provider {name} {key} {stricter}")
             else:  # pragma: no cover - the coverage test pins the kinds per section
                 msg = f"no provider handling for rule kind {rule.kind!r}"
                 raise AssertionError(msg)
+
+
+def _stricter_data_policy(current: object, wanted: object, ptype: object, is_free: bool) -> str | None:
+    """The overlay's data_policy when it makes the egress scrub cover more than
+    the base does, else None. Both values are read as ``_parse`` reads them (an
+    unknown value, or ``local`` on a hosted type, is trains; an unset one is
+    trains on a free provider), so an overlay never loosens the scrub."""
+
+    def read(value: object) -> str | None:
+        if value is None:
+            return "trains" if is_free else None
+        if not isinstance(value, str) or value not in _DATA_POLICIES:
+            return "trains"
+        return "trains" if value == "local" and ptype not in _LOCAL_PROVIDER_TYPES else value
+
+    def scrubbed(policy: str | None) -> bool:
+        return policy == "trains" or (is_free and policy not in (None, "local"))
+
+    cur, want = read(current), read(wanted)
+    if want == "trains" and cur != "trains":
+        return "trains"
+    if scrubbed(want) and not scrubbed(cur):
+        return want
+    return None
 
 
 def _restrict_call_sites(
@@ -1491,7 +1523,7 @@ def _data_policy(provider: str, value: object, ptype: object, is_free: bool) -> 
         if not is_free:
             return None
         reason = "free provider sets no data_policy"
-    elif value not in _DATA_POLICIES:
+    elif not isinstance(value, str) or value not in _DATA_POLICIES:
         reason = f"unknown data_policy {value!r}"
     elif value == "local" and ptype not in _LOCAL_PROVIDER_TYPES:
         reason = f"data_policy local on a {ptype} provider"
