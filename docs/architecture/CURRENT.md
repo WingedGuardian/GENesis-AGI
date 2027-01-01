@@ -6504,13 +6504,20 @@ logger or unrelated exceptions with copied text and no provenance.
   `merge-tree` against origin/main), a leftover `live` branch, edits and the host
   Guardian through deploy health's own collectors (no Guardian configured reads
   as none here). No network; the only writes are the unreachable objects
-  `merge-tree` stores, as deploy health's squash check does. 2-3 s, kept 30 s;
-  the update check retires it without waiting for a reading in progress. An
-  unreadable part is `None` with a reason; `verdicts()` gives each card row ok,
-  attention or unknown (ok only for what the reading established), and the page
-  renders only those. Detail goes to the internal bearer or `is_authenticated`
-  callers (the terminal's door); everyone else gets `summary()`'s counts-only
-  allow-list, which carries the verdicts.
+  `merge-tree` stores, as deploy health's squash check does. 2-3 s, kept 30 s
+  while a cheap fingerprint (HEAD, origin/main, genesis-server's InvocationID,
+  whether an update's state files exist) still matches (an unreadable fingerprint
+  leaves it to the 30 s TTL, and requests queued behind a reading share it); the update check retires
+  it without waiting for a reading in progress. Git reads are typed (a value;
+  absent by git's documented rc 1; or failed, with a reason), so a failed read is
+  never taken for "not there". An unreadable part is `None` with a reason;
+  `verdicts()` gives each card row ok, attention or unknown (ok only for what the
+  reading established), and `facts()` computes every count once as a known part
+  plus an unknown remainder, with the words the card and the overview show (a
+  bare number only when nothing is unknown, "?" when nothing is known, the
+  remainder named otherwise); the page renders only verdicts and facts. Detail
+  goes to the internal bearer or `is_authenticated` callers (the terminal's door);
+  everyone else gets `summary()`: the facts without their reasons, and the verdicts.
   **Total-cessation detection** (`observability/liveness.py`,
   and for outreach a deliberately channel-INDEPENDENT heartbeat in
   `outreach/heartbeat.py`): a subsystem that stops entirely emits nothing, so

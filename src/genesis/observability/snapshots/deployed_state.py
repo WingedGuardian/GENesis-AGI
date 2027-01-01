@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import importlib
 import logging
+import math
 import re
 import sys
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -51,11 +53,12 @@ _GUARDIAN_CONFIG = "guardian_remote.yaml"
 _STATUS_TIMEOUT_S = 20.0
 #: The reasons `deploy_code_only.sh status` withholds its bracket token for an
 #: ESTABLISHED difference (scripts/lib/deploy_status.sh, BRACKET_WHY). Its other
-#: reasons are inputs it could not read: those leave the step unknown.
+#: reasons are inputs it could not read: those leave the step unknown. Runtime
+#: edits are judged from the script's own `runtime-edits:` field instead, which
+#: tells "unreadable" apart from a list of edited files.
 _OUT_OF_STEP = (
     "HEAD's runtime files differ",
     "since the boot, HEAD has held other runtime files",
-    "uncommitted runtime edits",
 )
 #: Git plumbing, bounded like deploy health's (genesis.observability.git_health).
 _GIT_TIMEOUT_S = 10
@@ -71,14 +74,40 @@ def collect(repo: Path, genesis_home: Path) -> dict:
         return {"error": f"collector failed: {type(exc).__name__}"}
 
 
-def _git(repo: Path, *args: str) -> str | None:
+@dataclass(frozen=True)
+class GitRead:
+    """One git read, three ways: ``value`` (its output) when git answered;
+    ``absent`` when git said, by the exit code it documents for it, that the thing
+    is not there; otherwise ``failed`` says why. A failed read is unknown at every
+    call site, never folded into "not there"."""
+
+    value: str | None = None
+    failed: str | None = None
+
+    @property
+    def absent(self) -> bool:
+        return self.value is None and self.failed is None
+
+
+def _git(repo: Path, *args: str, absent_rc: tuple[int, ...] = ()) -> GitRead:
+    """``absent_rc``: the exit codes git documents as "not there" for this command
+    (1 for ``rev-parse -q --verify`` and ``symbolic-ref -q``). Any other non-zero
+    exit, the runner's -1 timeout and -2 exec failure included, is a failure."""
     rc, out, _ = _run_git(repo, *args, timeout=_GIT_TIMEOUT_S)
-    return out if rc == 0 else None
+    if rc == 0:
+        return GitRead(value=out)
+    if rc in absent_rc:
+        return GitRead()
+    what = {-1: f"timed out after {_GIT_TIMEOUT_S}s", -2: "could not run"}.get(rc, f"exited {rc}")
+    return GitRead(failed=f"git {args[0]} {what}")
 
 
-def _rev(repo: Path, ref: str) -> str | None:
-    out = _git(repo, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}")
-    return out.strip() if out and dh._FULL_SHA.match(out.strip()) else None
+def _rev(repo: Path, ref: str) -> GitRead:
+    got = _git(repo, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}", absent_rc=(1,))
+    if got.value is None:
+        return got
+    sha = got.value.strip()
+    return GitRead(value=sha) if dh._FULL_SHA.match(sha) else GitRead(failed="git rev-parse printed no commit id")
 
 
 def _collect(repo: Path, genesis_home: Path) -> dict:
@@ -101,6 +130,7 @@ def _collect(repo: Path, genesis_home: Path) -> dict:
         _not_on_main(repo, serving.get("commit"), labels, fallback, core.IDENTITY_EMAIL)
     )
     reading["verdict"] = verdicts(reading)
+    reading["facts"] = facts(reading)
     return reading
 
 
@@ -140,7 +170,7 @@ def _serving(repo: Path, core) -> dict:
             "reason": "deploy_code_only.sh status did not answer",
         }
     rc, out = got
-    commit, why = core.parse_serving(out, rc)
+    commit, serving_why = core.parse_serving(out, rc)
     fields = {}
     for line in out.splitlines():
         key, sep, value = line.partition(": ")
@@ -149,15 +179,19 @@ def _serving(repo: Path, core) -> dict:
     detail = [ln.strip() for ln in out.splitlines() if ln.startswith("  ") and ln.strip()]
     bracket = fields.get("bracket", "")
     why = bracket[len("unknown (") : -1] if bracket.startswith("unknown (") else ""
-    if commit is None:
+    edits = fields.get("runtime-edits")
+    if commit is None or edits == "unreadable":
         in_step = None
+    elif edits not in (None, "none"):
+        in_step = False  # edited files the server has not loaded from a commit
+        why = f"uncommitted runtime edits: {edits}"
     elif bracket.startswith("b1-"):
         in_step = True
     else:
         in_step = False if why.startswith(_OUT_OF_STEP) else None
     return {
         "commit": commit,
-        "reason": None if commit else why,
+        "reason": None if commit else (serving_why or why),
         "head": fields.get("head"),
         "server_state": fields.get("server-state"),
         "in_step": in_step,
@@ -171,7 +205,7 @@ def _serving(repo: Path, core) -> dict:
 
 def _counts(repo: Path, left: str, right: str) -> tuple[int | None, int | None]:
     """(behind, ahead) of ``right`` against ``left``."""
-    out = _git(repo, "rev-list", "--left-right", "--count", f"{left}...{right}")
+    out = _git(repo, "rev-list", "--left-right", "--count", f"{left}...{right}").value
     try:
         behind, ahead = (int(n) for n in (out or "").split())
     except ValueError:
@@ -195,12 +229,12 @@ def _origin_read_at(repo: Path) -> float | None:
     (MEASURED 2026-12-30), and FETCH_HEAD is per worktree, so either alone can
     read old."""
     times: list[float] = []
-    out = _git(repo, "log", "-g", "-1", "--date=unix", "--format=%gd", _BASE_REF)
+    out = _git(repo, "log", "-g", "-1", "--date=unix", "--format=%gd", _BASE_REF).value
     matched = re.search(r"@\{(\d+)\}", out or "")
     if matched:
         times.append(float(matched.group(1)))
-    git_dir = _git(repo, "rev-parse", "--absolute-git-dir")
-    url = _git(repo, "remote", "get-url", "origin")
+    git_dir = _git(repo, "rev-parse", "--absolute-git-dir").value
+    url = _git(repo, "remote", "get-url", "origin").value
     if git_dir and url:
         fetch_head = Path(git_dir.strip()) / "FETCH_HEAD"
         wanted = f"branch 'main' of {_bare_url(url)}"
@@ -214,13 +248,17 @@ def _origin_read_at(repo: Path) -> float | None:
 
 
 def _checkout(repo: Path, now: datetime) -> dict:
-    branch = _git(repo, "symbolic-ref", "-q", "--short", "HEAD")
-    head = _rev(repo, "HEAD")
-    origin = _rev(repo, _BASE_REF)
+    # rc 1: a detached HEAD, no branch. Any other failure: the branch is unknown.
+    branch = _git(repo, "symbolic-ref", "-q", "--short", "HEAD", absent_rc=(1,))
+    head = _rev(repo, "HEAD").value
+    origin = _rev(repo, _BASE_REF).value
     behind, ahead = _counts(repo, _BASE_REF, "HEAD") if origin else (None, None)
     read_at = _origin_read_at(repo)
     out: dict = {
-        "branch": branch.strip() if branch else None,
+        "branch": branch.value.strip() if branch.value else None,
+        "branch_reason": f"the checkout's branch is unreadable ({branch.failed})"
+        if branch.failed
+        else None,
         "head": head,
         "origin_main": origin,
         "behind": behind,
@@ -228,11 +266,19 @@ def _checkout(repo: Path, now: datetime) -> dict:
         "origin_read_at": (
             datetime.fromtimestamp(read_at, UTC).isoformat() if read_at is not None else None
         ),
-        "origin_read_age_s": round(now.timestamp() - read_at) if read_at is not None else None,
+        # The read time is a lower bound, so this age is an upper bound: round up.
+        "origin_read_age_s": math.ceil(now.timestamp() - read_at) if read_at is not None else None,
     }
-    if out["branch"] == "live" and origin and _rev(repo, _MAIN_REF):
-        behind_m, ahead_m = _counts(repo, _BASE_REF, _MAIN_REF)
-        out["main_vs_origin"] = {"behind": behind_m, "ahead": ahead_m}
+    unread = {"behind": None, "ahead": None}
+    if branch.failed:
+        out["main_vs_origin"] = unread  # on live or not is unknown
+    elif out["branch"] == "live" and origin:
+        main = _rev(repo, _MAIN_REF)
+        if main.failed:
+            out["main_vs_origin"] = unread
+        elif main.value:
+            behind_m, ahead_m = _counts(repo, _BASE_REF, _MAIN_REF)
+            out["main_vs_origin"] = {"behind": behind_m, "ahead": ahead_m}
     return out
 
 
@@ -254,18 +300,27 @@ def _content_in_main(repo: Path, head: str, origin_tree: str | None) -> bool | N
     return out.splitlines()[0].strip() == origin_tree if out.strip() else None
 
 
+def _usable(hold: dict) -> bool:
+    """A hold the engine attributed to one candidate at one pinned head. A rebuild
+    merge with no ``Candidate:`` line is reported as branch "?"."""
+    head = hold.get("head")
+    return hold["branch"] != "?" and isinstance(head, str) and bool(dh._FULL_SHA.match(head))
+
+
 def _live(repo: Path, engine: dict | None, checkout: dict) -> dict:
     tip = _rev(repo, _LIVE_REF)
     origin = checkout.get("origin_main")
     in_origin = None
-    if tip and origin:
+    if tip.value and origin:
         rc, _, _ = _run_git(
-            repo, "merge-base", "--is-ancestor", tip, origin, timeout=_GIT_TIMEOUT_S
+            repo, "merge-base", "--is-ancestor", tip.value, origin, timeout=_GIT_TIMEOUT_S
         )
         in_origin = {0: True, 1: False}.get(rc)
     out: dict = {
-        "branch_tip": tip,
-        "checked_out": checkout.get("branch") == "live",
+        "branch_tip": tip.value,
+        "branch_tip_reason": f"the live branch is unreadable ({tip.failed})" if tip.failed else None,
+        # None: the checkout's branch is unreadable, so whether it is live is too.
+        "checked_out": None if checkout.get("branch_reason") else checkout.get("branch") == "live",
         "branch_in_origin_main": in_origin,
     }
     if engine is None:
@@ -279,10 +334,21 @@ def _live(repo: Path, engine: dict | None, checkout: dict) -> dict:
     holds = engine["live"].get("holds")
     # None: the engine could not read what `live` holds; unknown, never "none".
     # A candidate is held only at its pinned head: re-pinned since the rebuild,
-    # live still holds the old one (deploy health compares the same pairs).
-    held = None if holds is None else {(h["branch"], h.get("head")) for h in holds}
+    # live still holds the old one (deploy health compares the same pairs). A
+    # hold with no usable head leaves its branch's candidate unknown; a hold with
+    # no branch ("?") could be any candidate, or one no longer listed.
+    held = set() if holds is None else {(h["branch"], h["head"]) for h in holds if _usable(h)}
+    unsure = set() if holds is None else {h["branch"] for h in holds if not _usable(h)}
+
+    def is_held(c: dict) -> bool | None:
+        if holds is None:
+            return None
+        if (c["branch"], c["head"]) in held:
+            return True
+        return None if "?" in unsure or c["branch"] in unsure else False
+
     listed_names = {c["branch"] for c in engine["listed"]}
-    origin_tree = _git(repo, "rev-parse", f"{_BASE_REF}^{{tree}}")
+    origin_tree = _git(repo, "rev-parse", f"{_BASE_REF}^{{tree}}").value
     origin_tree = origin_tree.strip() if origin_tree else None
     out["manifest"] = engine["manifest"]["state"]
     out["listed"] = [
@@ -290,13 +356,15 @@ def _live(repo: Path, engine: dict | None, checkout: dict) -> dict:
             "branch": c["branch"],
             "pr": c.get("pr"),
             "head": c["head"],
-            "held": None if held is None else (c["branch"], c["head"]) in held,
+            "held": is_held(c),
             "content_in_main": _content_in_main(repo, c["head"], origin_tree),
         }
         for c in engine["listed"]
     ]
     out["held_unlisted"] = (
-        None if held is None else sorted({branch for branch, _ in held} - listed_names)
+        None
+        if holds is None or "?" in unsure
+        else sorted({h["branch"] for h in holds} - listed_names)
     )
     out["reason"] = engine["live"].get("reason") or engine["manifest"].get("reason")
     return out
@@ -305,7 +373,7 @@ def _live(repo: Path, engine: dict | None, checkout: dict) -> dict:
 def _labels(repo: Path, engine: dict | None) -> tuple[dict[str, list[str]], str]:
     """commit id -> the candidates `live` holds that carry it ("<branch> (PR #n)"),
     and the label for a commit no candidate carries: "local commit" only when the
-    engine said what `live` holds."""
+    engine said what `live` holds and every hold's commits were listed."""
     if engine is None:
         return {}, "unlabelled (the engine did not answer)"
     holds = engine["live"].get("holds")
@@ -313,15 +381,22 @@ def _labels(repo: Path, engine: dict | None) -> tuple[dict[str, list[str]], str]
         return {}, "unlabelled (what live holds is unreadable)"
     prs = {c["branch"]: c.get("pr") for c in engine["listed"]}
     labels: dict[str, list[str]] = {}
+    unread: list[str] = []
     for hold in holds:
         branch, head = hold["branch"], hold.get("head")
-        if not head or not dh._FULL_SHA.match(str(head)):
+        out = None
+        if head and dh._FULL_SHA.match(str(head)):
+            out = _git(repo, "rev-list", f"{_BASE_REF}..{head}").value
+        if out is None:
+            unread.append(branch)
             continue
-        out = _git(repo, "rev-list", f"{_BASE_REF}..{head}")
         pr = prs.get(branch)
         label = f"{branch} (PR #{pr})" if pr else branch
-        for sha in (out or "").split():
+        for sha in out.split():
             labels.setdefault(sha, []).append(label)
+    if unread:
+        names = ", ".join(f"{b}'s" for b in sorted(set(unread)))
+        return labels, f"unlabelled ({names} commits unreadable)"
     return labels, "local commit"
 
 
@@ -329,7 +404,7 @@ def _labels(repo: Path, engine: dict | None) -> tuple[dict[str, list[str]], str]
 
 
 def _log(repo: Path, rng: str) -> list[tuple[str, str, str]] | None:
-    out = _git(repo, "log", f"--format=%H{_FIELD}%ce{_FIELD}%s", rng)
+    out = _git(repo, "log", f"--format=%H{_FIELD}%ce{_FIELD}%s", rng).value
     if out is None:
         return None
     rows = []
@@ -350,21 +425,26 @@ def _not_on_main(
     """Every commit the checkout holds or the server runs that origin/main does
     not, newest first, each marked on disk, running or both. Whole: the count is
     exact and the list is never cut."""
-    if not _rev(repo, _BASE_REF):
+    origin = _rev(repo, _BASE_REF)
+    if origin.failed:
+        return {"not_on_main": None, "not_on_main_reason": f"origin/main is unreadable ({origin.failed})"}
+    if origin.absent:
         return {"not_on_main": None, "not_on_main_reason": "origin/main does not resolve here"}
     disk = _log(repo, f"{_BASE_REF}..HEAD")
     if disk is None:
         return {"not_on_main": None, "not_on_main_reason": "git log origin/main..HEAD failed"}
     running: list[tuple[str, str, str]] = []
     running_reason = None
-    if serving:
-        if _rev(repo, serving):
-            read = _log(repo, f"{_BASE_REF}..{serving}")
-            if read is None:
-                running_reason = "git log origin/main..<serving commit> failed"
-            running = read or []
-        else:
-            running_reason = "the serving commit is not in this checkout"
+    found = _rev(repo, serving) if serving else None
+    if found is not None and found.value:
+        read = _log(repo, f"{_BASE_REF}..{serving}")
+        if read is None:
+            running_reason = "git log origin/main..<serving commit> failed"
+        running = read or []
+    elif found is not None and found.failed:
+        running_reason = f"whether this checkout has the serving commit is unreadable ({found.failed})"
+    elif found is not None:
+        running_reason = "the serving commit is not in this checkout"
     else:
         running_reason = "the serving commit is unknown"
     on_disk = {sha for sha, _, _ in disk}
@@ -389,6 +469,8 @@ def _not_on_main(
 def _host_guardian(repo: Path, genesis_home: Path, checkout: dict) -> dict:
     if not (genesis_home / _GUARDIAN_CONFIG).exists():
         return {"status": "not_installed"}
+    if checkout.get("branch_reason"):  # which base to compare up to is unknown
+        return {"status": "unknown", "reason": checkout["branch_reason"]}
     upto = dh._live_base(repo) if checkout.get("branch") == "live" else "HEAD"
     return dh.collect_host_gateway(repo, genesis_home / dh._HOST_STATE_FILE, upto=upto)
 
@@ -429,13 +511,17 @@ def verdicts(reading: dict) -> dict[str, str]:
         behind_v = OK
 
     listed, unlisted = live.get("listed"), live.get("held_unlisted")
-    leftover = live.get("branch_tip") is not None and not live.get("checked_out")
+    tip, checked = live.get("branch_tip"), live.get("checked_out")
+    leftover = tip is not None and checked is False
+    # A live ref that could not be read, or a branch that could not be: unknown.
+    leftover_unknown = bool(live.get("branch_tip_reason")) or (tip is not None and checked is None)
     if listed or unlisted or (leftover and live.get("branch_in_origin_main") is False):
         live_v = ATTENTION
     elif (
         listed is None
         or unlisted is None
         or live.get("manifest") not in _MANIFEST_READ
+        or leftover_unknown
         or (leftover and live.get("branch_in_origin_main") is None)
     ):
         live_v = UNKNOWN
@@ -456,45 +542,218 @@ def verdicts(reading: dict) -> dict[str, str]:
     }
 
 
-# --- what any caller may read ----------------------------------------------------------
+# --- what the card says: every count and its words, computed once ----------------------
 
 
-#: The summary is an ALLOW-LIST of counts, flags and times: commit subjects,
-#: branch names, file names and the status script's text never leave through it,
-#: and a key added to the reading later stays out until it is listed here.
-def summary(reading: dict) -> dict:
-    if "error" in reading:
-        return {"error": reading["error"], "detail_hidden": True}
+def _count(n: int | None, unknown: int | None, reason: str | None = None) -> dict:
+    """A count as its known part ``n`` (None: nothing is known) and its unknown
+    remainder: 0 when ``n`` is exact, a number when the remainder's size is known,
+    None when it is not."""
+    return {"n": n, "unknown": unknown, "reason": reason}
+
+
+def _say(fact: dict, unit: str, unread: str = "the rest unread") -> str:
+    """The one rule for showing a count: a bare number only when nothing is
+    unknown, "?" when nothing is known, otherwise the remainder is named."""
+    n, rest = fact["n"], fact["unknown"]
+    if n is None:
+        return f"? {unit}"
+    if rest == 0:
+        return f"{n} {unit}"
+    if rest is None:
+        return f"{n} {unit} read ({unread})" if n == 0 else f"≥{n} {unit} ({unread})"
+    return f"{n} {unit}, {rest} unknown"
+
+
+def _num(value: int | None) -> str:
+    return "?" if value is None else str(value)
+
+
+_DIRTY_UNREAD = ("unknown", "deploying", "not_deploy_root")
+_HOST_WORDS = {
+    "ok": "in step",
+    "drift": "behind (a full update installs it)",
+    "not_installed": "none on this install",
+    "no_data": "not read",
+    "unknown_commit": "commit unknown here",
+    "unknown": "not read",
+}
+
+
+def facts(reading: dict) -> dict:
+    """Every count and tri-state the card and the overview show, with the words
+    they show, computed once from the reading. The words are fixed text and
+    numbers; only ``reason`` carries the reading's own text (``summary`` drops it)."""
     serving = reading.get("serving") or {}
     checkout = reading.get("checkout") or {}
     live = reading.get("live") or {}
     dirty = reading.get("dirty") or {}
     host = reading.get("host_guardian") or {}
     rows = reading.get("not_on_main")
+
+    in_step, known = serving.get("in_step"), serving.get("commit") is not None
+    # Uncommitted runtime edits establish only that the checkout holds files no
+    # commit does; a server restarted since may be running them.
+    edited = in_step is False and (serving.get("not_in_step_because") or "").startswith(
+        "uncommitted runtime edits"
+    )
+    server = {
+        "in_step": in_step,
+        "commit_known": known,
+        "reason": serving.get("not_in_step_because") or serving.get("reason"),
+        "words": "the checkout has uncommitted runtime edits"
+        if edited
+        else {True: "runs what the checkout holds", False: "does not run what the checkout holds"}.get(
+            in_step, "step unknown" if known else "commit unknown"
+        ),
+    }
+    server_line = (
+        "Server: the checkout has uncommitted runtime edits"
+        if edited
+        else {True: "Server in step", False: "Server not in step with the checkout"}.get(
+            in_step, "Server step unknown" if known else "Server commit unknown"
+        )
+    )
+
+    running_reason = reading.get("running_reason")
+    if rows is None:
+        not_on_main, running_only = _count(None, None, reading.get("not_on_main_reason")), None
+    elif running_reason:  # the disk side is exact, the running side unread
+        not_on_main, running_only = _count(len(rows), None, f"running side unread: {running_reason}"), None
+    else:
+        not_on_main = _count(len(rows), 0)
+        running_only = sum(1 for r in rows if r.get("where") == "running")
+    not_on_main["running_only"] = running_only
+    not_on_main["words"] = _say(not_on_main, "commit(s)", "running side unread") + (
+        f", {running_only} only in the running server" if running_only else ""
+    )
+    if not_on_main["n"] == 0 and not_on_main["unknown"] is None:
+        nom_line = "0 commit(s) on disk not on origin/main (running side unread)"
+    elif not_on_main["n"] is not None and not_on_main["unknown"] is None:
+        nom_line = f"≥{not_on_main['n']} commit(s) not on origin/main (running side unread)"
+    else:
+        nom_line = f"{_say(not_on_main, 'commit(s)')} not on origin/main"
+
+    def scalar(value: int | None) -> dict:
+        return _count(value, 0 if value is not None else None)
+
+    behind, ahead = scalar(checkout.get("behind")), scalar(checkout.get("ahead"))
+    versus = checkout.get("main_vs_origin")
+    behind["main_vs_origin"] = (
+        None if versus is None else {"behind": versus.get("behind"), "ahead": versus.get("ahead")}
+    )
+    behind["words"] = _say(behind, "commit(s)") + (
+        ""
+        if versus is None
+        else f" · local main: {_num(versus.get('ahead'))} ahead, {_num(versus.get('behind'))} behind"
+    )
+
+    listed_rows = live.get("listed")
+    if listed_rows is None:
+        listed, held = _count(None, None, live.get("reason")), _count(None, None, live.get("reason"))
+    else:
+        states = [c.get("held") for c in listed_rows]
+        known_states = [s for s in states if s is not None]
+        listed = _count(len(listed_rows), 0)
+        held = _count(
+            sum(known_states) if known_states or not listed_rows else None,
+            states.count(None),
+            live.get("reason") if None in states else None,
+        )
+    unlisted_names = live.get("held_unlisted")
+    held_unlisted = _count(
+        None if unlisted_names is None else len(unlisted_names),
+        None if unlisted_names is None else 0,
+    )
+    parts = [_say(listed, "listed"), _say(held, "on live")]
+    if listed_rows is not None and unlisted_names is None:
+        parts.append("? held but no longer listed")
+    elif unlisted_names:
+        parts.append(f"{len(unlisted_names)} held but no longer listed")
+    tip, checked = live.get("branch_tip"), live.get("checked_out")
+    note, exists = None, tip is not None
+    if live.get("branch_tip_reason"):
+        note, exists = "whether a live branch exists is unknown", None
+    elif tip is not None and checked is None:
+        note = "a live branch exists; whether it is checked out is unknown"
+    elif tip is not None and checked is False:
+        note = "a live branch exists but is not checked out" + {
+            True: " (already in origin/main)",
+            None: " (whether origin/main has it is unknown)",
+        }.get(live.get("branch_in_origin_main"), "")
+    live_fact = {
+        "branch_exists": exists,
+        "checked_out": checked,
+        "reason": live.get("branch_tip_reason") or live.get("reason"),
+        "words": ", ".join(parts) + (f" · {note}" if note else ""),
+    }
+
+    status = dirty.get("status")
+    if status == "clean":
+        edits, edits_line = _count(0, 0), None
+        edits["words"] = "none"
+    elif status == "dirty" and isinstance(dirty.get("count"), int):
+        edits = _count(dirty["count"], 0)
+        edits["words"] = f"{dirty['count']} tracked file(s)"
+        edits_line = f"{dirty['count']} edited file(s)"
+    else:  # deploy health's count is exact only for clean and dirty
+        word = status if status in _DIRTY_UNREAD else "unread"
+        edits, edits_line = _count(None, None, dirty.get("reason") or word), "edits ?"
+        edits["words"] = f"? tracked file(s) ({word})"
+    edits["status"] = status if status in ("clean", "dirty", *_DIRTY_UNREAD) else None
+
+    age = checkout.get("origin_read_age_s")
+    origin_read = {
+        "at_least_as_recent_as": checkout.get("origin_read_at"),
+        "age_s_at_most": age,
+        "words": "origin/main read time unknown"
+        if age is None
+        else f"origin/main read no earlier than {math.ceil(age / 60)} min ago",
+    }
+
+    host_status = host.get("status")
+    line = [server_line, nom_line, _say(behind, "behind")]
+    if edits_line:
+        line.append(edits_line)
+    line.append(origin_read["words"])
+    return {
+        "server": server,
+        "not_on_main": not_on_main,
+        "behind": behind,
+        "ahead": ahead,
+        "checkout": {"on_live": None if checkout.get("branch_reason") else checkout.get("branch") == "live"},
+        "listed": listed,
+        "held": held,
+        "held_unlisted": held_unlisted,
+        "live": live_fact,
+        "dirty": edits,
+        "host_guardian": {
+            "status": host_status if host_status in _HOST_WORDS else None,
+            "reason": host.get("reason"),
+            "words": _HOST_WORDS.get(host_status, "?"),
+        },
+        "origin_read": origin_read,
+        "line": " · ".join(line),
+    }
+
+
+# --- what any caller may read ----------------------------------------------------------
+
+
+#: The summary is the facts block and the verdicts, nothing else: every word in
+#: it is fixed text or a number, and ``reason`` (the reading's own text) is
+#: dropped, so commit subjects, branch names, file names and the status script's
+#: text never leave through it; a key added to the reading later stays out.
+def summary(reading: dict) -> dict:
+    if "error" in reading:
+        return {"error": reading["error"], "detail_hidden": True}
+    counts = {
+        key: {**value, "reason": None} if isinstance(value, dict) and "reason" in value else value
+        for key, value in facts(reading).items()
+    }
     return {
         "read_at": reading.get("read_at"),
-        "serving": {"known": serving.get("commit") is not None, "in_step": serving.get("in_step")},
-        "checkout": {
-            "on_live": checkout.get("branch") == "live",
-            "behind": checkout.get("behind"),
-            "ahead": checkout.get("ahead"),
-            "origin_read_at": checkout.get("origin_read_at"),
-            "origin_read_age_s": checkout.get("origin_read_age_s"),
-        },
-        "not_on_main": None if rows is None else len(rows),
-        "running_not_on_disk": None
-        if rows is None or reading.get("running_reason")
-        else sum(1 for r in rows if r.get("where") == "running"),
-        "live": {
-            "listed": None if live.get("listed") is None else len(live["listed"]),
-            "held": None
-            if live.get("listed") is None
-            else sum(1 for c in live["listed"] if c.get("held")),
-            "branch_exists": live.get("branch_tip") is not None,
-            "checked_out": live.get("checked_out"),
-        },
-        "dirty": {"status": dirty.get("status"), "count": dirty.get("count")},
-        "host_guardian": {"status": host.get("status")},
+        "facts": counts,
         # Fixed words per row (ok / attention / unknown), never free text.
         "verdict": verdicts(reading),
         "detail_hidden": True,

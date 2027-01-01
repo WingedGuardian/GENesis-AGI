@@ -56,6 +56,8 @@ def client(tmp_path, monkeypatch):
         return dict(READING)
 
     monkeypatch.setattr(ds, "collect", collect)
+    # What the kept reading describes does not move unless a test says so.
+    monkeypatch.setattr(route, "_fingerprint", lambda: ("unchanged",), raising=False)
     route.invalidate()
     app = Flask(__name__)
     app.secret_key = "test-secret-key"  # pragma: allowlist secret
@@ -79,7 +81,7 @@ def test_with_a_password_and_no_session_only_counts_are_served(client, monkeypat
     monkeypatch.setenv("DASHBOARD_PASSWORD", "pw")
     body = client.get("/api/genesis/deployed-state").get_json()
     assert body["detail_hidden"] is True
-    assert body["not_on_main"] == 1 and body["checkout"]["behind"] == 2
+    assert body["facts"]["not_on_main"]["n"] == 1 and body["facts"]["behind"]["n"] == 2
     text = str(body)
     for private in (
         "private subject",
@@ -223,3 +225,166 @@ def test_the_page_drops_a_reading_it_could_not_refresh():
     assert fetch.count("this.deployedState = ") >= 2 and "error:" in fetch
     green = js[js.index("deployedAllGreen()") :][:400]
     assert '=== "ok"' in green
+
+
+# --- round 2: the counts-only summary carries each count with its unknown part ------
+
+
+def _summary_of(**changes) -> dict:
+    return ds.summary({**READING, **changes})["facts"]
+
+
+def test_m3_the_summary_never_sums_an_unread_held_set_to_zero():
+    facts = _summary_of(
+        live={
+            "branch_tip": None,
+            "checked_out": False,
+            "listed": [{"branch": "feat/x", "held": None}, {"branch": "feat/y", "held": None}],
+            "held_unlisted": None,
+        }
+    )
+    assert (facts["held"]["n"], facts["held"]["unknown"]) == (None, 2)
+    assert facts["live"]["words"] == "2 listed, ? on live, ? held but no longer listed"
+
+
+def test_m5_the_summary_carries_no_count_for_an_unread_tree():
+    facts = _summary_of(dirty={"status": "unknown", "count": 0, "paths": [], "reason": "private why"})
+    assert (facts["dirty"]["n"], facts["dirty"]["unknown"]) == (None, None)
+    assert facts["dirty"]["words"] == "? tracked file(s) (unknown)"
+    assert facts["dirty"]["reason"] is None  # reasons stay with the detail
+    assert " · edits ? · " in facts["line"]
+
+
+def test_m7_the_summary_marks_a_disk_only_count_as_a_lower_bound():
+    facts = _summary_of(running_reason="the serving commit is unknown")
+    nom = facts["not_on_main"]
+    assert (nom["n"], nom["unknown"], nom["reason"]) == (1, None, None)
+    assert nom["words"] == "≥1 commit(s) (running side unread)"
+    assert "≥1 commit(s) not on origin/main (running side unread)" in facts["line"]
+
+
+def test_the_summary_is_facts_and_verdicts_only():
+    body = ds.summary(READING)
+    assert set(body) == {"read_at", "facts", "verdict", "detail_hidden"}
+    for fact in body["facts"].values():
+        if isinstance(fact, dict):
+            assert fact.get("reason") is None
+
+
+def test_m15_a_kept_reading_is_recomputed_when_what_it_describes_moved(client, monkeypatch):
+    """HEAD, origin/main, the server's invocation or an update's state changed
+    since the reading: it is read again, whatever the TTL says. A fingerprint that
+    cannot be read leaves the kept reading to the TTL alone."""
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+    prints = iter([("a",), ("a",), ("b",), ("b",), None, None])
+    monkeypatch.setattr(route, "_fingerprint", lambda: next(prints))
+    for _ in range(6):
+        client.get("/api/genesis/deployed-state")
+    assert len(client.calls) == 2
+    monkeypatch.setattr(route, "_CACHE_TTL_S", 0.0)
+    monkeypatch.setattr(route, "_fingerprint", lambda: None)
+    client.get("/api/genesis/deployed-state")
+    assert len(client.calls) == 3  # past the TTL, an unreadable fingerprint keeps nothing
+
+
+def test_queued_requests_share_one_reading_when_the_fingerprint_cannot_be_read(client, monkeypatch):
+    """A wedged git or systemd is when a reading is slowest: requests queued behind
+    one reading take it, instead of each running its own under the lock."""
+    import threading
+    import time as _time
+
+    monkeypatch.setattr(route, "_fingerprint", lambda: None)
+    started = threading.Event()
+
+    def slow(repo, home):
+        client.calls.append(1)
+        started.set()
+        _time.sleep(0.3)
+        return dict(READING)
+
+    monkeypatch.setattr(ds, "collect", slow)
+    first = threading.Thread(target=route._reading)
+    first.start()
+    assert started.wait(5)
+    queued = [threading.Thread(target=route._reading) for _ in range(4)]
+    for t in queued:
+        t.start()
+    for t in [first, *queued]:
+        t.join(10)
+    assert len(client.calls) == 1
+
+
+def test_no_name_in_a_reason_or_a_field_reaches_the_summary():
+    """The summary carries facts and fixed words only: a name from any reason,
+    branch, subject or path in the reading never reaches a counts-only caller."""
+    import json
+
+    mark = "zqprivatemark"
+    reading = json.loads(json.dumps(READING))
+    reading["serving"].update({"reason": f"{mark} serving", "not_in_step_because": f"{mark} step"})
+    reading["checkout"].update({"branch": f"{mark}-branch", "reason": f"{mark} checkout"})
+    reading["live"].update(
+        {"reason": f"{mark} live", "branch_tip_reason": f"{mark} tip", "held_unlisted": [f"{mark}-held"]}
+    )
+    reading["live"]["listed"][0]["branch"] = f"{mark}-candidate"
+    reading["dirty"].update({"reason": f"{mark} dirty", "paths": [f"{mark}/file.py"]})
+    reading["host_guardian"].update({"reason": f"{mark} host"})
+    reading["not_on_main"][0].update({"subject": f"{mark} subject", "sources": [f"{mark}-source"]})
+    reading.update({"not_on_main_reason": f"{mark} nom", "running_reason": f"{mark} running"})
+    assert mark not in json.dumps(ds.summary(reading))
+
+
+def test_the_fingerprint_moves_with_head_origin_the_server_and_an_update(tmp_path, monkeypatch):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org", *args],
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q", "-b", "main")
+    git("commit", "-q", "--allow-empty", "-m", "one")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    monkeypatch.setattr("genesis.env.repo_root", lambda: repo)
+    monkeypatch.setattr("genesis.env.genesis_home", lambda: home)
+    invocation = {"id": "inv-1"}
+    monkeypatch.setattr(route, "_server_invocation", lambda: invocation["id"])
+    first = route._fingerprint()
+    assert first is not None and first == route._fingerprint()
+    git("commit", "-q", "--allow-empty", "-m", "two")
+    second = route._fingerprint()
+    assert second != first
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    third = route._fingerprint()
+    assert third != second
+    invocation["id"] = "inv-2"
+    fourth = route._fingerprint()
+    assert fourth != third
+    (home / "update_state.json").write_text("{}")
+    assert route._fingerprint() != fourth
+
+
+def test_the_card_js_and_template_read_counts_from_the_facts_block():
+    """Every count is computed once, in Python: the page formats the facts block
+    and derives no count from the raw reading."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "src" / "genesis" / "dashboard"
+    js = (root / "webui" / "js" / "dashboard.js").read_text()
+    card_js = js[js.index("deployedFacts() {") : js.index("deployedAllGreen()")]
+    assert ".filter(" not in card_js and ".length" not in card_js
+    assert "d.facts" in card_js
+    line = js[js.index("deployedLine() {") : js.index("deployedAllGreen()")]
+    assert "f.line" in line
+    card = (root / "templates" / "partials" / "tabs" / "backup.html").read_text()
+    block = card[card.index("What this machine runs") : card.index("<!-- Updating overlay -->")]
+    assert "?? '?'" not in block and "running_reason" not in block
+    for key in ("server", "not_on_main", "behind", "live", "dirty", "host_guardian", "origin_read"):
+        assert f"s.deployedWords('{key}')" in block, key

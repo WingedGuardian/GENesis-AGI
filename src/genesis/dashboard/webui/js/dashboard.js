@@ -2508,29 +2508,25 @@
             this.deployedState = { error: "the server could not be reached" };
           }
         },
-        // The same facts from the full reading or the counts-only summary.
+        // The server's facts block, the same in the full reading and the
+        // counts-only summary: every count and its words are computed there once,
+        // and the page only shows them.
         deployedFacts() {
           const d = this.deployedState;
-          if (!d || d.error) return null;
-          const rows = d.not_on_main;
-          const listed = d.live ? d.live.listed : null;
-          const count = (v) => (Array.isArray(v) ? v.length : v);
-          return {
-            serving: d.serving || {},
-            inStep: d.serving ? d.serving.in_step : null,
-            notOnMain: count(rows),
-            runningOnly: Array.isArray(rows) ? rows.filter((r) => r.where === "running").length : d.running_not_on_disk,
-            behind: d.checkout ? d.checkout.behind : null,
-            ahead: d.checkout ? d.checkout.ahead : null,
-            readAgeMin: d.checkout && d.checkout.origin_read_age_s != null ? Math.round(d.checkout.origin_read_age_s / 60) : null,
-            listed: count(listed),
-            held: Array.isArray(listed) ? listed.filter((c) => c.held).length : (d.live ? d.live.held : null),
-            dirty: d.dirty ? d.dirty.count : null,
-            dirtyStatus: d.dirty ? d.dirty.status : null,
-            host: d.host_guardian ? d.host_guardian.status : null,
-            verdict: d.verdict || {},
-            hidden: !!d.detail_hidden,
-          };
+          if (!d || d.error || !d.facts) return null;
+          return { ...d.facts, verdict: d.verdict || {}, hidden: !!d.detail_hidden };
+        },
+        // The one formatter: a row's words as the server wrote them, "?" without them.
+        deployedWords(key) {
+          const f = this.deployedFacts();
+          const fact = f ? f[key] : null;
+          return fact && fact.words != null ? fact.words : "?";
+        },
+        // Why a row is unknown (full reading only; the summary carries no reasons).
+        deployedReason(key) {
+          const f = this.deployedFacts();
+          const fact = f ? f[key] : null;
+          return (fact && fact.reason) || "";
         },
         // A row's mark from the server's verdict (ok / attention / unknown): the
         // page decides no green itself.
@@ -2545,14 +2541,7 @@
         deployedLine() {
           const f = this.deployedFacts();
           if (!f) return this.deployedState && this.deployedState.error ? "Deployed state: could not be read" : null;
-          const parts = [
-            f.inStep === true ? "Server in step" : f.inStep === false ? "Server not in step with the checkout" : "Server commit unknown",
-            `${f.notOnMain ?? "?"} commit(s) not on origin/main`,
-            `${f.behind ?? "?"} behind`,
-          ];
-          if (f.dirty) parts.push(`${f.dirty} edited file(s)`);
-          parts.push(f.readAgeMin != null ? `origin read ≥${f.readAgeMin} min ago` : "origin read time unknown");
-          return parts.join(" · ");
+          return f.line || null;
         },
         deployedAllGreen() {
           const f = this.deployedFacts();

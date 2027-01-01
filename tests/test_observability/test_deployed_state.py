@@ -71,6 +71,7 @@ def world(repo, monkeypatch, tmp_path):
         "status_rc": 0,
         "status_answers": True,
         "detail": [],
+        "runtime_edits": "none",
     }
 
     def probe(argv, timeout):
@@ -81,8 +82,10 @@ def world(repo, monkeypatch, tmp_path):
             f"serving: {state['serving'] or 'unknown (no unit in this test)'}",
             "server-state: active inactive",
             f"head: {head}",
-            f"bracket: {state['bracket']}",
+            f"runtime-edits: {state['runtime_edits']}",
         ]
+        if state["bracket"] is not None:
+            lines.append(f"bracket: {state['bracket']}")
         lines += [f"  {d}" for d in state["detail"]]
         return state["status_rc"], "\n".join(lines) + "\n"
 
@@ -144,27 +147,31 @@ def test_a_status_script_that_does_not_answer_is_unknown_never_in_step(repo, wor
     r = _read(repo, world)
     assert (r["serving"]["commit"], r["serving"]["in_step"]) == (None, None)
     assert r["serving"]["reason"]
-    assert ds.summary(r)["serving"] == {"known": False, "in_step": None}
+    server = ds.summary(r)["facts"]["server"]
+    assert (server["commit_known"], server["in_step"], server["words"]) == (False, None, "commit unknown")
     assert r["verdict"]["server"] == "unknown"
 
 
 @pytest.mark.parametrize(
-    ("why", "in_step"),
+    ("why", "in_step", "edits"),
     [
-        ("HEAD's runtime files differ from the ones the server booted from (restart first)", False),
-        ("since the boot, HEAD has held other runtime files (at abc), which the server imports lazily and may run (restart first)", False),
-        ("uncommitted runtime edits: src/x.py", False),
-        ("the server's MainPID is unreadable", None),
-        ("the server's invocation id is unreadable", None),
-        ("the ignored runtime overrides are unreadable", None),
-        ("the scripts the server runs cannot be read at HEAD", None),
-        ("cannot compare the runtime files HEAD has held since the boot with the boot commit's", None),
+        ("HEAD's runtime files differ from the ones the server booted from (restart first)", False, "none"),
+        ("since the boot, HEAD has held other runtime files (at abc), which the server imports lazily and may run (restart first)", False, "none"),
+        ("uncommitted runtime edits: 1 paths: src/x.py", False, "1 paths: src/x.py"),
+        ("uncommitted runtime edits: unreadable", None, "unreadable"),
+        ("the server's MainPID is unreadable", None, "none"),
+        ("the server's invocation id is unreadable", None, "none"),
+        ("the ignored runtime overrides are unreadable", None, "none"),
+        ("the scripts the server runs cannot be read at HEAD", None, "none"),
+        ("cannot compare the runtime files HEAD has held since the boot with the boot commit's", None, "none"),
     ],
 )
-def test_only_an_established_difference_reads_out_of_step(repo, world, why, in_step):
+def test_only_an_established_difference_reads_out_of_step(repo, world, why, in_step, edits):
     """deploy_status.sh withholds its token for a difference AND for an input it
-    could not read; only the first says the server does not run the checkout."""
+    could not read; only the first says the server does not run the checkout.
+    Edits are judged from the script's runtime-edits field, not the bracket's prose."""
     world["serving"] = _g(repo, "rev-parse", "HEAD")
+    world["runtime_edits"] = edits
     world["bracket"] = f"unknown ({why})"
     world["engine"] = _engine()
     r = _read(repo, world)
@@ -215,7 +222,7 @@ def test_a_commit_only_the_running_server_has_is_listed_as_running(repo, world):
     world["serving"] = gone
     r = _read(repo, world)
     assert [(c["sha"], c["where"]) for c in r["not_on_main"]] == [(gone, "running")]
-    assert ds.summary(r)["running_not_on_disk"] == 1
+    assert ds.summary(r)["facts"]["not_on_main"]["running_only"] == 1
 
 
 def test_live_commits_carry_their_candidate_and_pr_and_the_rebuild_merge_its_own_label(repo, world):
@@ -312,14 +319,14 @@ def test_no_origin_main_is_said_never_an_empty_list(repo, world):
     _g(repo, "update-ref", "-d", "refs/remotes/origin/main")
     r = _read(repo, world)
     assert r["not_on_main"] is None and r["not_on_main_reason"]
-    assert ds.summary(r)["not_on_main"] is None
+    assert ds.summary(r)["facts"]["not_on_main"]["n"] is None
 
 
 def test_an_engine_that_does_not_answer_is_said_never_zero_candidates(repo, world):
     world["engine"] = None
     r = _read(repo, world)
     assert r["live"]["listed"] is None and r["live"]["reason"]
-    assert ds.summary(r)["live"]["listed"] is None
+    assert ds.summary(r)["facts"]["listed"]["n"] is None
 
 
 def test_behind_counts_commits_origin_main_has_that_the_checkout_lacks(repo, world):
@@ -419,7 +426,7 @@ def test_a_running_side_that_cannot_be_read_is_unknown_never_none(repo, world, m
     r = _read(repo, world)
     assert r["running_reason"]
     assert r["verdict"]["not_on_main"] == "unknown"
-    assert ds.summary(r)["running_not_on_disk"] is None
+    assert ds.summary(r)["facts"]["not_on_main"]["running_only"] is None
 
 
 def test_a_serving_commit_not_in_this_clone_is_unknown_never_ok(repo, world):
@@ -496,7 +503,7 @@ def test_the_summary_carries_no_names_subjects_or_paths(repo, world):
         world["serving"],
     ):
         assert leak not in text, leak
-    assert ds.summary(r)["not_on_main"] == 1 and ds.summary(r)["detail_hidden"] is True
+    assert ds.summary(r)["facts"]["not_on_main"]["n"] == 1 and ds.summary(r)["detail_hidden"] is True
 
 
 def test_a_collector_failure_is_an_error_never_a_green_reading(repo, world, monkeypatch):
@@ -504,3 +511,295 @@ def test_a_collector_failure_is_an_error_never_a_green_reading(repo, world, monk
     r = _read(repo, world)
     assert r == {"error": "collector failed: ZeroDivisionError"}
     assert ds.summary(r) == {"error": "collector failed: ZeroDivisionError", "detail_hidden": True}
+
+
+# --- round 2: an unknown input is never shown as a known value ----------------------
+#
+# One test per member of the class "a card row stating more than its reading
+# established" (M1-M15, L1). Each feeds the unknown input and asserts both the
+# verdict and the words the card shows, which come from the reading's facts block.
+
+
+def _fail_git(monkeypatch, match, rc=-1):
+    """git fails (rc -1 timeout, -2 exec failure, 128 error) for the calls ``match`` picks."""
+    real = ds._run_git
+
+    def run(repo_, *args, timeout):
+        if match(args):
+            return rc, "", "timeout" if rc == -1 else "failed"
+        return real(repo_, *args, timeout=timeout)
+
+    monkeypatch.setattr(ds, "_run_git", run)
+
+
+@pytest.mark.parametrize(
+    ("rc", "absent_rc", "kind"),
+    [
+        (0, (1,), "value"),
+        (1, (1,), "absent"),
+        (1, (), "failed"),
+        (128, (1,), "failed"),
+        (-1, (1,), "failed"),
+        (-2, (1,), "failed"),
+    ],
+)
+def test_a_git_read_tells_a_value_absence_and_failure_apart(repo, monkeypatch, rc, absent_rc, kind):
+    """rc 1 is "not there" only where git documents it (rev-parse -q --verify,
+    symbolic-ref -q); any other rc, including the runner's -1 timeout and -2 exec
+    failure, is a failed read with a reason."""
+    monkeypatch.setattr(ds, "_run_git", lambda repo_, *a, timeout: (rc, "out\n" if rc == 0 else "", "err"))
+    got = ds._git(repo, "rev-parse", "-q", "--verify", "x", absent_rc=absent_rc)
+    assert (got.value is not None, got.absent, bool(got.failed)) == {
+        "value": (True, False, False),
+        "absent": (False, True, False),
+        "failed": (False, False, True),
+    }[kind]
+
+
+def test_m1_unreadable_runtime_edits_leave_the_step_unknown(repo, world):
+    world["serving"] = _g(repo, "rev-parse", "HEAD")
+    world["runtime_edits"] = "unreadable"
+    world["bracket"] = "unknown (uncommitted runtime edits: unreadable)"
+    world["engine"] = _engine()
+    r = _read(repo, world)
+    assert r["serving"]["in_step"] is None
+    assert r["verdict"]["server"] == "unknown"
+    assert r["facts"]["server"]["words"] == "step unknown"  # the commit is known
+    assert r["facts"]["line"].startswith("Server step unknown · ")
+
+
+def test_a_serving_reason_survives_a_missing_bracket_line(repo, world):
+    world["bracket"] = None
+    r = _read(repo, world)
+    assert r["serving"]["reason"] == "unknown (no unit in this test)"
+    assert r["facts"]["server"]["words"] == "commit unknown"
+
+
+def test_m2_an_unread_held_set_is_never_zero_on_live(repo, world):
+    world["engine"] = _engine(
+        listed=[
+            {"branch": "feat/a", "head": "a" * 40, "in_checkout": False, "pr": 1},
+            {"branch": "feat/b", "head": "b" * 40, "in_checkout": False, "pr": 2},
+        ]
+    )
+    world["engine"]["live"]["holds"] = None
+    r = _read(repo, world)
+    assert r["verdict"]["live"] == "attention"
+    held = r["facts"]["held"]
+    assert (held["n"], held["unknown"]) == (None, 2)
+    assert r["facts"]["live"]["words"] == "2 listed, ? on live, ? held but no longer listed"
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [("unknown", "timed out after 5s"), ("deploying", None), ("not_deploy_root", None)],
+)
+def test_m4_m6_an_unread_edit_check_shows_no_file_count(repo, world, monkeypatch, status, reason):
+    """deploy health reports count 0 for every state it did not read."""
+    got = {"status": status, "count": 0, "paths": []}
+    if reason:
+        got["reason"] = reason
+    monkeypatch.setattr(dh, "collect_main_checkout_dirty", lambda repo_: got)
+    world["engine"] = _engine()
+    r = _read(repo, world)
+    assert r["verdict"]["dirty"] == "unknown"
+    dirty = r["facts"]["dirty"]
+    assert (dirty["n"], dirty["unknown"]) == (None, None)
+    assert dirty["words"] == f"? tracked file(s) ({status})"
+    assert dirty["reason"] == (reason or status)
+    # M6: the overview line names the unread check instead of dropping it.
+    assert " · edits ? · " in r["facts"]["line"]
+
+
+def test_a_clean_tree_is_none_and_a_dirty_one_is_counted(repo, world, monkeypatch):
+    world["engine"] = _engine()
+    r = _read(repo, world)
+    assert r["facts"]["dirty"]["words"] == "none" and "edit" not in r["facts"]["line"]
+    monkeypatch.setattr(
+        dh, "collect_main_checkout_dirty", lambda repo_: {"status": "dirty", "count": 3, "paths": []}
+    )
+    r = _read(repo, world)
+    assert r["facts"]["dirty"]["words"] == "3 tracked file(s)"
+    assert " · 3 edited file(s) · " in r["facts"]["line"]
+
+
+def test_m8_a_running_side_unread_is_a_lower_bound_in_the_card_and_the_line(repo, world, monkeypatch):
+    world["serving"] = _g(repo, "rev-parse", "HEAD")
+    world["engine"] = _engine()
+    _commit(repo, "c.txt", "on disk only")
+    real = ds._log
+
+    def failing(repo_, rng):
+        return None if rng.endswith(world["serving"]) else real(repo_, rng)
+
+    monkeypatch.setattr(ds, "_log", failing)
+    r = _read(repo, world)
+    assert r["verdict"]["not_on_main"] == "attention"
+    fact = r["facts"]["not_on_main"]
+    assert (fact["n"], fact["unknown"]) == (1, None)
+    assert fact["words"] == "≥1 commit(s) (running side unread)"
+    assert "≥1 commit(s) not on origin/main (running side unread)" in r["facts"]["line"]
+
+
+def test_m9_a_hold_whose_commits_cannot_be_listed_never_labels_a_local_commit(repo, world, monkeypatch):
+    world["engine"] = _engine(holds=[{"branch": "feat/a", "head": "a" * 40}])
+    sha = _commit(repo, "c.txt", "something on disk")
+    _fail_git(monkeypatch, lambda args: args[0] == "rev-list" and args[-1].endswith("a" * 40))
+    r = _read(repo, world)
+    assert [c["sources"] for c in r["not_on_main"] if c["sha"] == sha] == [
+        ["unlabelled (feat/a's commits unreadable)"]
+    ]
+
+
+def test_m9_a_hold_with_no_usable_head_never_labels_a_local_commit(repo, world):
+    world["engine"] = _engine(holds=[{"branch": "feat/a"}])
+    sha = _commit(repo, "c.txt", "something on disk")
+    r = _read(repo, world)
+    assert [c["sources"] for c in r["not_on_main"] if c["sha"] == sha] == [
+        ["unlabelled (feat/a's commits unreadable)"]
+    ]
+
+
+@pytest.mark.parametrize("rc", [-1, -2, 128])
+def test_m10_a_live_ref_that_cannot_be_read_is_not_no_live_branch(repo, world, monkeypatch, rc):
+    world["engine"] = _engine()
+    _fail_git(monkeypatch, lambda args: args[:1] == ("rev-parse",) and args[-1].startswith("refs/heads/live"), rc)
+    r = _read(repo, world)
+    assert r["live"]["branch_tip"] is None and r["live"]["branch_tip_reason"]
+    assert r["verdict"]["live"] == "unknown"
+    assert r["facts"]["live"]["branch_exists"] is None
+    assert r["facts"]["live"]["words"] == "0 listed, 0 on live · whether a live branch exists is unknown"
+
+
+def _on_live(repo):
+    _g(repo, "checkout", "-q", "-b", "live")
+
+
+def test_m11_an_unreadable_current_branch_is_not_off_live(repo, world, monkeypatch):
+    _on_live(repo)
+    (world["home"] / "guardian_remote.yaml").write_text("host: example.invalid\n")
+    monkeypatch.setattr(dh, "collect_host_gateway", lambda *a, **k: {"status": "ok"})
+    world["engine"] = _engine()
+    _fail_git(monkeypatch, lambda args: args[0] == "symbolic-ref")
+    r = _read(repo, world)
+    assert r["checkout"]["branch"] is None and r["checkout"]["branch_reason"]
+    assert r["live"]["checked_out"] is None
+    assert r["facts"]["checkout"]["on_live"] is None
+    # Whether to compare local main, and the Guardian up to live's base, is unknown.
+    assert r["checkout"]["main_vs_origin"] == {"behind": None, "ahead": None}
+    assert r["verdict"]["behind"] == "unknown"
+    assert r["host_guardian"]["status"] == "unknown"
+    assert r["verdict"]["host_guardian"] == "unknown"
+    assert r["verdict"]["live"] == "unknown"
+    assert r["facts"]["live"]["words"] == (
+        "0 listed, 0 on live · a live branch exists; whether it is checked out is unknown"
+    )
+
+
+def test_a_detached_head_is_no_branch_not_an_unknown_one(repo, world):
+    _g(repo, "checkout", "-q", "--detach")
+    world["engine"] = _engine()
+    r = _read(repo, world)
+    assert r["checkout"]["branch"] is None and r["checkout"].get("branch_reason") is None
+    assert r["facts"]["checkout"]["on_live"] is False
+
+
+def test_m12_an_unreadable_local_main_leaves_behind_unknown(repo, world, monkeypatch):
+    _on_live(repo)
+    world["engine"] = _engine()
+    _fail_git(monkeypatch, lambda args: args[:1] == ("rev-parse",) and args[-1].startswith("refs/heads/main"), 128)
+    r = _read(repo, world)
+    assert r["checkout"]["main_vs_origin"] == {"behind": None, "ahead": None}
+    assert r["verdict"]["behind"] == "unknown"
+    assert r["facts"]["behind"]["words"] == "0 commit(s) · local main: ? ahead, ? behind"
+
+
+def test_m13_the_origin_read_age_is_an_upper_bound_rounded_up(repo, world, monkeypatch):
+    import time
+
+    monkeypatch.setattr(ds, "_origin_read_at", lambda repo_: time.time() - 89.4)
+    world["engine"] = _engine()
+    r = _read(repo, world)
+    assert r["checkout"]["origin_read_age_s"] == 90
+    assert r["facts"]["origin_read"]["words"] == "origin/main read no earlier than 2 min ago"
+    assert r["facts"]["line"].endswith(" · origin/main read no earlier than 2 min ago")
+
+
+def test_m14_an_unknown_origin_read_time_is_said(repo, world, monkeypatch):
+    monkeypatch.setattr(ds, "_origin_read_at", lambda repo_: None)
+    world["engine"] = _engine()
+    r = _read(repo, world)
+    assert r["facts"]["origin_read"]["words"] == "origin/main read time unknown"
+    assert r["facts"]["line"].endswith(" · origin/main read time unknown")
+
+
+def test_l1_a_hold_with_no_head_leaves_its_candidate_unknown(repo, world):
+    world["engine"] = _engine(
+        listed=[
+            {"branch": "feat/a", "head": "a" * 40, "in_checkout": False, "pr": 1},
+            {"branch": "feat/b", "head": "b" * 40, "in_checkout": False, "pr": 2},
+        ],
+        holds=[{"branch": "feat/a", "head": "a" * 40}, {"branch": "feat/b"}],
+    )
+    r = _read(repo, world)
+    assert {c["branch"]: c["held"] for c in r["live"]["listed"]} == {"feat/a": True, "feat/b": None}
+    assert r["live"]["held_unlisted"] == []
+    held = r["facts"]["held"]
+    assert (held["n"], held["unknown"]) == (1, 1)
+    assert r["facts"]["live"]["words"] == "2 listed, 1 on live, 1 unknown"
+
+
+def test_l1_an_unattributed_hold_leaves_every_unmatched_candidate_unknown(repo, world):
+    """A rebuild merge with no Candidate: line is reported as branch "?"."""
+    world["engine"] = _engine(
+        listed=[
+            {"branch": "feat/a", "head": "a" * 40, "in_checkout": False, "pr": 1},
+            {"branch": "feat/b", "head": "b" * 40, "in_checkout": False, "pr": 2},
+        ],
+        holds=[{"branch": "feat/a", "head": "a" * 40}, {"branch": "?", "head": "c" * 40}],
+    )
+    r = _read(repo, world)
+    assert {c["branch"]: c["held"] for c in r["live"]["listed"]} == {"feat/a": True, "feat/b": None}
+    assert r["live"]["held_unlisted"] is None
+    assert r["verdict"]["live"] == "attention"
+    assert r["facts"]["live"]["words"] == "2 listed, 1 on live, 1 unknown, ? held but no longer listed"
+
+
+def test_a_failed_origin_read_is_not_said_to_be_absent(repo, world, monkeypatch):
+    world["engine"] = _engine()
+    _fail_git(monkeypatch, lambda args: args[:1] == ("rev-parse",) and "origin/main" in args[-1])
+    r = _read(repo, world)
+    assert r["not_on_main"] is None
+    assert "does not resolve" not in r["not_on_main_reason"]
+    assert r["facts"]["not_on_main"]["words"] == "? commit(s)"
+
+
+def test_a_serving_commit_read_that_fails_is_not_said_to_be_missing(repo, world, monkeypatch):
+    world["serving"] = "f" * 40
+    world["engine"] = _engine()
+    _fail_git(monkeypatch, lambda args: args[:1] == ("rev-parse",) and args[-1].startswith("f" * 40))
+    r = _read(repo, world)
+    assert r["running_reason"] and "not in this checkout" not in r["running_reason"]
+    assert r["verdict"]["not_on_main"] == "unknown"
+
+
+def test_listed_runtime_edits_say_so_rather_than_that_the_server_is_out_of_step():
+    """Review of round 2: listed runtime edits establish that the checkout holds
+    uncommitted files, not what a server restarted since runs."""
+    reading = {
+        "serving": {
+            "commit": "a" * 40,
+            "in_step": False,
+            "not_in_step_because": "uncommitted runtime edits: 1 paths: src/x.py",
+        },
+        "not_on_main": [],
+    }
+    f = ds.facts(reading)
+    assert f["server"]["words"] == "the checkout has uncommitted runtime edits"
+    assert f["line"].startswith("Server: the checkout has uncommitted runtime edits")
+
+
+def test_no_commits_on_disk_with_the_running_side_unread_is_said_plainly():
+    f = ds.facts({"serving": {}, "not_on_main": [], "running_reason": "the serving commit is unknown"})
+    assert f["not_on_main"]["words"] == "0 commit(s) read (running side unread)"
+    assert "0 commit(s) on disk not on origin/main (running side unread)" in f["line"]
