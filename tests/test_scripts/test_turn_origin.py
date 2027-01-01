@@ -77,6 +77,11 @@ def _label(path: Path) -> str:
             "Here is a note offered by a side agent:\n\n> hi",
             "not the owner (side-agent note)",
         ),
+        (
+            "human",
+            "Here is a note offered by a side agent:\n\n> hi\n\nwhat does this mean?",
+            "typed",
+        ),
         ("human", "<task-notification>\n<task-id>a</task-id>", "not the owner (notification)"),
         (
             "human",
@@ -128,6 +133,99 @@ def test_a_message_typed_during_the_turn_reads_typed_mid_turn(tmp_path):
 def test_a_side_agent_note_queued_mid_turn_is_not_the_owner(tmp_path):
     note = "Here is a note offered by a side agent:\n\n> look"
     records = [_user("continue", "scheduled"), _assistant(), _queued(note)]
+    assert _label(_write(tmp_path / "t.jsonl", records)) == "timed wake"
+
+
+def test_a_side_agent_note_with_lines_typed_under_it_is_the_owner(tmp_path):
+    note = "Here is a note offered by a side agent:\n\n> look\n\nany questions for me?"
+    records = [_user("continue", "scheduled"), _assistant(), _queued(note)]
+    turn = turn_origin.describe(_write(tmp_path / "t.jsonl", records))
+    assert turn.label == "typed (mid-turn)"
+
+
+def test_a_note_and_the_lines_under_it_given_as_blocks_is_the_owner(tmp_path):
+    blocks = [
+        {"type": "text", "text": "Here is a note offered by a side agent:\n\n> look"},
+        {"type": "text", "text": "any questions for me?"},
+    ]
+    assert _label(_write(tmp_path / "t.jsonl", [_user(blocks, "human")])) == "typed"
+
+
+@pytest.mark.parametrize("reader", [lambda: None, lambda: _raises])
+def test_a_note_parks_when_its_reader_cannot_run(tmp_path, monkeypatch, reader):
+    monkeypatch.setattr(turn_origin, "_owner_text_reader", reader)
+    note = "Here is a note offered by a side agent:\n\n> look\n\nany questions for me?"
+    records = [_user(note, "human")]
+    assert _label(_write(tmp_path / "t.jsonl", records)) == "not the owner (side-agent note)"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Here is a note offered by a side agent:\n\n> look\n\n<system-reminder>x</system-reminder>",
+        "Here is a note offered by a side agent:\n\n> look\n\n<task-notification>x</task-notification>",
+        "Here is a note offered by a side agent\n> look\n\nany questions?",
+    ],
+    ids=["reminder-under-note", "notification-under-note", "no-colon"],
+)
+def test_a_note_with_no_typed_text_under_it_stays_not_the_owner(tmp_path, text):
+    assert _label(_write(tmp_path / "t.jsonl", [_user(text, "human")])) == (
+        "not the owner (side-agent note)"
+    )
+
+
+def test_a_missing_note_reader_file_parks(tmp_path, monkeypatch):
+    monkeypatch.setattr(turn_origin, "__file__", str(tmp_path / "scripts" / "turn_origin.py"))
+    turn_origin._owner_text_reader.cache_clear()
+    try:
+        note = "Here is a note offered by a side agent:\n\n> look\n\nany questions for me?"
+        records = [_user(note, "human")]
+        assert _label(_write(tmp_path / "t.jsonl", records)) == "not the owner (side-agent note)"
+    finally:
+        turn_origin._owner_text_reader.cache_clear()
+
+
+def _raises(text):
+    raise RuntimeError("reader broke")
+
+
+@pytest.mark.parametrize(
+    "newer",
+    [
+        '{"type": "user", "turnOrigin": "scheduled", "message":',
+        json.dumps({"type": "user", "message": {"role": "user", "content": "continue"}}),
+        json.dumps(_user("continue", None)),
+        json.dumps(_user("continue", 5)),
+        json.dumps(_user("continue", "")),
+        json.dumps(_user({"text": "continue"}, "human")),
+    ],
+    ids=["malformed", "no-origin", "null-origin", "number-origin", "empty-origin", "dict-content"],
+)
+def test_a_newer_unreadable_turn_start_answers_unknown(tmp_path, newer):
+    path = tmp_path / "t.jsonl"
+    earlier = [_user("go", "human"), _assistant()]
+    path.write_text("".join(json.dumps(r) + "\n" for r in earlier) + newer + "\n", encoding="utf-8")
+    assert _label(path).startswith("unknown")
+
+
+def test_records_that_do_not_start_a_turn_keep_the_answer(tmp_path):
+    skill_body = {
+        "type": "user",
+        "isMeta": True,
+        "message": {"role": "user", "content": "Base directory for this skill: x"},
+    }
+    records = [_user("go", "human"), skill_body, _tool_result(), _assistant()]
+    assert _label(_write(tmp_path / "t.jsonl", records)) == "typed"
+
+
+def test_a_meta_record_with_an_origin_starts_a_turn(tmp_path):
+    records = [_user("go", "human"), _assistant(), _user("continue", "scheduled", isMeta=True)]
+    assert _label(_write(tmp_path / "t.jsonl", records)) == "timed wake"
+
+
+def test_an_unreadable_turn_start_ends_at_the_next_readable_one(tmp_path):
+    no_origin = {"type": "user", "message": {"role": "user", "content": "[Request interrupted]"}}
+    records = [_user("go", "human"), no_origin, _user("continue", "scheduled")]
     assert _label(_write(tmp_path / "t.jsonl", records)) == "timed wake"
 
 
@@ -227,6 +325,7 @@ def test_the_transcript_is_found_by_session_id(tmp_path):
     import os
 
     os.utime(old, (1, 1))
+    os.utime(new, (2, 2))
     assert turn_origin.find_transcript("sid1", tmp_path) == new
     assert turn_origin.find_transcript("other", tmp_path) is None
 

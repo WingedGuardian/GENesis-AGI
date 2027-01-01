@@ -18,14 +18,19 @@ Prints one line, ``turn: <label> | "<first 60 characters>"``, and exits 0; on
 anything it cannot read it prints ``turn: unknown (<reason>)`` and exits 2. A
 session treats only ``typed`` and ``typed (mid-turn)`` as the owner. A
 ``human`` record whose text is a side-agent note, a notification, a peer
-message or a slash-command wrapper is labelled ``not the owner (...)``.
-Read-only; the transcript format is Claude Code's and undocumented, so an
-unexpected shape reads as unknown, which parks.
+message or a slash-command wrapper is labelled ``not the owner (...)``; a
+side-agent note the owner forwarded with lines of their own under it is
+theirs (the lines are found by ``genesis.memory.turn_kind.owner_text``).
+Read-only; the transcript format is Claude Code's and undocumented, so a
+record that may start a turn but cannot be read answers unknown, which parks,
+never an earlier turn's origin.
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
+import importlib.util
 import json
 import os
 import sys
@@ -53,34 +58,82 @@ class Turn:
     preview: str = ""
 
 
-def _text(content) -> str:
+def _text(content) -> str | None:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return " ".join(
+        return "\n".join(
             b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
         )
-    return ""
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def _owner_text_reader():
+    """A reader of the lines the owner typed under a forwarded side-agent
+    note, built from genesis.memory.turn_kind (the module the prompt buffer
+    uses), loaded from its file so this script needs no installed package.
+    None when it cannot be loaded."""
+    path = Path(__file__).resolve().parents[1] / "src" / "genesis" / "memory" / "turn_kind.py"
+    try:
+        spec = importlib.util.spec_from_file_location("_turn_kind", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        classify, owner_text = module.classify_turn, module.owner_text
+    except Exception:  # noqa: BLE001 - a reader that cannot load parks, never crashes
+        return None
+
+    def typed_lines(text: str) -> str:
+        # Only a well-formed note counts, and only typed text under it: a
+        # harness reminder or another wrapper below the quote is not the owner.
+        if classify(text) != "side_agent_note":
+            return ""
+        lines = owner_text(text)
+        return lines if lines and classify(lines) == "human" else ""
+
+    return typed_lines
+
+
+def _typed_under_note(text: str) -> str:
+    """The lines the owner typed under a forwarded side-agent note; "" when
+    there are none or the reader cannot run, so the note parks."""
+    reader = _owner_text_reader()
+    if reader is None:
+        return ""
+    try:
+        return reader(text) or ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _not_owner(text: str) -> str | None:
     head = text.lstrip()
-    return next((kind for prefix, kind in _NOT_OWNER if head.startswith(prefix)), None)
+    kind = next((kind for prefix, kind in _NOT_OWNER if head.startswith(prefix)), None)
+    if kind == "side-agent note" and _typed_under_note(text):
+        return None
+    return kind
 
 
 def describe(path: Path) -> Turn:
     """The current turn's label: the newest turn-start record, then any message
-    the owner typed after it."""
-    starter: tuple[str, str] | None = None
+    the owner typed after it. A record that may start a turn but cannot be
+    read ends the answer at unknown, never at an older turn."""
+    starter: tuple[str, str | None] | None = None
     typed_after = ""
     try:
         with path.open("rb") as handle:
             for raw in handle:
-                if b'"turnOrigin"' not in raw and b"queued_command" not in raw:
+                has_origin = b'"turnOrigin"' in raw
+                # A prompt without the origin field is a user record that is not
+                # a tool result; tool results carry the "tool_use_id" key.
+                maybe_prompt = b'"user"' in raw and b'"tool_use_id"' not in raw
+                if not (has_origin or maybe_prompt or b"queued_command" in raw):
                     continue
                 try:
                     rec = json.loads(raw)
                 except ValueError:
+                    if has_origin:
+                        starter, typed_after = ("", None), ""
                     continue
                 # A subagent's records, and the summary a compaction writes in the
                 # middle of a turn, do not start a turn.
@@ -90,11 +143,16 @@ def describe(path: Path) -> Turn:
                     or rec.get("isCompactSummary")
                 ):
                     continue
-                origin = rec.get("turnOrigin")
-                if rec.get("type") == "user" and isinstance(origin, str):
+                if rec.get("type") == "user":
+                    # Skill bodies and other meta text without an origin follow the
+                    # record that started their turn; meta records with an origin
+                    # (peer messages, timed wakes) do start one.
+                    if "turnOrigin" not in rec and (rec.get("isMeta") or not maybe_prompt):
+                        continue
+                    origin = rec.get("turnOrigin")
                     message = rec.get("message")
                     starter = (
-                        origin,
+                        origin if isinstance(origin, str) else "",
                         _text(message.get("content") if isinstance(message, dict) else None),
                     )
                     typed_after = ""
@@ -117,12 +175,15 @@ def describe(path: Path) -> Turn:
     origin, text = starter
     if typed_after:
         return Turn("typed (mid-turn)", typed_after)
+    # A typed turn's text is what the wrapper checks read, so it must be readable.
+    if not origin or (origin == "human" and text is None):
+        return Turn("unknown (a turn-start record it cannot read)")
     label = _LABELS.get(origin, origin)
     if origin == "human":
         kind = _not_owner(text)
         if kind:
             label = f"not the owner ({kind})"
-    return Turn(label, text)
+    return Turn(label, text or "")
 
 
 def find_transcript(session_id: str, config_dir: Path) -> Path | None:

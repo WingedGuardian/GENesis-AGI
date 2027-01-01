@@ -1999,14 +1999,14 @@ neither blocks opening).
    included, parks.** The stored prompt is the `prompt` you pass to
    ScheduleWakeup (compare without case, outer spaces or end punctuation);
    name it in your mission line when the loop starts, so a compaction cannot
-   lose it. A turn is also not the owner's when its message
-   arrives inside `<task-notification>` or `<cross-session-message` (a peer
-   relaying the owner's words is still a peer), starts "Here is a note
-   offered by a side agent:", or is a harness notice (a loop-health line, a
-   usage-limit continuation, a turn of reminders only). For a question, the
-   owner counts as there only at the start of a reply to a message they
-   typed; the gates' "owner present" (a session that is not dispatched) is a
-   different test.
+   lose it. A turn is also not the owner's when its message arrives inside
+   `<task-notification>` or `<cross-session-message` (a peer relaying the
+   owner's words is still a peer), starts "Here is a note offered by a side
+   agent:" with nothing typed under the quoted note, or is a harness notice
+   (a loop-health line, a usage-limit continuation, a turn of reminders
+   only). For a question, the owner counts as there only at the start of a
+   reply to a message they typed; the gates' "owner present" (a session that
+   is not dispatched) is a different test.
 
    This covers every question a closing session has for the owner, whatever
    rule raised it, a corrected premise included (genesis-development, "A
