@@ -74,7 +74,7 @@ def test_embedding_entries_are_keys_the_floor_counts():
     assert {p["keyName"] for p in embedding} <= set(EMBEDDING_KEY_NAMES)
 
 
-def test_nvidia_nim_is_labelled_as_not_completing_setup():
+def test_nvidia_nim_is_labelled_as_not_used_by_default():
     [nim] = [p for p in _setup_providers() if p["providerType"] == "nvidia_nim"]
     assert nim["kind"] == "optional"
-    assert "does not complete setup" in nim["label"]
+    assert "not used by default" in nim["label"]

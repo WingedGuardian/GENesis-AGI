@@ -328,7 +328,8 @@
           // Tagged by which floor leg (onboarding/floor.py) the key satisfies: every
           // "chat" type must be one the floor counts, which
           // tests/test_dashboard/test_setup_providers_js.py checks. "optional" keys
-          // satisfy no leg: the floor does not count NVIDIA NIM. Not offered here:
+          // satisfy no leg: NVIDIA NIM is in no shipped chain, so the floor
+          // does not count it. Not offered here:
           // Anthropic (no type:anthropic provider — Claude routes via OpenRouter),
           // Voyage (rerank-only, not embedding), and DeepSeek, whose key does count
           // for the chat leg.
@@ -337,7 +338,7 @@
           {label: "Mistral (chat)",          keyName: "API_KEY_MISTRAL",    providerType: "mistral",    kind: "chat",      testable: true},
           {label: "DeepInfra (embeddings)",  keyName: "API_KEY_DEEPINFRA",  providerType: "deepinfra",  kind: "embedding", testable: false},
           {label: "Qwen / DashScope (embeddings)", keyName: "API_KEY_QWEN", providerType: "qwen", kind: "embedding", testable: false},
-          {label: "NVIDIA NIM (optional, does not complete setup)", keyName: "API_KEY_NVIDIA_NIM", providerType: "nvidia_nim", kind: "optional", testable: false},
+          {label: "NVIDIA NIM (optional; not used by default — add it to a job's chain to use it)", keyName: "API_KEY_NVIDIA_NIM", providerType: "nvidia_nim", kind: "optional", testable: false},
         ],
         secretsMessage: null,     // {type, text}
 

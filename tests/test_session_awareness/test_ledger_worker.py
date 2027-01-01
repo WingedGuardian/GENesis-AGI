@@ -13,6 +13,7 @@ import fcntl
 import importlib
 import json
 import textwrap
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import aiosqlite
@@ -1296,10 +1297,13 @@ async def test_a_renewal_observed_after_closure_still_promotes(
     async with aiosqlite.connect(str(live_db_path)) as db:
         await charters_crud.ledger_update(db, item_id=row["id"], status="done")
 
+    # After the closure above, whose updated_at is the wall clock: a fixed date
+    # stops being "after" once the clock passes it.
+    after_closure = (datetime.now(UTC) + timedelta(days=1)).isoformat()
     renewal = {
         **_fab_event(text, ev_id="fab-ev-2"),
         "duplicate_of": "fab-ev-1",
-        "observed_at": "2027-01-01T00:00:00+00:00",  # after the closure above
+        "observed_at": after_closure,
     }
     await _fabricate_run(live_db_path, [renewal], run_id="fab-run-2")
     out2 = await lw._promote_live(live_db_path, SID, trigger="manual")

@@ -942,12 +942,10 @@ class HybridRetriever:
         skips both and recalls by keyword.
 
         ``trace``: optional caller-owned sink for the per-recall retrieval trace
-        (``genesis.memory.recall_trace``). Only REFERENCES and one dict copy are
-        dropped into it on this path (the ranked lane lists, the pre-rerank fused
-        scores, raw reranker scores, the final results); the per-candidate record
-        is assembled off-path by the caller. ``trace["trace_id"]`` (if set) is
-        stamped onto the ``recall_fired`` event as the join key. ``None`` (every
-        caller but the proactive endpoint) is a byte-for-byte no-op.
+        (``genesis.memory.recall_trace``). It retains the lane lists, fused scores,
+        reranker scores, positional scores and final results. The caller builds
+        the per-candidate record off-path. ``trace["trace_id"]`` joins the trace
+        to ``recall_fired``. Passing ``None`` skips trace collection.
 
         ``rerank_timeout_s``: optional wall-clock bound on the cross-encoder
         rerank stage ONLY (latency-budgeted callers, e.g. the per-prompt
@@ -1287,8 +1285,7 @@ class HybridRetriever:
             ranked_lists.append(event_memory_ids)
         fused = _rrf_fuse(ranked_lists)
         if trace is not None:
-            # References only (these lists are not mutated below) + ONE copy of
-            # ``fused``, which rerank may replace and graph boost mutates.
+            # Keep the original scores even if reranking replaces the pool.
             trace["lanes"] = {
                 "vector": vector_ranked_dedup,
                 "fts": fts_ranked,
@@ -1321,7 +1318,7 @@ class HybridRetriever:
             if left < (rerank_timeout_s if rerank_timeout_s is not None else 0.0) or left <= 0:
                 rerank_now = False
                 lane_stats["rerank_no_time"] = True
-        fused = await self._maybe_rerank(
+        reranked = await self._maybe_rerank(
             query=recall_query.outbound,
             fused=fused,
             qdrant_by_id=qdrant_by_id,
@@ -1333,8 +1330,12 @@ class HybridRetriever:
             trace=trace,
         )
 
-        # 7b. Graph boost: backlink + adjacency (floor-gated); mutates
-        # ``fused`` in place.
+        if trace is not None:
+            # A skipped rerank returns the same scores. Only a replacement needs its own copy.
+            trace["post_rerank"] = trace["fused"] if reranked is fused else dict(reranked)
+        fused = reranked
+
+        # 7b. Backlink and adjacency boosts mutate the scores in place.
         _ts = time.monotonic()
         graph_boost_applied = await self._apply_graph_boost(fused, inbound_by_id)
         if stats is not None:
@@ -1352,8 +1353,6 @@ class HybridRetriever:
         # ``fused`` in place, and J-9 must log retrieval QUALITY, not the
         # halved dedup artifact. ``fused`` (penalized) still drives ordering.
         raw_fused = dict(fused)
-        if trace is not None:
-            trace["post_rerank"] = raw_fused  # a copy already; read-only below
         candidates = _apply_diversity_penalty(
             candidates,
             fused,

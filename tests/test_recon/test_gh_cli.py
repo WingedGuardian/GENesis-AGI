@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -43,6 +43,7 @@ async def test_timeout_returns_empty_and_kills_process():
     async def slow_subprocess(*args, **kwargs):
         proc = AsyncMock()
         proc.returncode = 0
+        proc.kill = MagicMock()
 
         async def slow_communicate():
             await asyncio.sleep(100)
@@ -56,6 +57,36 @@ async def test_timeout_returns_empty_and_kills_process():
         result = await run_gh("gh", "api", "test", timeout=0.05)
 
     assert result == ""
+    captured["proc"].kill.assert_called_once()
+    captured["proc"].wait.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_kills_and_reaps_process_before_propagating():
+    captured: dict = {}
+    started = asyncio.Event()
+
+    async def slow_subprocess(*args, **kwargs):
+        proc = AsyncMock()
+        proc.returncode = 0
+        proc.kill = MagicMock()
+
+        async def slow_communicate():
+            started.set()
+            await asyncio.sleep(100)
+            return b"", b""
+
+        proc.communicate = slow_communicate
+        captured["proc"] = proc
+        return proc
+
+    with patch("asyncio.create_subprocess_exec", side_effect=slow_subprocess):
+        task = asyncio.create_task(run_gh_checked("gh", "api", "test"))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
     captured["proc"].kill.assert_called_once()
     captured["proc"].wait.assert_awaited_once()
 

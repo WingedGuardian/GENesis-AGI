@@ -269,6 +269,93 @@ async def test_recall_fills_the_trace_sink_and_stamps_recall_fired(
     assert by_id["mem-2"]["found_by"] == {"vector": 2, "fts": 1}
 
 
+@pytest.mark.usefixtures("_no_ghost_filter")
+@pytest.mark.parametrize(
+    ("rerank", "inbound", "edges"),
+    [
+        pytest.param(True, 0, [], id="no-boost"),
+        pytest.param(True, 4, [], id="backlinks"),
+        pytest.param(True, 4, [("b", "a"), ("c", "a")], id="backlinks-and-adjacency"),
+        pytest.param(False, 4, [], id="no-rerank"),
+    ],
+)
+@patch("genesis.memory.retrieval.expand_query", new_callable=AsyncMock, return_value="test")
+@patch("genesis.memory.retrieval.memory_links")
+@patch("genesis.memory.retrieval.memory_crud")
+@patch("genesis.memory.retrieval.qdrant_ops")
+async def test_trace_records_scores_before_graph_boost_and_diversity(
+    mock_qdrant, mock_crud, mock_links, _exp, rerank, inbound, edges
+):
+    hits = [_qdrant_hit("a", 0.95), _qdrant_hit("b", 0.9), _qdrant_hit("c", 0.85)]
+    # b is an echo of a. Its penalty should move it below c.
+    for hit in hits[:2]:
+        hit["payload"]["content"] = "red maple leaves along the mountain trail"
+    mock_qdrant.search.return_value = hits
+    mock_crud.search_ranked = AsyncMock(return_value=[])
+    mock_crud.origin_class_by_ids = AsyncMock(return_value={})
+    mock_links.batch_link_counts = AsyncMock(return_value={"a": (inbound, inbound)})
+    mock_links.inter_candidate_links = AsyncMock(return_value=edges)
+    embed = MagicMock()
+    embed.embed = AsyncMock(return_value=[0.1] * 1024)
+    db = MagicMock(spec_set=["execute", "execute_fetchall", "commit"])
+    db.execute = AsyncMock()
+    db.execute.return_value.fetchall.return_value = []
+    db.execute_fetchall = AsyncMock(return_value=[])
+    db.commit = AsyncMock()
+    reranker = MagicMock(enabled=True)
+    reranker.rerank = AsyncMock(
+        return_value=[
+            {"id": "a", "score": 0.91},
+            {"id": "b", "score": 0.8},
+            {"id": "c", "score": 0.7},
+        ]
+    )
+    engine = HybridRetriever(
+        embedding_provider=embed, qdrant_client=MagicMock(), db=db, reranker=reranker
+    )
+    trace = {"trace_id": "stage-scores"}
+    with patch("genesis.eval.j9_hooks.emit_recall_fired", new_callable=AsyncMock) as emit:
+        if edges:
+            mock_links.inter_candidate_links.return_value = []
+            without_edges = await engine.recall("test", limit=3, rerank=rerank)
+            mock_links.inter_candidate_links.return_value = edges
+        plain = await engine.recall("test", limit=3, rerank=rerank)
+        results = await engine.recall("test", limit=3, rerank=rerank, trace=trace)
+
+    def scores(rows):
+        return [(r.memory_id, r.retrieval_score, r.score) for r in rows]
+
+    assert scores(results) == scores(plain)
+    assert [r.memory_id for r in results] == ["a", "c", "b"]
+    assert emit.await_args.kwargs["top_scores"] == [r.retrieval_score for r in results]
+    assert results[-1].score == pytest.approx(results[-1].retrieval_score * 0.5)
+
+    store = await _eval_db()
+    try:
+        await RT.write_trace(store, trace)
+        (row,) = await store.execute_fetchall("SELECT metrics_json FROM eval_events")
+    finally:
+        await store.close()
+    saved = {c["id"]: c for c in json.loads(row[0])["candidates"]}
+    if rerank:
+        assert saved["a"]["rerank"] == 0.91
+        before = {"a": 1.0, "b": 0.5, "c": 1 / 3}
+    else:
+        assert "rerank" not in saved["a"]
+        before = trace["fused"]
+    for result in results:
+        item = saved[result.memory_id]
+        assert item["post_rerank"] == round(before[result.memory_id], 6)
+        assert item["final_score"] == round(result.score, 6)
+    assert trace["post_rerank"] == before
+    if edges:
+        assert results[0].retrieval_score > without_edges[0].retrieval_score
+    if inbound:
+        assert results[0].retrieval_score > before["a"]
+    else:
+        assert results[0].retrieval_score == before["a"]
+
+
 # --------------------------------------------------------------------------- #
 # proactive layer: drop reasons + graph-expansion join
 # --------------------------------------------------------------------------- #
