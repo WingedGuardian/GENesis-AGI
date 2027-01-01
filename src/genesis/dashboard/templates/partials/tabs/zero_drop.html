@@ -431,15 +431,20 @@
             </div>
 
             <!-- Specs by state: each count beside the total, each state's specs by name. -->
+            <!-- Counts are null when which files are specs is not known; the readable
+                 specs are still listed under their states, with no numbers. -->
             <template x-if="v().counts === null">
               <div style="font-size:0.8rem; color:#f0ad4e;"
-                   x-text="'The specs folder could not be read (' + v().folders.specs.path + '): counts unknown'"></div>
+                   x-text="v().folders.specs.status === 'unknown'
+                           ? 'The specs folder could not be read (' + v().folders.specs.path + '): counts unknown'
+                           : 'A file in the specs folder could not be read (see below): counts unknown'"></div>
             </template>
-            <template x-if="v().counts !== null">
-              <div>
+            <div>
                 <template x-for="state in v().states" :key="state">
                   <details style="font-size:0.8rem; margin:0.15rem 0;">
-                    <summary x-text="state + ': ' + v().counts[state] + ' of ' + v().counts.total"></summary>
+                    <summary x-text="state + ': ' + (v().counts === null
+                                     ? (v().specs.length ? v().specs.filter(s => s.state === state).length + ' listed, count unknown' : 'count unknown')
+                                     : v().counts[state] + ' of ' + v().counts.total)"></summary>
                     <template x-for="spec in v().specs.filter(s => s.state === state)" :key="spec.name">
                       <div style="margin:0.2rem 0 0.2rem 1rem; font-size:0.75rem;">
                         <span style="font-weight:600;" x-text="spec.name"></span>
@@ -468,8 +473,7 @@
                     </template>
                   </details>
                 </template>
-              </div>
-            </template>
+            </div>
 
             <!-- Plans that name no listed spec, counted by their status word. -->
             <div style="font-size:0.75rem; margin-top:0.6rem;">
@@ -480,14 +484,18 @@
                 <span x-text="v().plans.total + ' plans with a header; '
                               + v().plans.neither_spec_form + ' carry neither spec: form; '
                               + v().plans.no_header + ' plan files have no header. Not under a listed spec, by status: '
-                              + Object.entries(v().plans.without_a_listed_spec).map(([k, n]) => k + ' ' + n).join(', ')"></span>
+                              + (v().plans.without_a_listed_spec === null
+                                 ? 'unknown while the set of specs is not fully read'
+                                 : Object.entries(v().plans.without_a_listed_spec).map(([k, n]) => k + ' ' + n).join(', '))"></span>
               </template>
             </div>
 
             <!-- Spec: names in pull requests that match no listed spec. -->
             <div style="font-size:0.75rem; margin-top:0.4rem;"
                  x-text="v().orphan_spec_names === null
-                         ? 'Spec: names matching no spec: unknown until the links can be trusted'
+                         ? (v().links.trusted
+                            ? 'Spec: names matching no spec: unknown while the set of specs is not fully read'
+                            : 'Spec: names matching no spec: unknown until the links can be trusted')
                          : v().orphan_spec_names.length + ' Spec: name(s) in pull requests match no spec here'
                            + (v().orphan_spec_names.length ? ': ' + v().orphan_spec_names.join(', ') : '')"></div>
 

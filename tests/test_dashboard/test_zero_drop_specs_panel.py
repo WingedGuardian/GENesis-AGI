@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "src/genesis/dashboard/templates/partials/tabs/zero_drop.html"
 LINKS = importlib.import_module("genesis.db.migrations.20261231025050_spec_pr_links")
 NOW = datetime(2026, 12, 31, 12, 0, tzinfo=UTC)
+THREE_HEADINGS = "\n## Decided\n\n## Ruled out\n\n## Acceptance\n"
 
 WALKER = r"""
 const fs = require("fs");
@@ -173,6 +174,16 @@ async def payloads(tmp_path, monkeypatch):
         sl.record_path().parent.mkdir(parents=True, exist_ok=True)
         sl.record_path().write_text(json.dumps(record))
         trusted = await lst.build_spec_list(db, now=NOW)
+        # A file that is a spec only by its headings, and cannot be read: which
+        # files are specs is then unknown while the links are still trusted.
+        (specs / "notes.md").write_text("---\nstatus: approved\n---\n" + THREE_HEADINGS)
+        real_read = lst._read
+        monkeypatch.setattr(
+            lst, "_read", lambda p: None if p.endswith("/notes.md") else real_read(p)
+        )
+        file_gap = await lst.build_spec_list(db, now=NOW)
+        monkeypatch.setattr(lst, "_read", real_read)
+        (specs / "notes.md").unlink()
     async with aiosqlite.connect(":memory:") as mem:
         untrusted = await lst.build_spec_list(mem, now=NOW)
         real_scan = lst._scan
@@ -182,11 +193,15 @@ async def payloads(tmp_path, monkeypatch):
         trusted["links"]["trusted"]
         and not untrusted["links"]["trusted"]
         and blind["counts"] is None
+        and file_gap["counts"] is None
+        and file_gap["links"]["trusted"]
+        and file_gap["specs"]
     )
     return {
         "trusted": trusted,
         "untrusted": untrusted,
         "specs_unreadable": blind,
+        "a_specs_file_unreadable": file_gap,
         "unavailable": {"status": "unavailable", "reason": "runtime not bootstrapped"},
     }
 
@@ -234,3 +249,13 @@ def test_states_render_in_the_assemblers_order_not_alphabetically():
     html = TEMPLATE.read_text()
     assert 'x-for="state in v().states"' in html
     assert "Object.keys(v().counts)" not in html
+
+
+def test_specs_stay_listed_when_counts_are_unknown():
+    # R-39: what depends on an unreadable input is never dropped from the list,
+    # so the per-state rows do not sit behind the counts.
+    html = TEMPLATE.read_text()
+    panel = html[html.index("Panel: Specs and plans") :]
+    assert '<template x-if="v().counts !== null">' not in panel
+    assert "Object.entries(v().plans.without_a_listed_spec)" in panel
+    assert "v().plans.without_a_listed_spec === null" in panel
