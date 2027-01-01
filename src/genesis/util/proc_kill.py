@@ -201,11 +201,14 @@ def _raised_by_popen(exc: BaseException) -> bool:
     return False
 
 
-async def spawn_owned(*args, **kwargs):
+async def spawn_owned(*args, confirm_timeout_s: float | None = None, **kwargs):
     """Retain a managed subprocess launch until its process handle is known.
 
     Cancelling CPython's creation coroutine kills only the transport's leader.
     Shield it, then drain the group before delivering the caller's cancel.
+    ``confirm_timeout_s`` bounds that drain's confirmation, as
+    ``confirm_process_exit`` does (``None``: its default), so a caller with a
+    shorter bound of its own is not held past it.
     """
     launch = asyncio.create_task(asyncio.create_subprocess_exec(*args, **kwargs))
     interrupted = False
@@ -235,7 +238,9 @@ async def spawn_owned(*args, **kwargs):
         raise ProcessCleanupUncertain("Process creation is unconfirmed") from None
     if interrupted:
         try:
-            await confirm_process_exit(proc)
+            # Other callers keep exactly the call they made before the bound existed.
+            bound = {} if confirm_timeout_s is None else {"confirm_timeout_s": confirm_timeout_s}
+            await confirm_process_exit(proc, **bound)
         except ProcessCleanupUncertain as exc:
             exc.process = proc
             raise

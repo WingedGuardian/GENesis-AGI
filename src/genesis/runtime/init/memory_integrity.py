@@ -69,10 +69,19 @@ def _wire_memory_integrity_jobs(scheduler, rt) -> None:
                 unknown_reason=result.unknown_reason,
                 duration_ms=result.duration_ms,
             )
+            # Persist the diagnostic row before notifying the job monitor. An
+            # unseeded golden set is setup work, not an outage.
+            if result.status == "unknown" and result.unknown_reason != "golden_set_too_small":
+                rt.record_job_failure(
+                    "recall_health_probe", error=result.unknown_reason, exc=result.failure
+                )
+                return
             rt.record_job_success("recall_health_probe")
             logger.info(
-                "recall health probe: status=%s hit_rate=%s drift=%s",
+                "recall health probe: status=%s hits=%s/%s hit_rate=%s drift=%s",
                 result.status,
+                result.probes_hit,
+                result.probes_total,
                 result.hit_rate,
                 result.drift,
             )
