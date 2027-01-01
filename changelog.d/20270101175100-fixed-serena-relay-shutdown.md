@@ -1,0 +1,1 @@
+- Shared Serena SDK connections now request session cleanup when the client sends SIGTERM with stdin still open. Repeated signals preserve the original two-second shutdown budget.

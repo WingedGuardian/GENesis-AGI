@@ -1,13 +1,14 @@
 """Optional shared Serena transport, run with the provider's isolated interpreter.
 
 Use the SDK at both ends. Its open GET keeps an idle session alive, its POST
-handler correlates pre-dispatch errors, and it sends DELETE on normal EOF.
+handler correlates pre-dispatch errors, and it requests DELETE on EOF or SIGTERM.
 Never replay requests, including edits, after a transport failure.
 """
 
 import asyncio
 import logging
 import os
+import signal
 import sys
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -33,13 +34,16 @@ async def pipe_reader(begin_cleanup):
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
     )
     try:
-        yield reader
+        yield reader, transport
     finally:
         transport.close()
 
 
 class PipeOutput:
     """Use cancellable writes when a client closes stdin before draining stdout."""
+
+    def __init__(self, stop):
+        self.stop = stop
 
     async def write(self, text: str) -> int:
         import anyio
@@ -51,6 +55,11 @@ class PipeOutput:
                 pending = pending[os.write(1, pending) :]
             except BlockingIOError:
                 continue
+            except BrokenPipeError:
+                # The SDK handles ClosedResourceError as a normal disconnect.
+                # Letting the writer crash would cancel HTTP teardown too.
+                self.stop()
+                raise anyio.ClosedResourceError from None
         return len(text)
 
     async def flush(self) -> None:
@@ -110,14 +119,29 @@ async def relay(port: int) -> None:
     # Never route local source through an ambient HTTP proxy. Keep finite
     # connect/write deadlines and the SDK's five-minute SSE read budget.
     os.set_blocking(1, False)
-    with anyio.CancelScope() as cleanup:
+    # Keep the handler installed through SDK teardown. A second SIGTERM while
+    # DELETE is pending must neither interrupt cleanup nor restart the clock.
+    with anyio.open_signal_receiver(signal.SIGTERM) as signals, anyio.CancelScope() as cleanup:
 
         def begin_cleanup():
             cleanup.deadline = min(cleanup.deadline, anyio.current_time() + 2)
 
+        def stop():
+            begin_cleanup()
+            # The SDK's stdin reader belongs to the outer stdio context.
+            # Closing our pipe wakes it even when the client keeps writing.
+            transport.close()
+            # End forwarding only. The HTTP context outside this task group
+            # still needs its chance to terminate the negotiated session.
+            tasks.cancel_scope.cancel()
+
+        async def stop_on_termination():
+            await anext(signals)
+            stop()
+
         async with (
-            pipe_reader(begin_cleanup) as stdin,
-            stdio_server(stdin=stdin, stdout=PipeOutput()) as (requests, replies),
+            pipe_reader(begin_cleanup) as (stdin, transport),
+            stdio_server(stdin=stdin, stdout=PipeOutput(stop)) as (requests, replies),
             replies,
             httpx2.AsyncClient(trust_env=False, timeout=httpx2.Timeout(5, read=300)) as client,
             streamable_http_client(f"http://127.0.0.1:{port}/mcp", http_client=client) as (
@@ -126,6 +150,7 @@ async def relay(port: int) -> None:
             ),
             anyio.create_task_group() as tasks,
         ):
+            tasks.start_soon(stop_on_termination)
             tasks.start_soon(forward, responses, replies)
             try:
                 await forward(requests, calls)
