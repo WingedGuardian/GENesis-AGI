@@ -153,17 +153,61 @@ class TestSanitizeForSpeech:
         result = sanitize_for_speech("## Hello World")
         assert result == "Hello World"
 
-    def test_strip_injection_chars(self):
-        result = sanitize_for_speech("hello <script> $PATH {bad}")
-        assert "<" not in result
-        assert ">" not in result
-        assert "$" not in result
-        assert "{" not in result
+    def test_symbols_rendered_as_spoken_words_not_deleted(self):
+        result = sanitize_for_speech("hello <script> $PATH {bad} [ok] a|b c\\d; e")
+        for ch in "<>{}[]|\\;$":
+            assert ch not in result
+        assert "less than" in result
+        assert "greater than" in result
+        assert "dollars" in result
+        assert "open brace" in result
+        assert "close brace" in result
+        assert "open bracket" in result
+        assert "close bracket" in result
+        assert "or" in result
+        assert "backslash" in result
+        assert "semicolon" in result
+
+    def test_dollar_amount_survives_with_meaning(self):
+        assert sanitize_for_speech("$3.15") == "3.15 dollars"
+        assert sanitize_for_speech("It cost $3.15 total.") == "It cost 3.15 dollars total."
+        assert sanitize_for_speech("price $5, tax $1") == "price 5 dollars, tax 1 dollars"
+        assert sanitize_for_speech("Total: $1,234.56") == "Total: 1,234.56 dollars"
+        assert sanitize_for_speech("$5$6") == "5 dollars 6 dollars"
+
+    def test_comparison_and_pipe_survive_with_meaning(self):
+        assert sanitize_for_speech("latency <5s") == "latency less than 5s"
+        assert sanitize_for_speech("a > b") == "a greater than b"
+        assert sanitize_for_speech("<=5") == "less than or equal to 5"
+        assert sanitize_for_speech(">=5") == "greater than or equal to 5"
+        assert sanitize_for_speech("a|b") == "a or b"
+        assert sanitize_for_speech("a->b") == "a to b"
+
+    def test_symbols_rendered_when_strip_markdown_disabled(self):
+        settings = SanitizationSettings(strip_markdown=False, max_chars=5000)
+        assert sanitize_for_speech("$3.15 <5s a|b", settings) == (
+            "3.15 dollars less than 5s a or b"
+        )
+        assert sanitize_for_speech("**bold** $5", settings) == "**bold** 5 dollars"
+
+    def test_truncation_is_marked(self):
+        settings = SanitizationSettings(max_chars=50)
+        result = sanitize_for_speech("word " * 40, settings)
+        assert len(result) <= 50
+        assert result.endswith("truncated")
+        assert "..." in result
 
     def test_truncation(self):
         settings = SanitizationSettings(max_chars=10)
         result = sanitize_for_speech("a" * 100, settings)
         assert len(result) == 10
+
+    def test_nonpositive_max_chars_means_no_limit(self):
+        text = "hello world and more text here"
+        assert sanitize_for_speech(text, SanitizationSettings(max_chars=-5)) == text
+        assert sanitize_for_speech(
+            text, SanitizationSettings(strip_markdown=False, max_chars=-1)
+        ) == text
 
     def test_no_strip_when_disabled(self):
         settings = SanitizationSettings(strip_markdown=False, max_chars=5000)
@@ -196,6 +240,36 @@ class TestSanitizeForSpeech:
     def test_whitespace_collapsed(self):
         result = sanitize_for_speech("a\n\n\n\n\nb")
         assert "\n\n\n" not in result
+
+    def test_markdown_table_drops_separator_and_joins_cells_with_comma(self):
+        table = (
+            "| Metric | Value |\n"
+            "| :--- | ---: |\n"
+            "| Cost | $3.15 |\n"
+            "| Latency | <5s |"
+        )
+        result = sanitize_for_speech(table)
+        assert "---" not in result
+        assert " or " not in result
+        assert result == "Metric, Value\nCost, 3.15 dollars\nLatency, less than 5s"
+
+    def test_unframed_markdown_table_and_pipe_outside_table(self):
+        text = (
+            "Item | Status\n"
+            "---|---\n"
+            "API | ok\n"
+            "\n"
+            "Choose a|b next"
+        )
+        result = sanitize_for_speech(text)
+        assert "Item, Status" in result
+        assert "API, ok" in result
+        assert "---" not in result
+        assert "Choose a or b next" in result
+
+    def test_pipe_outside_table_stays_or(self):
+        assert sanitize_for_speech("pick left | right") == "pick left or right"
+        assert sanitize_for_speech("a|b") == "a or b"
 
 
 # ── Dataclass defaults ──────────────────────────────────────────────────

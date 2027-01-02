@@ -1087,13 +1087,28 @@ class OutreachPipeline:
         if channel != "voice" and self._should_voice(request):
             voice = self._channels.get("voice")
             if voice:
+                from genesis.channels.tts_config import TTSConfigLoader, sanitize_for_speech
                 from genesis.util.tasks import tracked_task
-                spoken = request.voice_text or formatted.text
-                tracked_task(
-                    voice.send_message("", spoken),
-                    name=f"voice-chime-{outreach_id[:8]}",
+                sanitization = None
+                try:
+                    sanitization = TTSConfigLoader().load().sanitization
+                except Exception:
+                    logger.warning("TTS config load failed — using defaults", exc_info=True)
+                spoken = sanitize_for_speech(
+                    request.voice_text or formatted.text,
+                    sanitization,
                 )
-                logger.info("Voice chime queued for %s", outreach_id)
+                if spoken:
+                    tracked_task(
+                        voice.send_message("", spoken),
+                        name=f"voice-chime-{outreach_id[:8]}",
+                    )
+                    logger.info("Voice chime queued for %s", outreach_id)
+                else:
+                    logger.debug(
+                        "Voice chime skipped for %s: nothing speakable after shaping",
+                        outreach_id,
+                    )
 
         logger.info("Outreach %s delivered via %s (delivery_id=%s)", outreach_id, channel, delivery_id)
         return OutreachResult(

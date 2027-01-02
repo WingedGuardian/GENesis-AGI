@@ -211,3 +211,29 @@ async def test_cancelled_request_restores_identity_and_records_outcome(monkeypat
             await server.call_tool("memory_recall", {})
     assert caller_context() == before
     assert sink.await_args.args[0] == "antigravity" and sink.await_args.args[3] == "cancelled"
+
+@pytest.mark.parametrize("role", ["owner", "external"])
+async def test_running_server_intersects_startup_and_current_policy(tmp_path, role):
+    path = tmp_path / "policy.toml"
+    original = POLICY.read_text()
+    path.write_text(original)
+    entered = []
+    server = fixture_server("memory", entered)
+    if role == "external":
+        server.add_middleware(ExternalProfileMiddleware("memory", role))
+    install(server, "memory", role, path)
+    async with server._lifespan(server):
+        await server.call_tool("memory_recall", {})
+        path.write_text(original.replace('"memory_recall",', '"memory_store",', 1))
+        for tool in ("memory_recall", "memory_store"):
+            with pytest.raises(ToolError, match="unavailable"):
+                await server.call_tool(tool, {})
+        path.write_text("invalid")
+        with pytest.raises(ToolError, match="policy unavailable"):
+            await server.call_tool("memory_recall", {})
+        path.unlink()
+        with pytest.raises(ToolError, match="policy unavailable"):
+            await server.call_tool("memory_recall", {})
+        path.write_text(original)
+        await server.call_tool("memory_recall", {})
+    assert [row[0] for row in entered] == ["memory_recall"] * 2
