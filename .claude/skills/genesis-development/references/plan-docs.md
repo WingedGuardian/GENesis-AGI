@@ -65,8 +65,10 @@ prevents: "a second findings store — adjudication writes to the existing one."
 Required: `plan`, `status`, `updated`, `pinned.main`, `binds`, `prevents`. The
 three id lists are optional.
 
-`status: approved` means the owner approved the plan, in plan mode or by a yes
-in conversation; write it with the date and the owner's words
+`status: approved` means the owner gave the go-ahead, in any form, after the
+plan was presented through `ExitPlanMode` with its architect review done
+(genesis-development, "Before building: plan mode, a formal plan, the
+architect check"); write it with the date and the owner's words
 (`approved (2026-11-24, "go ahead")`). A status counts by its first word, so
 what follows the word is a note.
 

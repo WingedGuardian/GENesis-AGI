@@ -129,6 +129,15 @@ Two consequences worth internalizing:
   mid-"fix the findings": that work needs the implementation context you would
   be throwing away.
 
+### Before building: plan mode, a formal plan, the architect check (standing owner rule, 2026-12-31, refined 2027-01-01)
+
+**Before anything is built from a plan, the plan was written in Claude Code plan mode, presented formally through `ExitPlanMode`, and had its one architect review. The owner's go-ahead after that counts in any form; a plan that skipped any of the three cannot be approved.**
+An "Approve the plan?" question outside plan mode is not a go-ahead, and
+neither is an answer to a plan never presented through `ExitPlanMode`. What
+counts as a go-ahead, the exceptions (the skip list, a client with no plan
+mode, a session with no owner present, a `/task` intake) and the origin are in
+genesis-development, under the same heading.
+
 ### Wiring Discipline
 
 Every new component needs at least one call site in the actual runtime
@@ -388,7 +397,11 @@ investigator in step 2 below runs first.
    naming what must not be tried again; and `Owner answer: pending`. Ask the
    owner through a question prompt (at least two questions), and on the answer
    replace `pending` with the owner's words. An entry still reading
-   `Owner answer: pending` approves nothing.
+   `Owner answer: pending` approves nothing. That answer approves the entry;
+   the revised plan then goes back through `ExitPlanMode`, and the owner's
+   go-ahead after it starts the rebuild ("Before building: plan mode, a formal
+   plan, the architect check"; a session with no owner present follows the
+   dispatched-session paragraph below instead).
 4. For an `intent-change`, stop building the part, write the same entry, and
    tell the owner the part needs a spec session.
 5. After an approved `plan-change` or `contract-discovery`, undo the failed part
