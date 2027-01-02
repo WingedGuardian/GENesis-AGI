@@ -246,8 +246,15 @@ latest-release or PATH fallback, and no queue/settings migration for this select
 Future compatible releases add small reviewed records after isolated native
 qualification of configuration, daemon/frontend, worker containment and indexing.
 Each record declares its worker index policy. Legacy workers use their original
-request. A worker that requires a trusted policy receives both `index_max_files`
-and `index_max_source_mb` from the immutable record, in upstream's string format.
+request. The v0.12.1 worker receives exactly `index_max_files` and
+`index_max_source_mb` from the immutable record, in upstream's string format.
+The [v0.13.0 worker](https://github.com/DeusData/codebase-memory-mcp/blob/v0.13.0/src/mcp/mcp.c)
+requires two more fields even for disabled limits. The adapter validates
+`index_max_rss_mb` (64 through 1,048,576) and `index_max_duration_seconds`
+(1 through 86,400), or the literal `off`, against the
+[release contract](https://github.com/DeusData/codebase-memory-mcp/blob/v0.13.0/src/foundation/index_policy.h).
+Support for serializing a candidate policy grants no permission to run it.
+Keep the executable out of the release table until native acceptance.
 Measure the eligible corpus and qualify the proposed discovery limits on the
 same build. These limits complement the separate worker memory cap.
 An upgrade uses fresh state and preserves the old binary/settings/cache bundle.

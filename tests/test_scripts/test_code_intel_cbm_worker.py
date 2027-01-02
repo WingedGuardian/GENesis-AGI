@@ -76,7 +76,8 @@ def test_main_preserves_default_errors_and_propagates_private_reporter_errors(
         assert message in capsys.readouterr().err
 
 
-def _fake_worker(tmp_path, monkeypatch, *, error=False, rc=0, variant="", index_policy=None):
+def _fake_worker(tmp_path, monkeypatch, *, error=False, rc=0, variant="", index_policy=None,
+                 version=None):
     binary = tmp_path / "binary"
     expected_args = dict(repo_path=str(tmp_path), mode="full", persistence=False)
     if index_policy is not None:
@@ -98,7 +99,10 @@ def _fake_worker(tmp_path, monkeypatch, *, error=False, rc=0, variant="", index_
     monkeypatch.setattr(worker, "BUILD", hashlib.sha256(binary.read_bytes()).hexdigest())
     digest, = qualify_bytes(monkeypatch, worker.qualified_release, binary.read_bytes())
     records = dict(worker.RELEASES)
-    records[digest] = MappingProxyType(dict(records[digest], index_policy=index_policy))
+    record = dict(records[digest], index_policy=index_policy)
+    if version:
+        record.update(version=version, worker=f"v{version}-stock-worker")
+    records[digest] = MappingProxyType(record)
     monkeypatch.setattr(worker, "RELEASES", MappingProxyType(records))
     managed = runpy.run_path(str(HELPER.parents[1] / "codebase_managed.py"))
     qualify_bytes(monkeypatch, managed["qualified_release"], binary.read_bytes())
@@ -131,6 +135,33 @@ def test_release_policy_reaches_executable(tmp_path, monkeypatch, files, source)
     policy = MappingProxyType(dict(index_max_files=files, index_max_source_mb=source))
     _fake_worker(tmp_path, monkeypatch, index_policy=policy)
     assert worker._execute_stock_worker(tmp_path / "settings", _args(tmp_path), worker.JOB_CAP) == 0
+
+
+@pytest.mark.parametrize(("rss", "duration"), [
+    ("6144", "3600"), ("64", "1"), ("1048576", "86400"), ("off", "off"),
+])
+def test_four_key_worker_policy_reaches_executable(tmp_path, monkeypatch, rss, duration):
+    policy = MappingProxyType(dict(index_max_files="21200", index_max_source_mb="300",
+                                   index_max_rss_mb=rss, index_max_duration_seconds=duration))
+    _fake_worker(tmp_path, monkeypatch, index_policy=policy, version="0.13.0")
+    assert worker._execute_stock_worker(tmp_path / "settings", _args(tmp_path), worker.JOB_CAP) == 0
+
+
+@pytest.mark.parametrize("update", [
+    {"index_max_rss_mb": "63"}, {"index_max_rss_mb": "1048577"},
+    {"index_max_duration_seconds": "86401"}, {"index_max_duration_seconds": "0"},
+    {"index_max_duration_seconds": 60}, {"index_max_rss_mb": "６４"},
+    {"unknown": "1"}, {}, None,
+])
+def test_four_key_worker_requires_exact_limits(tmp_path, monkeypatch, update):
+    policy = dict(index_max_files="21200", index_max_source_mb="300")
+    if update:
+        policy.update(index_max_rss_mb="6144", index_max_duration_seconds="3600")
+        policy.update(update)
+    _fake_worker(tmp_path, monkeypatch, index_policy=None if update is None else MappingProxyType(policy),
+                 version="0.13.0")
+    with pytest.raises(ValueError, match="worker index policy"):
+        worker.worker_request({"build": worker.BUILD, "main": str(tmp_path)}, _args(tmp_path))
 
 
 @pytest.mark.parametrize("policy", [
