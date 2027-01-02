@@ -70,6 +70,10 @@ src/genesis/identity/.staging/
 # Task-scoped notepad (ephemeral, seeded per-task in worktrees)
 TASK_NOTEPAD.md
 config/*.local.yaml
+
+# Private plaintext staging used by authenticated backup restore.
+.gpg-restore-credentials/
+.gpg-restore-????????
 # Install-specific generated state — regenerated from the DB by seed_procedures.py
 # / the procedure promoter; must not ship a stale cache whose IDs aren't DB rows.
 config/procedure_triggers.yaml

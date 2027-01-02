@@ -78,7 +78,7 @@ def test_rejects_bad_backups_without_publishing(packets, tmp_path, interface, fa
             with ci.decrypt_backup_stream(source, password, tmp_path) as stream:
                 stream.read(1)  # Early evidence still needs the complete integrity trailer.
     assert target.read_bytes() == b"previous backup must survive"
-    assert not list(tmp_path.glob(".gpg-restore-*"))
+    assert not list(tmp_path.glob(".gpg-restore-credentials/*.tmp"))
 
 
 def test_file_and_stream_positive_preserve_exact_bytes(packets, tmp_path):

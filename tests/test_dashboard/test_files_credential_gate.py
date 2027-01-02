@@ -58,6 +58,8 @@ def app(monkeypatch, tmp_path):
     [
         ".credentials.json",  # the real Claude Code file; the dot defeats the list
         "internal_api_token",  # the bearer the mutation gate accepts
+        ".gpg-restore-abcd1234",
+        ".gpg-restore-credentials/restore-abcd1234.tmp",
     ],
 )
 def test_credential_files_are_never_allowed(tmp_path, monkeypatch, name):
@@ -72,6 +74,7 @@ def test_credential_files_are_never_allowed(tmp_path, monkeypatch, name):
     monkeypatch.setattr(files_mod, "_ALLOWED_ROOTS", [root])
 
     target = root / name
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("pretend-credential")
 
     assert files_mod._is_allowed(target) is False, f"{name} is readable through the file browser"
