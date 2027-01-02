@@ -224,21 +224,30 @@ def test_competing_edits_and_io_errors(tmp_path, paths, monkeypatch, failure):
         raise OSError("unavailable")
 
     publish = setup._publish
+    reached = []
 
     def race(*args):
         if failure in ("existing", "create"):
             save(path, {"other": 1})
         if failure == "global":
             save(glob, {"mcpServers": {"genesis-memory": {}}})
+        if failure == "replace":
+            # Only the settings rename fails: the backup's own rename must
+            # succeed, or the fault fires before publication is ever reached.
+            monkeypatch.setattr(setup.os, "replace", fail)
+        reached.append(failure)
         publish(*args)
 
     monkeypatch.setattr(setup, "_publish", race)
     if failure == "backup":
         monkeypatch.setattr(setup, "_backup", fail)
-    if failure == "replace":
-        monkeypatch.setattr(setup.os, "replace", fail)
-    with pytest.raises((ValueError, OSError)):
+    # Pin the exception each fault must produce, so a recheck rejection cannot
+    # stand in for the failed rename or backup this case injects.
+    raised = (pytest.raises(OSError, match="unavailable") if failure in ("backup", "replace")
+              else pytest.raises(ValueError, match="settings or configuration changed"))
+    with raised:
         setup.setup(tmp_path)
+    assert reached == ([] if failure == "backup" else [failure])
     expected = {"other": 1} if failure in ("existing", "create") else {"old": True}
     assert json.loads(path.read_text()) == expected
     assert not list(path.parent.glob(".genesis-*"))
