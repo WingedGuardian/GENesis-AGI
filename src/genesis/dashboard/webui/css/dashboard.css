@@ -194,6 +194,13 @@
       overflow: hidden;
     }
 
+    /* The overview's deployed-state line: a button, so it takes keyboard focus. */
+    .deployed-shortcut {
+      display: block; width: 100%; padding: 0.5rem 1rem; text-align: left;
+      color: inherit; font: inherit; cursor: pointer;
+    }
+    .deployed-shortcut:focus-visible { outline: 2px solid var(--color-text); outline-offset: 2px; }
+
     .panel-header {
       padding: 0.75rem 1rem;
       font-weight: 600;

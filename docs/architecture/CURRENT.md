@@ -6547,6 +6547,42 @@ logger or unrelated exceptions with copied text and no provenance.
   in src/ reads the manifest), both bounded the same way; on `live` the
   behind-count, tier-2 and host drift are measured from merge-base(HEAD,
   origin/main), because the engine's `switch -C live <sha>` sets no upstream.
+  `snapshots/deployed_state.py` = the dashboard's "What this machine runs" card
+  (`GET /api/genesis/deployed-state`, Backup & Updates tab, one line on the
+  overview): the serving commit and the server's step with the checkout from
+  `deploy_code_only.sh status` (its `serving:` line through the engine's
+  `parse_serving`, its `bracket:` token), every commit the checkout holds or the
+  server runs that origin/main does not (each on disk, running or both, labelled
+  with the `live` candidate and PR that carries it, or "live rebuild merge" /
+  "local commit"), behind/ahead, origin/main's read time as a lower bound (the
+  tracking ref's reflog and a FETCH_HEAD naming main), the engine's listed
+  candidates (with `pr`, held or not, and "content already in origin/main" from a
+  `merge-tree` against origin/main), a leftover `live` branch, edits and the host
+  Guardian through deploy health's own collectors (no Guardian configured reads
+  as none here). No network; the only writes are the unreachable objects
+  `merge-tree` stores, as deploy health's squash check does. 2-3 s. `collect()`
+  reads the reading's `identity()` (HEAD, origin/main, live and local main,
+  genesis-server's InvocationID, whether an update's state files exist, the stat
+  of the deploy manifest and of the host's state file) before and after it reads:
+  equal, the reading is `settled`; unequal, it reads once more; still unequal,
+  the server step, behind/ahead, the commits not on origin/main, the live rows and
+  the host row read unknown ("the checkout moved while it was read"). The status
+  script's HEAD is also compared with the checkout's. The route keeps a settled
+  reading 30 s and serves it, queued requests included, only while a fresh
+  identity equals the one it read (an unreadable identity leaves it to the TTL;
+  worktree edits are TTL-bounded); the page shows the reading's time and applies
+  only the newest reply. An engine manifest state other than ok/absent leaves the
+  listed candidates unknown. The update check retires the kept reading without
+  waiting for a reading in progress. Git reads are typed (a value;
+  absent by git's documented rc 1; or failed, with a reason), so a failed read is
+  never taken for "not there". An unreadable part is `None` with a reason;
+  `verdicts()` gives each card row ok, attention or unknown (ok only for what the
+  reading established), and `facts()` computes every count once as a known part
+  plus an unknown remainder, with the words the card and the overview show (a
+  bare number only when nothing is unknown, "?" when nothing is known, the
+  remainder named otherwise); the page renders only verdicts and facts. Detail
+  goes to the internal bearer or `is_authenticated` callers (the terminal's door);
+  everyone else gets `summary()`: the facts without their reasons, and the verdicts.
   **Total-cessation detection** (`observability/liveness.py`,
   and for outreach a deliberately channel-INDEPENDENT heartbeat in
   `outreach/heartbeat.py`): a subsystem that stops entirely emits nothing, so

@@ -87,6 +87,16 @@ _CGROUP_IO_LABEL = (
     "a label in the inert-IO-setting note naming where IOWeight is set; never run or read"
 )
 
+#: The dashboard's deployed-state card runs the status mode and loads the engine's
+#: parse_serving afresh on each reading, read-only and for display only, as deploy
+#: health runs the engine's list --json below.
+_DEPLOYED_STATE = (
+    "listing it would put the deploy script and the engine into the bracket token they "
+    "produce, voiding every validation token on any change to them; it is run (`status`, "
+    "read-only) and loaded afresh per dashboard deployed-state reading, and no validated "
+    "behaviour depends on it"
+)
+
 EXEMPT: dict[tuple[str, str], str] = {
     ("dashboard/routes/updates.py", "scripts/update.sh"): _UPDATER,
     ("board/launcher/__init__.py", "scripts/hooks/builder_guard.py"): (
@@ -161,6 +171,8 @@ EXEMPT: dict[tuple[str, str], str] = {
         "behaviour depends on it, and listing it would put the whole engine into the "
         "validation token"
     ),
+    ("observability/snapshots/deployed_state.py", "scripts/deploy_code_only.sh"): _DEPLOYED_STATE,
+    ("observability/snapshots/deployed_state.py", "scripts/deploy_candidates_core.py"): _DEPLOYED_STATE,
     ("guardian/watchdog.py", "scripts/install_guardian.sh"): _GUARDIAN,
     ("guardian/watchdog.py", "scripts/guardian-gateway.sh"): _GUARDIAN,
     ("guardian/watchdog.py", "scripts/lib/host_swap.sh"): _GUARDIAN,

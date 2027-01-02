@@ -282,6 +282,14 @@
 
         // ── Update state ─────────────────────────────────────────
         updateStatus: null,
+        // What this machine runs and holds that origin/main does not
+        // (/api/genesis/deployed-state): the full reading, or counts only.
+        deployedState: null,
+        _deployedStateInterval: null,
+        // Each fetch's sequence number, and the newest one applied: a slower,
+        // older reply never overwrites a newer reading or error.
+        _deployedSeq: 0,
+        _deployedApplied: 0,
         updateProgress: null,
         _updating: false,
         _updateReconnecting: false,
@@ -469,7 +477,7 @@
 
         // Tab management
         _TAB_INTERVALS: {
-          overview:  ["_cognitiveInterval", "_ekInterval", "_modulesInterval"],
+          overview:  ["_cognitiveInterval", "_ekInterval", "_modulesInterval", "_deployedStateInterval"],
           chat:      ["_commsInterval", "_approvalsInterval"],
           internals: ["_awarenessInterval", "_routingInterval", "_jobHealthInterval", "_activityInterval", "_sessionsInterval"],
           config:    [],
@@ -482,7 +490,7 @@
           memory:    [],
           knowledge: [],
           campaigns: ["_campaignsInterval"],
-          backup:    [],
+          backup:    ["_deployedStateInterval"],
           sessions:  ["_ccSessionsTabInterval"],
           "zero-drop": ["_zeroDropInterval"],
           board:     ["_boardInterval"],
@@ -617,6 +625,10 @@
               this._cognitiveInterval = setInterval(() => this.fetchCognitive(), 60000);
               this._ekInterval = setInterval(() => this.fetchEssentialKnowledge(), 120000);
               this._modulesInterval = setInterval(() => { this.fetchModules(); this.fetchProvidersDetail(); }, 30000);
+              // Every activation reads again: the interval stopped while away.
+              this.fetchDeployedState();
+              // The route keeps a reading 30 s; a minute is often enough for one line.
+              this._deployedStateInterval = setInterval(() => this.fetchDeployedState(), 60000);
               break;
             case "internals":
               if (first) { this.fetchAwarenessSignals(); this.fetchOperationalVitals(); this.fetchAutonomyConfig(); this.fetchAutonomousCliPolicy(); this.fetchRoutingConfig(); this.fetchJobHealth(); this.fetchSchedulerData(); this.fetchEvalMetrics(); this.fetchApprovals(); this.fetchActivity(); this.fetchSessions(); }
@@ -716,6 +728,9 @@
               break;
             case "backup":
               if (first) { this.fetchBackupStatus(); this.fetchBackupConfig(); this.fetchUpdateStatus(); this.fetchUpdateProgress(); }
+              this.fetchDeployedState();
+              // Kept fresh while the tab is open: an update or a deploy changes it.
+              this._deployedStateInterval = setInterval(() => this.fetchDeployedState(), 60000);
               break;
             case "sessions":
               if (first) { this.fetchSessionsTab(); }
@@ -2486,6 +2501,76 @@
             }
           } catch (e) { alert("Server unreachable — is Genesis running?"); }
           this._checkingForUpdates = false;
+          this.fetchDeployedState();  // the check fetched origin/main
+        },
+        async fetchDeployedState() {
+          const seq = ++this._deployedSeq;
+          let next;
+          try {
+            const resp = await fetchApi("/api/genesis/deployed-state");
+            // A failed read replaces the last reading: an old one would still show green.
+            next = resp && resp.ok ? await resp.json() : { error: "the server did not answer" };
+          } catch (e) {
+            console.warn("Deployed state failed:", e);
+            next = { error: "the server could not be reached" };
+          }
+          // Judged after the body is parsed: only a reply newer than the last one
+          // applied (success or error) replaces it.
+          if (seq <= this._deployedApplied) return;
+          this._deployedApplied = seq;
+          this.deployedState = next;
+        },
+        // The reading's own time ("as of 14:05"), from read_at: the page shows
+        // how old a reading is and computes nothing else from it.
+        deployedAsOf() {
+          const d = this.deployedState;
+          const at = d && d.read_at ? new Date(d.read_at) : null;
+          if (!at || isNaN(at.getTime())) return "";
+          // The server's fixed words when the reading was not checked for
+          // changes, or changed while it was read.
+          const check = d.facts && d.facts.reading && d.facts.reading.words;
+          const when = "as of " + at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+          return check ? when + " (" + check + ")" : when;
+        },
+        // The server's facts block, the same in the full reading and the
+        // counts-only summary: every count and its words are computed there once,
+        // and the page only shows them.
+        deployedFacts() {
+          const d = this.deployedState;
+          if (!d || d.error || !d.facts) return null;
+          return { ...d.facts, verdict: d.verdict || {}, hidden: !!d.detail_hidden };
+        },
+        // The one formatter: a row's words as the server wrote them, "?" without them.
+        deployedWords(key) {
+          const f = this.deployedFacts();
+          const fact = f ? f[key] : null;
+          return fact && fact.words != null ? fact.words : "?";
+        },
+        // Why a row is unknown (full reading only; the summary carries no reasons).
+        deployedReason(key) {
+          const f = this.deployedFacts();
+          const fact = f ? f[key] : null;
+          return (fact && fact.reason) || "";
+        },
+        // A row's mark from the server's verdict (ok / attention / unknown): the
+        // page decides no green itself.
+        deployedMark(row) {
+          const f = this.deployedFacts();
+          const v = f ? f.verdict[row] : null;
+          if (v === "ok") return { text: "✔", style: "color:#4caf50" };
+          if (v === "attention") return { text: "●", style: "color:#f0ad4e" };
+          return { text: "?", style: "color:var(--color-text-secondary)" };
+        },
+        // One line for the overview; null until a reading arrives.
+        deployedLine() {
+          const f = this.deployedFacts();
+          if (!f) return this.deployedState && this.deployedState.error ? "Deployed state: could not be read" : null;
+          return f.line || null;
+        },
+        deployedAllGreen() {
+          const f = this.deployedFacts();
+          const rows = ["server", "not_on_main", "behind", "live", "dirty", "host_guardian"];
+          return !!f && rows.every((r) => f.verdict[r] === "ok");
         },
         async fetchUpdateProgress() {
           try {
@@ -2521,6 +2606,7 @@
               try { data = await resp.json(); } catch (e) { /* not JSON */ }
               alert("Failed: " + (data.error || "HTTP " + resp.status));
               this._updating = false;
+                this.fetchDeployedState();
               return;
             }
           } catch (e) { /* expected — server may restart */ }
@@ -2537,6 +2623,7 @@
                   && !prog.in_progress) {
                 clearInterval(poll);
                 this._updating = false;
+                this.fetchDeployedState();
                 await this.fetchUpdateStatus();
                 return;
               }
@@ -2544,6 +2631,7 @@
               if (prog.failed && !prog.in_progress) {
                 clearInterval(poll);
                 this._updating = false;
+                this.fetchDeployedState();
                 await this.fetchUpdateStatus();
                 return;
               }
@@ -2551,6 +2639,7 @@
               if (!prog.in_progress && prog.summary && prog.summary.startsWith("success")) {
                 clearInterval(poll);
                 this._updating = false;
+                this.fetchDeployedState();
                 await this.fetchUpdateStatus();
                 await this.fetchHealth();
                 return;
@@ -2561,6 +2650,7 @@
                 if (resp && resp.ok) {
                   clearInterval(poll);
                   this._updating = false;
+                this.fetchDeployedState();
                   await this.fetchUpdateStatus();
                   await this.fetchHealth();
                   return;
@@ -2571,6 +2661,7 @@
                 if (seenInProgress || Date.now() - start > 30000) {
                   clearInterval(poll);
                   this._updating = false;
+                this.fetchDeployedState();
                   alert("Update process ended without completing.\nCheck server logs for status.");
                   await this.fetchUpdateStatus();
                   return;
