@@ -1,0 +1,1 @@
+- The background database check after a clean restart now passes the data-folder setting exactly as the server reads it, so a setting that steps out of a symbolic link with '..' no longer points the check at another folder. A restore now also stops that check while it is starting or stopping, instead of refusing on its open database.
