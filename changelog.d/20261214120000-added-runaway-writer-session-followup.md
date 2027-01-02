@@ -1,0 +1,1 @@
+- Runaway-file pages now name each writing process and its owning Claude Code session (captured at page time, from process ancestry with a path fallback), and a follow-up page closes the page when the named writers have exited and the file is gone or has stopped growing.

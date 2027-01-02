@@ -81,6 +81,7 @@ _RUNTIME_FRESH_SCRIPTS=(
     scripts/lib/watchgod_records.sh       # sourced by tmp_watchgod.sh
     scripts/lib/watchgod_reserve.sh       # sourced by tmp_watchgod.sh
     scripts/lib/watchgod_runaway.sh       # sourced by tmp_watchgod.sh
+    scripts/lib/watchgod_runaway_followup.sh # sourced by watchgod_runaway.sh
     scripts/lib/wg_proc.py                # run by watchgod_runaway.sh (and watchgod_act.sh) to read /proc
     scripts/lib/watchgod_signal.sh        # sourced by tmp_watchgod.sh
     scripts/lib/db_contain.sh             # sourced by db_integrity_check.sh (its contain step)

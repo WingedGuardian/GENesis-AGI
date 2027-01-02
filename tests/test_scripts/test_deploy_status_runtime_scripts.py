@@ -821,6 +821,7 @@ _FRESH = (
     "scripts/lib/watchgod_records.sh",
     "scripts/lib/watchgod_reserve.sh",
     "scripts/lib/watchgod_runaway.sh",
+    "scripts/lib/watchgod_runaway_followup.sh",
     "scripts/lib/wg_proc.py",
     "scripts/lib/watchgod_signal.sh",
     "scripts/lib/db_contain.sh",

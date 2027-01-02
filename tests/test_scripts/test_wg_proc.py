@@ -437,6 +437,155 @@ def test_chain_skips_malformed_lines(tmp_path):
     assert _chain(tmp_path, "x 1\n100\n100 5a\n") == []
 
 
+# ── pageinfo: owning session at page time (never a command line) ──
+
+
+def _cmdline_of(proc: Path, pid: int, argv: list[str]) -> None:
+    (proc / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+
+
+def test_pageinfo_names_the_claude_ancestors_session_and_no_command_line(tmp_path, monkeypatch):
+    """Issue #5355: claude (100) -> bash (200) -> python (201). The session
+    its claude holds is read through the writers' own handles; the writer's
+    command line is never in the row, whatever it carries."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    _cfake(tmp_path, 100, b"claude", 1, 500)
+    _cfake(tmp_path, 200, b"bash", 100, 2000)
+    _cfake(tmp_path, 201, b"python", 200, 2010)
+    _cmdline_of(tmp_path, 100, ["claude", "--session-id", "11111111-1111-4111-8111-111111111111"])
+    _cmdline_of(tmp_path, 200, ["bash", "-c", "pip install bigwheel"])
+    _cmdline_of(
+        tmp_path, 201,
+        ["python", "-m", "pip", "install", "--token", "supersecretvalue",
+         "https://user:hunter2pass@example.com/big.whl"],
+    )
+    rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 2010"])]
+    assert rows == [["201", "2010", "100", "500", "11111111-1111-4111-8111-111111111111"]]
+    joined = "\t".join(rows[0])
+    assert "supersecretvalue" not in joined and "hunter2pass" not in joined
+    assert "pip" not in joined
+
+
+def test_pageinfo_reads_the_session_from_the_registry(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    _cfake(tmp_path, 100, b"claude", 1, 500)
+    _cfake(tmp_path, 201, b"python", 100, 2010)
+    _cmdline_of(tmp_path, 100, ["claude"])
+    _cmdline_of(tmp_path, 201, ["python", "-m", "pip"])
+    home = tmp_path / "home"
+    reg = home / ".claude" / "sessions"
+    reg.mkdir(parents=True)
+    (reg / "100.json").write_text(
+        '{"pid": 100, "sessionId": "sess-reg", "procStart": "500"}'
+    )
+    monkeypatch.setenv("HOME", str(home))
+    rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 2010"])]
+    assert rows[0][2:] == ["100", "500", "sess-reg"]
+
+
+def test_pageinfo_a_stale_registry_entry_names_no_session(tmp_path, monkeypatch):
+    """A registry entry whose procStart disagrees with the claude read is
+    another process's entry (a recycled pid): believed for nothing."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    _cfake(tmp_path, 100, b"claude", 1, 500)
+    _cfake(tmp_path, 201, b"python", 100, 2010)
+    _cmdline_of(tmp_path, 100, ["claude"])
+    _cmdline_of(tmp_path, 201, ["python"])
+    home = tmp_path / "home"
+    reg = home / ".claude" / "sessions"
+    reg.mkdir(parents=True)
+    (reg / "100.json").write_text(
+        '{"pid": 100, "sessionId": "sess-stale", "procStart": "999"}'
+    )
+    monkeypatch.setenv("HOME", str(home))
+    rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 2010"])]
+    assert rows[0][4] == "", "the claude ancestor is found; its session is not guessed"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        # Attached short option: a separate-token scrubber misses this form.
+        ["curl", "-ualice:private-password", "https://example.com/big.whl"],
+        # Credential inside a single shell string: not separate argv tokens.
+        ["bash", "-c", "curl -u alice:private-password https://example.com/big.whl"],
+        ["bash", "-c", "pip install https://user:hunter2pass@example.com/big.whl"],
+        ["python", "-m", "pip", "install", "--token=supersecretvalue", "x" * 400],
+        ["bash", "-c", "echo line\n" * 3000],
+    ],
+)
+def test_pageinfo_never_emits_the_writers_command_line(tmp_path, argv):
+    """A page names a process, never its arguments: no credential form --
+    attached option, shell string, URL password, labelled flag -- and no
+    unbounded/multiline argument reaches the row at all. There is no
+    scrubber to fail open: the argv is simply not output."""
+    _cfake(tmp_path, 201, b"bash", 1, 2010)
+    _cmdline_of(tmp_path, 201, argv)
+    rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 2010"])]
+    assert rows == [["201", "2010", "-", "-", ""]]
+    joined = "\t".join(rows[0])
+    for secret in ("private-password", "alice", "hunter2pass", "supersecretvalue", "echo"):
+        assert secret not in joined
+
+
+def test_pageinfo_empty_writer_cmdline_keeps_every_field(tmp_path, monkeypatch):
+    """The writer's cmdline is empty/unreadable but its ancestry is not:
+    every field still lands in its own column (no placeholder command line
+    shifting the claude pid/session), now that the row carries no command
+    line at all."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    _cfake(tmp_path, 100, b"claude", 1, 500)
+    _cfake(tmp_path, 201, b"python", 100, 2010)
+    _cmdline_of(tmp_path, 100, ["claude", "--session-id", "22222222-2222-4222-8222-222222222222"])
+    # 201 has no cmdline file at all.
+    rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 2010"])]
+    assert rows == [["201", "2010", "100", "500", "22222222-2222-4222-8222-222222222222"]]
+
+
+def test_pageinfo_walks_through_the_comm_status_fallback(tmp_path):
+    """No stat records (the runaway tests' fake holders): comm and PPid from
+    status, through the same handle, still walk to the claude ancestor."""
+    for pid, comm, ppid, argv in (
+        (100, "claude", 1, ["claude", "--session-id", "33333333-3333-4333-8333-333333333333"]),
+        (201, "python", 100, ["python", "-m", "pip", "install", "bigwheel"]),
+    ):
+        d = tmp_path / str(pid)
+        d.mkdir()
+        (d / "comm").write_text(comm + "\n")
+        (d / "status").write_text(f"Name:\t{comm}\nPPid:\t{ppid}\n")
+        _cmdline_of(tmp_path, pid, argv)
+    rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 -"])]
+    assert rows == [["201", "?", "100", "?", "33333333-3333-4333-8333-333333333333"]]
+
+
+def test_pageinfo_takes_only_a_session_identifier_from_argv(tmp_path, monkeypatch):
+    """--resume/-r also take free text: argument text is never returned as a
+    session, and nothing after `--` is read, whatever form it has."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    _cfake(tmp_path, 100, b"claude", 1, 500)
+    _cfake(tmp_path, 201, b"python", 100, 2010)
+    _cmdline_of(tmp_path, 201, ["python"])
+
+    def session() -> str:
+        return wg.pageinfo(str(tmp_path), ["201 2010"])[0].split("\t")[4]
+
+    _cmdline_of(tmp_path, 100, ["claude", "--resume", "secret prompt text"])
+    assert session() == ""
+    _cmdline_of(tmp_path, 100, ["claude", "-r", "a/big.whl"])
+    assert session() == ""
+    _cmdline_of(tmp_path, 100, ["claude", "--", "--resume=55555555-5555-4555-8555-555555555555"])
+    assert session() == ""
+    _cmdline_of(tmp_path, 100, ["claude", "--resume=55555555-5555-4555-8555-555555555555"])
+    assert session() == "55555555-5555-4555-8555-555555555555"
+
+
+def test_pageinfo_a_recycled_pid_shows_no_other_processs_ancestry(tmp_path):
+    _cfake(tmp_path, 201, b"python", 1, 2010)
+    _cmdline_of(tmp_path, 201, ["python", "-m", "pip"])
+    rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 9999"])]
+    assert rows == [["201", "9999", "-", "-", ""]]
+
+
 def test_chain_says_gone_when_the_process_itself_exits_mid_walk(tmp_path, monkeypatch):
     """Its own re-read after the parent was read finds it gone: gone, not
     unknown (unknown would veto the whole response)."""
