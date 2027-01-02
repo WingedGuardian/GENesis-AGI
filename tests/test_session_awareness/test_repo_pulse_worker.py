@@ -1097,3 +1097,128 @@ async def test_open_pr_lane_failure_keeps_merged_lane_and_records(
     assert runs, "merged lane must still record a run row despite the open-PR failure"
     assert not (pulse_root / "open_prs.json").exists()  # no cache written on error
     assert any("open_pr_lane" in (r.get("detail") or "") for r in runs)
+
+
+# ── spec link lane (spec-tracking spec, Part C; A-24, A-26, AM-3) ──────────
+
+
+@pytest.mark.asyncio
+async def test_link_lane_runs_when_nothing_new_merged(
+    pulse_root, db_path, monkeypatch, live_mode, _no_live_spec_link_read
+):
+    # A-24: the merged lanes return early on a run with no new merges; links
+    # change when a PR opens or closes, so the link read must still happen.
+    _write_cursor_file(pulse_root, last_merged_at=MERGED_NEW)
+    out = await _run(
+        db_path, monkeypatch, gh=_gh([_pr(merged=MERGED_OLD)]), open_gh=_open_gh([], repo="o/r")
+    )
+    assert out["status"] == "no_new_prs"
+    assert len(_no_live_spec_link_read) == 1
+    call = _no_live_spec_link_read[0]
+    assert call["db_path"] == db_path and call["root"] == pulse_root and call["repo"] == "o/r"
+
+
+@pytest.mark.asyncio
+async def test_link_lane_gets_no_repo_when_the_open_pr_lane_failed(
+    pulse_root, db_path, monkeypatch, live_mode, _no_live_spec_link_read
+):
+    await _run(db_path, monkeypatch, gh=_gh([_pr()]), open_gh=_open_gh([], error="boom"))
+    assert _no_live_spec_link_read[0]["repo"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["off", "kill_switch", "debounced"])
+async def test_link_lane_does_not_run_when_the_worker_does_not(
+    pulse_root, db_path, monkeypatch, _no_live_spec_link_read, stop
+):
+    # A-26 (mode off, kill switch) and AM-3 (a debounced call is not a run).
+    monkeypatch.setattr(rpw, "effective_mode", lambda: "off" if stop == "off" else "live")
+    if stop == "kill_switch":
+        monkeypatch.setenv("GENESIS_REPO_PULSE_DISABLED", "1")
+    if stop == "debounced":
+        _write_cursor_file(pulse_root, last_run_ts=datetime.now(UTC).isoformat())
+    await _run(db_path, monkeypatch, gh=_gh([_pr()]), force=stop != "debounced")
+    assert _no_live_spec_link_read == []
+
+
+@pytest.mark.asyncio
+async def test_a_raising_link_lane_never_stops_the_run(pulse_root, db_path, monkeypatch, live_mode):
+    async def boom(*a, **k):
+        raise RuntimeError("link lane exploded")
+
+    monkeypatch.setattr(rpw, "run_link_read", boom)
+    await _seed_item(db_path)
+    out = await _run(db_path, monkeypatch, gh=_gh([_pr(body=f"Ledger: {ITEM}")]))
+    assert out["status"] == "ok" and out["absorbed"] == [ITEM]
+    assert all("link" not in (r.get("detail") or "") for r in await _runs(db_path))
+
+
+def _search_runner(items):
+    async def run(argv):
+        page = int(next(a for a in argv if a.startswith("page=")).split("=")[1])
+        chunk = items[(page - 1) * 100 : page * 100]
+        return (
+            0,
+            json.dumps({"total_count": len(items), "incomplete_results": False, "items": chunk}),
+            "",
+        )
+
+    return run
+
+
+@pytest.mark.asyncio
+async def test_the_real_link_lane_writes_rows_and_its_record(
+    pulse_root, db_path, monkeypatch, live_mode
+):
+    from genesis.session_awareness import repo_pulse_gh, spec_links
+
+    links_migration = importlib.import_module("genesis.db.migrations.20261231025050_spec_pr_links")
+    async with aiosqlite.connect(str(db_path)) as db:
+        await links_migration.up(db)
+        await db.commit()
+    monkeypatch.setattr(rpw, "run_link_read", spec_links.run_link_read)
+    item = {
+        "number": 9,
+        "state": "open",
+        "body": "Spec: a-design.md",
+        "pull_request": {"merged_at": None},
+    }
+    monkeypatch.setattr(repo_pulse_gh, "_default_runner", _search_runner([item]))
+    await _run(db_path, monkeypatch, gh=_gh([_pr()]), open_gh=_open_gh([], repo="owner/repo"))
+    async with aiosqlite.connect(str(db_path)) as db:
+        cur = await db.execute("SELECT repo, spec_name, pr_number, pr_state FROM spec_pr_links")
+        assert await cur.fetchall() == [("owner/repo", "a-design.md", 9, "open")]
+    record = json.loads((pulse_root / spec_links.RECORD_FILENAME).read_text())
+    assert record["last"]["outcome"] == "complete" and record["complete"]["n_rows"] == 1
+
+
+@pytest.mark.asyncio
+async def test_the_read_record_survives_the_other_lanes_and_retention(
+    pulse_root, db_path, monkeypatch, live_mode
+):
+    # A-25: nothing else the worker writes, and no retention run, removes it.
+    from genesis.session_awareness import spec_links
+
+    pulse_root.mkdir(parents=True, exist_ok=True)
+    record = pulse_root / spec_links.RECORD_FILENAME
+    record.write_text('{"version": 1, "complete": {"at": "2026-12-01T00:00:00+00:00"}}')
+    before = record.read_bytes()
+    await _seed_item(db_path)
+    await _run(db_path, monkeypatch, gh=_gh([_pr(body=f"Ledger: {ITEM}")]), open_gh=_open_gh([]))
+    async with aiosqlite.connect(str(db_path)) as db:
+        await pulse_crud.prune_repo_pulse(db, older_than_days=1, now="2099-01-01T00:00:00+00:00")
+    assert (pulse_root / rpw.CURSOR_FILENAME).exists()  # the other lanes did write
+    assert record.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_no_link_read_while_another_run_holds_the_lock(
+    pulse_root, db_path, monkeypatch, live_mode, _no_live_spec_link_read
+):
+    # AM-3: a lock-busy call is not a run.
+    pulse_root.mkdir(parents=True, exist_ok=True)
+    with open(pulse_root / rpw.LOCK_FILENAME, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        out = await _run(db_path, monkeypatch, gh=_gh([_pr()]))
+    assert out == {"status": "lock_busy"}
+    assert _no_live_spec_link_read == []
