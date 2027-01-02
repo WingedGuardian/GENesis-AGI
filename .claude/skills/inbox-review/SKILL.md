@@ -111,8 +111,10 @@ Do not let a deep dive interrupt the remaining batch review.
 ## Record actual decisions and finish honestly
 
 As the review proceeds, use the existing per-review document convention:
-`~/.genesis/output/specs/YYYY-MM-DD-<note>-review-outcomes-design.md`. Update an
-existing review's document rather than making a second tracking system. Start
+`~/.genesis/output/specs/YYYY-MM-DD-<note>-review-outcomes-design.md`, created
+once with `python3 scripts/spec_header.py new <note>-review-outcomes "<title>"`,
+which writes it with a draft header. Update an existing review's document
+rather than making a second tracking system. Start
 with verified Genesis defects; each acted-on item carries source evaluation,
 what/why, actual owner verdict, why-not-adopt, acceptance and tracker. Keep WATCH
 and IGNORE decisions at the bottom, with queued deep dives and undecided items.

@@ -64,11 +64,22 @@ that has outgrown the entry stops and goes to the owner.
    owner's words. (The question budget and the clarification log are adapted
    from spec-kit; the notice is `references/LICENSE-spec-kit.md`.) Before any
    claim that Genesis lacks something, read `references/existing-capabilities.md`.
+   A spec session settles what is wanted and why. It checks how the change
+   could be made only far enough to know the ask fits what exists; the build
+   plan settles the rest.
 2. **Search for what can be adopted.** Run the `evaluate` skill for any
    external candidate. When the spec would add repo-local code that decides
    something about a pull request, read `references/github-native.md` first.
-3. **Write the spec**, outside the repo, at
-   `~/.genesis/output/specs/YYYY-MM-DD-<topic>-design.md`. Read the core's "Due
+3. **Write the spec**, outside the repo. Create the spec with
+   `python3 scripts/spec_header.py new <topic> "<title>"`, which names it
+   `<today>-<topic>-design.md` in the specs folder (`~/.genesis/output/specs`),
+   the only place a spec goes, and writes its header with `status: draft`.
+   Change a header field only with
+   `python3 scripts/spec_header.py set <spec> <field> <value>`. Header lines are
+   written by sessions with this command, never by the owner; write `parked`
+   only on the owner's word in conversation. A revision too large for an
+   amendment is a new spec created with `new`, and the old spec's status
+   becomes `superseded by <new file name>`. Read the core's "Due
    diligence before building" and `genesis-development/references/due-diligence.md`
    before writing its confidence and premise answers, and `build-session`'s
    "Generalizability Gate" before it names where code runs. Every spec carries
@@ -93,9 +104,9 @@ that has outgrown the entry stops and goes to the owner.
 5. **Get one architect review** of the finished spec (the core's
    "Architecture Review"). Re-derive its findings before folding them in, then
    run step 4 again.
-6. **Get the owner's approval**, then set the spec's frontmatter
-   `status: approved`, with the date and the owner's words. A status counts by
-   its first word.
+6. **Get the owner's approval**, then set the status with
+   `python3 scripts/spec_header.py set <spec> status "approved <date> (<owner's words>)"`.
+   A status counts by its first word.
 7. **Save the final analysis report**: run `spec-analyze.md` once more on the
    approved text and save it once as `<spec stem>.approved.analysis.md`, never
    overwritten. It is the authority for the spec's ids and its sha256; after
@@ -122,6 +133,9 @@ that has outgrown the entry stops and goes to the owner.
    carries no such line. The builder runs
    `references/spec-converge.md` against the spec before its PR
    (build-session, "Verify BEFORE the PR"), using the approved report's ids.
+
+Before answering what is waiting to be built, call the `spec_list` tool and
+answer from it.
 
 **A premise you stated behind one of the owner's answers turns out wrong** (a
 measurement, cost or behaviour you gave before they chose): stop, state the

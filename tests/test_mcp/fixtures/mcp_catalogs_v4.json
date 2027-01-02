@@ -2702,6 +2702,32 @@
       }
     },
     {
+      "name": "spec_list",
+      "title": "Spec List",
+      "description": "Every spec in the specs folder by state, with its pull requests and plans.\n\nCall this before answering what is waiting to be built. States, first match\nwins: dropped or superseded; status not readable; draft; unknown (the\npull-request links cannot be trusted right now: ``links.reason`` says why);\nbuilding (a linked pull request is open); verified; merged, not verified;\nstarted, PRs closed; approved, not started.\n\n``counts`` covers every spec beside the total; ``state`` narrows only the\n``specs`` listing. ``counts``, ``orphan_spec_names`` and\n``plans.without_a_listed_spec`` are null when ``specs_complete`` is false: the\nspecs folder, or a file in it, could not be read (``unreadable_files`` names\nit), so which files are specs is not known. Also returns the plans that name each spec, plan\ncounts, ``Spec:`` names that match no spec, and ``strays``: spec- or\nplan-shaped files outside the specs and plans folders. Read-only.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      }
+    },
+    {
       "name": "subsystem_heartbeats",
       "title": "Subsystem Heartbeats",
       "description": "Last heartbeat time for each background subsystem. Detects silent deaths.",

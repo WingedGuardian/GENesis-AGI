@@ -113,6 +113,18 @@ the loop). The owner, or a validating session after the owner has
 reviewed the saved document and said to, closes the row with it and deletes the
 file.
 
+**A spec's `verified:` line.** When every item under a spec's `Definition of
+Verified` is met with evidence, or waived by the owner, and no pull request
+naming the spec is open, write the line with
+`python3 scripts/spec_header.py set <spec> verified "<UTC date or YYYY-MM-DDTHH:MMZ> <evidence path>"`,
+without asking the owner (owner, 2026-12-30). The evidence is a file under
+`~/.genesis/output/spec-verifications/` naming each item with its evidence or
+the owner's waiver. Never point it at a held closing document, which is
+deleted when it is released, or at anything under `~/tmp`; the command refuses
+both. A session that finds an item unmet on a spec whose line counts removes
+it (`python3 scripts/spec_header.py set <spec> verified --remove`) and says why in its
+report.
+
 **Lifting the hold, batch by batch.** The completeness receipt is the review a
 held document waits for; releasing it stays the owner's call, one batch at a
 time.
@@ -536,7 +548,9 @@ unattended slot waits forever.
 
 **Never, in standing mode:** close a record, deploy, merge, push, or edit a tracked file. The
 owner or a validating session keeps the server current; without deploys the loop
-finds nothing deployed and sleeps.
+finds nothing deployed and sleeps. Writing or removing a spec's `verified:` line
+with `scripts/spec_header.py` is allowed in standing mode (see "A spec's
+`verified:` line"); a spec file is not a tracked file.
 
 ---
 

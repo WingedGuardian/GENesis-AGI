@@ -375,3 +375,152 @@
         </template>
       </div>
     </div>
+
+    <!-- ═══════════════════════════════════════════════════════════
+         Panel: Specs and plans [Tab: zero-drop]
+
+         Every spec in the specs folder by state, with its pull requests and
+         plans, and spec- or plan-shaped files saved somewhere else. Its own
+         endpoint (`/api/genesis/zero-drop/specs`) and builder; the morning
+         report never calls it. It lists specs BY NAME, an owner exception to
+         the counts-only rule of the board above, for this part alone.
+
+         The same rule as above applies: a part that could not be READ never
+         looks like a part that found NOTHING. Unknown counts show as unknown,
+         and when the pull-request links cannot be trusted every approved spec
+         is listed as `unknown` with the reason. -->
+    <div class="panel" x-show="$store.genesisDashboard.activeTab === 'zero-drop'">
+      <div class="panel-header">
+        <span class="material-symbols-outlined">description</span>
+        Specs and plans
+        <button class="btn-sm" style="margin-left:auto;"
+                :disabled="['loading', 'refreshing'].includes($store.genesisDashboard.fetchState.specList?.state)"
+                @click="$store.genesisDashboard.fetchSpecList()">Refresh</button>
+      </div>
+      <div class="panel-body">
+        <template x-if="!$store.genesisDashboard.specListView">
+          <div style="font-size:0.8rem; color:var(--color-text-secondary);"
+               x-text="$store.genesisDashboard.fetchState.specList?.state === 'error'
+                       ? 'The spec list could not be loaded: ' + ($store.genesisDashboard.fetchState.specList?.error || '')
+                       : 'Loading the spec list…'"></div>
+        </template>
+        <template x-if="$store.genesisDashboard.refreshFailing('specList')">
+          <div style="font-size:0.8rem; color:#f0ad4e; margin-bottom:0.5rem;">
+            Refreshing the spec list is failing; the list below is from the last good read.
+          </div>
+        </template>
+        <template x-if="$store.genesisDashboard.specListView?.status === 'unavailable'">
+          <div style="font-size:0.8rem; color:#f0ad4e;" x-text="$store.genesisDashboard.specListView.reason"></div>
+        </template>
+        <template x-if="$store.genesisDashboard.specListView && $store.genesisDashboard.specListView.status !== 'unavailable'">
+          <div x-data="{ v() { return $store.genesisDashboard.specListView } }">
+
+            <!-- Where the PR links come from, and whether they can be trusted. -->
+            <div style="font-size:0.75rem; margin-bottom:0.6rem;">
+              <template x-if="v().links.trusted">
+                <span x-text="'Pull-request links from the complete read at ' + v().links.last_complete.at
+                              + ' (' + v().links.last_complete.repo + ')'"></span>
+              </template>
+              <template x-if="!v().links.trusted">
+                <span style="color:#f0ad4e;" x-text="'Pull-request links unknown: ' + v().links.reason"></span>
+              </template>
+              <template x-if="v().links.last_read && v().links.last_read.outcome === 'failed'">
+                <div style="color:#f0ad4e;"
+                     x-text="'Last read failed at ' + v().links.last_read.at + ': ' + v().links.last_read.reason"></div>
+              </template>
+            </div>
+
+            <!-- Specs by state: each count beside the total, each state's specs by name. -->
+            <!-- Counts are null when which files are specs is not known; the readable
+                 specs are still listed under their states, with no numbers. -->
+            <template x-if="v().counts === null">
+              <div style="font-size:0.8rem; color:#f0ad4e;"
+                   x-text="v().folders.specs.status === 'unknown'
+                           ? 'The specs folder could not be read (' + v().folders.specs.path + '): counts unknown'
+                           : 'A file in the specs folder could not be read (see below): counts unknown'"></div>
+            </template>
+            <div>
+                <template x-for="state in v().states" :key="state">
+                  <details style="font-size:0.8rem; margin:0.15rem 0;">
+                    <summary x-text="state + ': ' + (v().counts === null
+                                     ? (v().specs.length ? v().specs.filter(s => s.state === state).length + ' listed, count unknown' : 'count unknown')
+                                     : v().counts[state] + ' of ' + v().counts.total)"></summary>
+                    <template x-for="spec in v().specs.filter(s => s.state === state)" :key="spec.name">
+                      <div style="margin:0.2rem 0 0.2rem 1rem; font-size:0.75rem;">
+                        <span style="font-weight:600;" x-text="spec.name"></span>
+                        <span style="color:var(--color-text-secondary);"
+                              x-text="' · ' + (spec.age_days === null ? 'age unknown' : spec.age_days + ' days')"></span>
+                        <template x-for="mark in spec.marks" :key="mark">
+                          <span style="color:#f0ad4e;" x-text="' · ' + mark"></span>
+                        </template>
+                        <!-- `prs` is null when the links cannot be trusted: unknown, never "no PRs". -->
+                        <span x-show="spec.prs === null" style="color:#f0ad4e;"> · pull requests unknown</span>
+                        <span x-show="spec.prs && spec.prs.open.length" x-text="' · open #' + (spec.prs?.open || []).join(', #')"></span>
+                        <span x-show="spec.prs && spec.prs.merged.length" x-text="' · merged #' + (spec.prs?.merged || []).join(', #')"></span>
+                        <span x-show="spec.prs && spec.prs.closed.length" x-text="' · closed #' + (spec.prs?.closed || []).join(', #')"></span>
+                        <span x-show="spec.issues" x-text="' · issues #' + (spec.issues || []).join(', #')"></span>
+                        <span x-show="spec.replaced_by" x-text="' · replaced by ' + spec.replaced_by"></span>
+                        <span x-show="spec.verifications_closed !== undefined"
+                              x-text="' · verifications closed: ' + (spec.verifications_closed
+                                      ? spec.verifications_closed.closed + ' of ' + spec.verifications_closed.of
+                                      : 'unknown')"></span>
+                        <span x-show="spec.plans === null" style="color:#f0ad4e;"> · plans unknown</span>
+                        <template x-for="plan in (spec.plans || [])" :key="plan.name">
+                          <div style="margin-left:1rem; color:var(--color-text-secondary);"
+                               x-text="'plan ' + plan.name + ' (' + plan.status + ')'"></div>
+                        </template>
+                      </div>
+                    </template>
+                  </details>
+                </template>
+            </div>
+
+            <!-- Plans that name no listed spec, counted by their status word. -->
+            <div style="font-size:0.75rem; margin-top:0.6rem;">
+              <template x-if="v().plans.total === null">
+                <span style="color:#f0ad4e;">Plan counts unknown: a plans folder or plan file could not be read (see below).</span>
+              </template>
+              <template x-if="v().plans.total !== null">
+                <span x-text="v().plans.total + ' plans with a header; '
+                              + v().plans.neither_spec_form + ' carry neither spec: form; '
+                              + v().plans.no_header + ' plan files have no header. Not under a listed spec, by status: '
+                              + (v().plans.without_a_listed_spec === null
+                                 ? 'unknown while the set of specs is not fully read'
+                                 : Object.entries(v().plans.without_a_listed_spec).map(([k, n]) => k + ' ' + n).join(', '))"></span>
+              </template>
+            </div>
+
+            <!-- Spec: names in pull requests that match no listed spec. -->
+            <div style="font-size:0.75rem; margin-top:0.4rem;"
+                 x-text="v().orphan_spec_names === null
+                         ? (v().links.trusted
+                            ? 'Spec: names matching no spec: unknown while the set of specs is not fully read'
+                            : 'Spec: names matching no spec: unknown until the links can be trusted')
+                         : v().orphan_spec_names.length + ' Spec: name(s) in pull requests match no spec here'
+                           + (v().orphan_spec_names.length ? ': ' + v().orphan_spec_names.join(', ') : '')"></div>
+
+            <!-- Strays: spec- or plan-shaped files outside the one place for each. -->
+            <details style="font-size:0.75rem; margin-top:0.4rem;">
+              <summary x-text="v().strays.length + ' spec or plan file(s) outside the specs and plans folders'
+                               + (v().strays_complete ? '' : ' (incomplete: a searched folder could not be read)')"></summary>
+              <template x-for="stray in v().strays" :key="stray.path">
+                <div style="margin-left:1rem;" x-text="stray.path + ' (' + stray.kind + ')'"></div>
+              </template>
+            </details>
+
+            <!-- Files that could not be read. -->
+            <template x-for="path in (v().unreadable_files || [])" :key="path">
+              <div style="font-size:0.75rem; color:#f0ad4e;" x-text="'could not read ' + path"></div>
+            </template>
+
+            <!-- Folders that are missing or unreadable. -->
+            <template x-for="[key, f] in Object.entries(v().folders).filter(([k, f]) => f.status !== 'ok')" :key="key">
+              <div style="font-size:0.75rem; color:#f0ad4e;" x-text="key + ' folder ' + f.status + ': ' + f.path"></div>
+            </template>
+
+            <div style="font-size:0.65rem; color:var(--color-text-secondary); margin-top:0.6rem;"
+                 x-text="'computed ' + (v().computed_at || '')"></div>
+          </div>
+        </template>
+      </div>
+    </div>

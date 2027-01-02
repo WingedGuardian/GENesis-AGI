@@ -381,6 +381,7 @@
           watchlist: { state: "idle", lastSuccess: null, error: null },
           knowledgeRecent: { state: "idle", lastSuccess: null, error: null },
           zeroDrop: { state: "idle", lastSuccess: null, error: null },
+          specList: { state: "idle", lastSuccess: null, error: null },
           board: { state: "idle", lastSuccess: null, error: null },
         },
 
@@ -416,6 +417,11 @@
         _boardInterval: null,
         _boardFetchToken: 0,
         _boardSucceededToken: 0,
+        // The spec list's own pair (see fetchSpecList): it is a separate
+        // endpoint on the same tab, refreshed far less often.
+        _specListInterval: null,
+        _specListFetchToken: 0,
+        _specListSucceededToken: 0,
         _cockpitInterval: null,
         _commsInterval: null,
         _tracesInterval: null,
@@ -426,6 +432,8 @@
         zeroDropView: null,
         // Board tab: board_status's own output. `null` means NOT FETCHED.
         boardView: null,
+        // Zero-drop tab, spec part: build_spec_list's output. `null` means NOT FETCHED.
+        specListView: null,
 
         // Observations tab state
         observationsList: [],
@@ -484,7 +492,7 @@
           campaigns: ["_campaignsInterval"],
           backup:    [],
           sessions:  ["_ccSessionsTabInterval"],
-          "zero-drop": ["_zeroDropInterval"],
+          "zero-drop": ["_zeroDropInterval", "_specListInterval"],
           board:     ["_boardInterval"],
         },
 
@@ -681,6 +689,11 @@
               // the whole cost.
               this.fetchZeroDrop();
               this._zeroDropInterval = setInterval(() => this.fetchZeroDrop(), 60000);
+              // The spec list reads about 1,600 files per build, so it refreshes
+              // every 5 minutes, on entry and from its own button, not on the
+              // 60-second poll above.
+              this.fetchSpecList();
+              this._specListInterval = setInterval(() => this.fetchSpecList(), 300000);
               break;
             case "board":
               // Every entry, like zero-drop: the tab states how old its numbers
@@ -1363,6 +1376,30 @@
         // already installed a board must not mark a healthy transport broken.
         _newerRequestSucceeded(token) {
           return (this._zeroDropSucceededToken || 0) > token;
+        },
+
+        // ── Zero-drop tab, spec part ──────────────────────────────
+        // Same out-of-order guard as fetchZeroDrop, on its own tokens.
+        async fetchSpecList() {
+          const token = (this._specListFetchToken = (this._specListFetchToken || 0) + 1);
+          this.startFetch("specList");
+          try {
+            const resp = await fetchApi("/api/genesis/zero-drop/specs");
+            if (resp && resp.ok) {
+              const payload = await resp.json();
+              if (token !== this._specListFetchToken) return;
+              this.specListView = payload;
+              this._specListSucceededToken = token;
+              this.finishFetch("specList");
+            } else if ((this._specListSucceededToken || 0) <= token) {
+              this.failFetch("specList", "Spec list endpoint returned an error");
+            }
+          } catch (e) {
+            console.warn("Spec list fetch failed:", e);
+            if ((this._specListSucceededToken || 0) <= token) {
+              this.failFetch("specList", "Failed to fetch the spec list");
+            }
+          }
         },
 
         // ── Board tab (#4510) ─────────────────────────────────────

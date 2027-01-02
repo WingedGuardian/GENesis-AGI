@@ -100,3 +100,28 @@ _PRODUCTION_DIRS = {
     # GENESIS_HOME — so the invariant test sees the REAL production path.
     "judge": _headless_orig._ambient_judge_dir(),
 }
+
+@pytest.fixture(autouse=True)
+def _no_live_spec_link_read(monkeypatch):
+    """The worker's spec link lane searches GitHub; worker tests stub every
+    other gh call, so this one is stubbed too. A test of the lane itself sets
+    ``repo_pulse_worker.run_link_read`` back to the real function, or tests
+    ``spec_links.run_link_read`` directly with an injected runner."""
+    import inspect
+
+    import genesis.session_awareness.repo_pulse_worker as rpw
+    from genesis.session_awareness import spec_links
+
+    calls: list[dict] = []
+    real = inspect.signature(spec_links.run_link_read)
+
+    async def _recorded(*args, **kwargs):
+        # Bound to the real signature: a renamed or added argument raises here,
+        # inside the worker's guard, and leaves `calls` empty, so the worker
+        # tests that assert a call was made fail.
+        bound = real.bind(*args, **kwargs)
+        calls.append(dict(bound.arguments))
+        return {"outcome": "stubbed"}
+
+    monkeypatch.setattr(rpw, "run_link_read", _recorded)
+    return calls

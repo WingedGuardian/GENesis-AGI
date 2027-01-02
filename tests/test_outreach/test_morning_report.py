@@ -1837,3 +1837,37 @@ def test_template_carries_the_carryover_and_deploy_lag_rules():
     # Deploy lag is routine maintenance, never a lead alarm or BLOCKER by itself.
     assert "Deploy lag" in text
     assert "never Urgent and never a BLOCKER" in text
+
+
+async def test_the_morning_report_never_builds_the_spec_list(
+    db, mock_health, mock_drafter, monkeypatch, tmp_path
+):
+    """A-30 (spec tracking): the spec list names specs, an owner exception for the
+    Zero-drop tab alone; the morning report's ground truth stays counts-only and
+    never calls the spec list's builder.
+
+    The stub RECORDS rather than raises: the report wraps each section in its own
+    `except Exception`, which would swallow a raising stub and pass the test. And
+    the report's text is the same with and without a spec list to build, so
+    nothing it prints depends on the new part."""
+    from genesis.session_awareness import spec_list
+
+    monkeypatch.setenv("GENESIS_HOME", str(tmp_path / "home"))
+    specs = tmp_path / "home" / "output" / "specs"
+    specs.mkdir(parents=True)
+    (specs / "2026-12-01-a-design.md").write_text("---\nstatus: approved\n---\n")
+    gen = MorningReportGenerator(mock_health, db, mock_drafter)
+    with_real = await gen._assemble_context()
+
+    calls = []
+
+    async def recording(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"specs": [{"name": "2026-12-01-a-design.md"}]}
+
+    monkeypatch.setattr(spec_list, "build_spec_list", recording)
+    with_stub = await gen._assemble_context()
+    assert calls == [], "the morning report built the spec list"
+    assert with_stub == with_real
+    assert "Stranded work (zero-drop)" in with_real
+    assert "design.md" not in with_real

@@ -91,6 +91,7 @@ EXPECTED_TABLES = [
     "topic_lines",  # topic store: card lines (what / fact) with their source class
     "topic_rejections",  # topic store: senses rejected in a session
     "topic_meta",  # topic store: the one version row
+    "spec_pr_links",  # spec tracking: pull requests that name a spec (repo-pulse worker)
 ]
 
 
