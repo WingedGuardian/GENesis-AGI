@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 
 import aiosqlite
 
-from genesis.db.crud import observations
+from genesis.db.crud import knowledge, observations
 from genesis.recon.gh_cli import run_gh
 
 logger = logging.getLogger(__name__)
@@ -300,10 +300,11 @@ class ReconGatherer:
             ):
                 continue
 
+            html_url = release.get("html_url", "")
+
             # New release — route through intake pipeline
             name = release.get("name", tag_name)
             body = release.get("body", "") or ""
-            html_url = release.get("html_url", "")
 
             if len(body) > _MAX_BODY_CHARS:
                 body = body[:_MAX_BODY_CHARS] + "\n... (truncated)"
@@ -313,6 +314,11 @@ class ReconGatherer:
                 content += f"\n\nSource: {html_url}"
 
             try:
+                # Inside the try: a failed lookup (the intake import, a database
+                # error) says nothing about whether intake stored the release, so
+                # it takes the same fallback as a failed intake.
+                if html_url and await self._release_in_knowledge_base(html_url):
+                    continue
                 from genesis.surplus.intake import IntakeSource, run_intake
                 await run_intake(
                     content=content,
@@ -322,7 +328,11 @@ class ReconGatherer:
                 )
             except Exception:
                 # Fallback: store as observation directly (old behavior)
-                logger.warning("Intake failed for release %s — falling back to direct observation", tag_name, exc_info=True)
+                logger.warning(
+                    "Intake or its stored-release lookup failed for release %s — falling back to direct observation",
+                    tag_name,
+                    exc_info=True,
+                )
                 now = datetime.now(UTC).isoformat()
                 await observations.create(
                     self._db,
@@ -338,6 +348,32 @@ class ReconGatherer:
             new_count += 1
 
         return new_count
+
+    async def _release_in_knowledge_base(self, html_url: str) -> bool:
+        """True when intake already stored this release as a knowledge unit.
+
+        Intake routes releases to the knowledge base, not to observations, so the
+        observation hash above never matches one intake stored, and every gather
+        re-ingested them. The content ends with a
+        "Source: <html_url>" line, which intake keeps as the body's last line. Only
+        that last line counts: a whole-line match keeps v2.1.8 from counting as
+        v2.1.80, and the end anchor keeps a "Source:" line inside another
+        release's notes (outside text) from counting at all. Only units the
+        release intake wrote count, so a note another writer stored in the same
+        domain, ending with a release's Source line, never hides that release.
+        """
+        # Imported here, as run_intake is in _check_releases: importing
+        # surplus.intake first runs genesis.surplus's __init__ (scheduler,
+        # executor, queue), which the gatherer needs only once a release is in hand.
+        from genesis.surplus.intake import IntakeSource, _domain_for_source
+
+        source = IntakeSource.GITHUB_LANDSCAPE
+        return await knowledge.unit_ends_with(
+            self._db,
+            domain=_domain_for_source(source, "github_releases"),
+            source_doc=f"intake:{source.value}",
+            tail=f"\nSource: {html_url}",
+        )
 
     async def _get_last_release_timestamp(self, project_name: str) -> str | None:
         """Get the most recent release timestamp for a project from observations."""

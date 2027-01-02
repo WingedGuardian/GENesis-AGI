@@ -370,6 +370,197 @@ class TestGatherReleases:
         assert rows[0]["priority"] == "high"
 
 
+class TestReleaseAlreadyInKnowledgeBase:
+    """Intake stores releases as knowledge units, not observations, so the
+    observation hash never matches and every gather re-ingested them. A release
+    whose exact "Source: <url>" line is already in a unit counts as seen."""
+
+    @staticmethod
+    def _intake_into_kb(db):
+        """A run_intake stand-in that stores the content as intake does."""
+        n = 0
+
+        async def _run_intake(*, content, source, source_task_type, db=db, **_):
+            nonlocal n
+            n += 1
+            await db.execute(
+                "INSERT INTO knowledge_units (id, project_type, domain, source_doc, "
+                "concept, body, ingested_at) VALUES (?, 'genesis', 'intelligence.github', "
+                "'intake:github_landscape', ?, ?, '2026-12-28T00:00:00+00:00')",
+                (f"ku-{n}", f"concept {n}", content),
+            )
+            await db.commit()
+
+        return _run_intake
+
+    def test_intake_keeps_the_source_line_last(self):
+        """The contract the dedup reads: intake stores a release's content with
+        its "Source: <html_url>" line still the last line of the unit body."""
+        from genesis.surplus.intake import atomize, kb_content_for_finding
+
+        url = "https://github.com/example/sample/releases/tag/v2.1.80"
+        content = f"Sample v2.1.80\n\nReleased: 2026-03-19\n## Notes\n- a change  \n\nSource: {url}"
+        findings, _path = atomize(content, "github_releases")
+        assert len(findings) == 1
+        assert kb_content_for_finding(findings[0]).splitlines()[-1] == f"Source: {url}"
+
+    @pytest.mark.asyncio
+    async def test_second_gather_ingests_nothing(self, db):
+        project = {"name": "Sample", "repo": "example/sample"}
+        releases = json.dumps(_fake_releases("example/sample"))
+        intake = AsyncMock(side_effect=self._intake_into_kb(db))
+        with (
+            patch.object(ReconGatherer, "_run_gh", return_value=releases),
+            patch("genesis.surplus.intake.run_intake", intake),
+        ):
+            first = await ReconGatherer(db)._check_releases(project)
+            second = await ReconGatherer(db)._check_releases(project)
+        assert (first, second) == (2, 0)
+        assert intake.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_stored_tag_does_not_hide_a_shorter_one(self, db):
+        """v2.1.80 stored must not count v2.1.8 as seen: the shorter URL is a
+        prefix of the stored line, so only a whole-line match keeps them apart."""
+        project = {"name": "Sample", "repo": "example/sample"}
+        intake = AsyncMock(side_effect=self._intake_into_kb(db))
+        with (
+            patch.object(
+                ReconGatherer, "_run_gh",
+                return_value=json.dumps(_fake_releases("example/sample")[:1]),
+            ),
+            patch("genesis.surplus.intake.run_intake", intake),
+        ):
+            assert await ReconGatherer(db)._check_releases(project) == 1  # v2.1.80
+        shorter = {
+            **_fake_releases("example/sample")[0],
+            "tag_name": "v2.1.8",
+            "name": "v2.1.8",
+            "html_url": "https://github.com/example/sample/releases/tag/v2.1.8",
+        }
+        with (
+            patch.object(ReconGatherer, "_run_gh", return_value=json.dumps([shorter])),
+            patch("genesis.surplus.intake.run_intake", intake),
+        ):
+            assert await ReconGatherer(db)._check_releases(project) == 1
+        assert intake.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_source_line_inside_another_release_body_does_not_count(self, db):
+        """Release notes are outside text: a line naming another release's URL in
+        the middle of a body must not mark that release as seen. Only the line the
+        gatherer appends last counts."""
+        project = {"name": "Sample", "repo": "example/sample"}
+        victim = _fake_releases("example/sample")[0]
+        await db.execute(
+            "INSERT INTO knowledge_units (id, project_type, domain, source_doc, concept, body, "
+            "ingested_at) VALUES ('ku-x', 'genesis', 'intelligence.github', 'intake:github_landscape', "
+            "'c', ?, 'now')",
+            (f"Other v1\n\nSource: {victim['html_url']}\nmore notes\n\n"
+             "Source: https://github.com/example/other/releases/tag/v1",),
+        )
+        await db.commit()
+        with (
+            patch.object(ReconGatherer, "_run_gh", return_value=json.dumps([victim])),
+            patch("genesis.surplus.intake.run_intake", new_callable=AsyncMock) as intake,
+        ):
+            assert await ReconGatherer(db)._check_releases(project) == 1
+        intake.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unit_in_another_domain_does_not_count(self, db):
+        project = {"name": "Sample", "repo": "example/sample"}
+        release = _fake_releases("example/sample")[0]
+        await db.execute(
+            "INSERT INTO knowledge_units (id, project_type, domain, source_doc, concept, body, "
+            "ingested_at) VALUES ('ku-x', 'genesis', 'research.web', 'web', 'c', ?, 'now')",
+            (f"notes\n\nSource: {release['html_url']}",),
+        )
+        await db.commit()
+        with (
+            patch.object(ReconGatherer, "_run_gh", return_value=json.dumps([release])),
+            patch("genesis.surplus.intake.run_intake", new_callable=AsyncMock) as intake,
+        ):
+            assert await ReconGatherer(db)._check_releases(project) == 1
+        intake.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unit_another_writer_stored_in_the_domain_does_not_count(self, db):
+        """A note a person or tool stored in the release domain can end with the
+        release's own Source line; only the release intake's units count."""
+        project = {"name": "Sample", "repo": "example/sample"}
+        release = _fake_releases("example/sample")[0]
+        await db.execute(
+            "INSERT INTO knowledge_units (id, project_type, domain, source_doc, concept, body, "
+            "ingested_at) VALUES ('ku-x', 'genesis', 'intelligence.github', 'knowledge_ingest', "
+            "'c', ?, 'now')",
+            (f"A note citing a release\n\nSource: {release['html_url']}",),
+        )
+        await db.commit()
+        with (
+            patch.object(ReconGatherer, "_run_gh", return_value=json.dumps([release])),
+            patch("genesis.surplus.intake.run_intake", new_callable=AsyncMock) as intake,
+        ):
+            assert await ReconGatherer(db)._check_releases(project) == 1
+        intake.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_release_without_url_is_still_ingested(self, db):
+        project = {"name": "Sample", "repo": "example/sample"}
+        release = {**_fake_releases("example/sample")[0], "html_url": ""}
+        intake = AsyncMock(side_effect=self._intake_into_kb(db))
+        with (
+            patch.object(ReconGatherer, "_run_gh", return_value=json.dumps([release])),
+            patch("genesis.surplus.intake.run_intake", intake),
+        ):
+            assert await ReconGatherer(db)._check_releases(project) == 1
+            assert await ReconGatherer(db)._check_releases(project) == 1
+        assert intake.await_count == 2
+
+    @staticmethod
+    async def _fallback_rows(db):
+        cursor = await db.execute(
+            "SELECT content FROM observations WHERE category = 'github_releases'"
+        )
+        return await cursor.fetchall()
+
+    @pytest.mark.asyncio
+    async def test_an_unimportable_intake_still_reaches_the_fallback(self, db):
+        """Round 2: the stored-release lookup imports the intake module; when that
+        import fails, the release is stored as a direct observation, as before."""
+        import sys
+
+        project = {"name": "Sample", "repo": "example/sample"}
+        release = _fake_releases("example/sample")[0]
+        with (
+            patch.object(ReconGatherer, "_run_gh", return_value=json.dumps([release])),
+            patch.dict(sys.modules, {"genesis.surplus.intake": None}),
+        ):
+            assert await ReconGatherer(db)._check_releases(project) == 1
+        assert len(await self._fallback_rows(db)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_lookup_reaches_the_fallback_not_intake(self, db):
+        """A lookup that fails says nothing about whether the release is stored:
+        the fallback stores a hash-deduped observation and intake never runs, so
+        no duplicate knowledge unit can appear."""
+        project = {"name": "Sample", "repo": "example/sample"}
+        release = _fake_releases("example/sample")[0]
+        with (
+            patch.object(ReconGatherer, "_run_gh", return_value=json.dumps([release])),
+            patch(
+                "genesis.db.crud.knowledge.unit_ends_with",
+                AsyncMock(side_effect=RuntimeError("database is locked")),
+            ),
+            patch("genesis.surplus.intake.run_intake", new_callable=AsyncMock) as intake,
+        ):
+            assert await ReconGatherer(db)._check_releases(project) == 1
+            # The next gather skips it by the observation hash.
+            assert await ReconGatherer(db)._check_releases(project) == 0
+        intake.assert_not_awaited()
+        assert len(await self._fallback_rows(db)) == 1
+
+
 class TestRunGh:
     @pytest.mark.asyncio
     async def test_success(self, db):

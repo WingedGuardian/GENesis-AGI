@@ -1263,6 +1263,22 @@ async def list_by_domain(
     return result
 
 
+async def unit_ends_with(
+    db: aiosqlite.Connection,
+    *,
+    domain: str,
+    source_doc: str,
+    tail: str,
+) -> bool:
+    """True when a unit in *domain* written by *source_doc* has a body ending in *tail*."""
+    cursor = await db.execute(
+        "SELECT 1 FROM knowledge_units WHERE domain = ? AND source_doc = ? "
+        "AND substr(body, -length(?)) = ? LIMIT 1",
+        (domain, source_doc, tail, tail),
+    )
+    return await cursor.fetchone() is not None
+
+
 async def select_fenced_intake_rows(db: aiosqlite.Connection) -> list[dict]:
     """Return intake-provenance units whose body still carries a ```json fence.
 
