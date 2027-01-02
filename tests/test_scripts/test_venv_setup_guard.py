@@ -317,22 +317,31 @@ def analytics_venv(tmp_path: Path) -> tuple[Path, Path]:
         '        exit "$CONFIG_RC";;\n'
         '    *load*ignore_kill*) printf "%s" "$CONFIG_STATE"; exit "$CONFIG_RC";;\n'
         '    *duckdb*pyarrow*) exit "$IMPORT_RC";;\n'
+        '    *venv_matches_pyproject.py\\ --extras\\ transcript-analytics) exit "$VERSION_RC";;\n'
         "esac\n"
     )
     return venv, log
 
 
 @pytest.mark.parametrize(
-    ("state", "config_rc", "import_rc", "expected"),
-    [("on", 0, 0, 0), ("on", 0, 1, 1), ("off", 0, 1, 0), ("", 1, 1, 0)],
+    ("state", "config_rc", "import_rc", "version_rc", "expected"),
+    [
+        ("on", 0, 0, 0, 0),
+        ("on", 0, 1, 0, 1),
+        # pip failed on an upgrade: the old release imports, at a version the pin refuses
+        ("on", 0, 0, 1, 1),
+        ("off", 0, 1, 1, 0),
+        ("", 1, 1, 1, 0),
+    ],
 )
 def test_analytics_extra_uses_persistent_opt_in(
-    tmp_path, analytics_venv, state, config_rc, import_rc, expected
+    tmp_path, analytics_venv, state, config_rc, import_rc, version_rc, expected
 ):
     venv, log = analytics_venv
     repo = tmp_path / "repo"
     repo.mkdir()
     _git("init", "-q", cwd=repo)
+    (repo / "pyproject.toml").touch()
     result = subprocess.run(
         [
             "bash",
@@ -349,6 +358,7 @@ def test_analytics_extra_uses_persistent_opt_in(
             "CONFIG_PATHS": '["/source", "/store"]',
             "CONFIG_RC": str(config_rc),
             "IMPORT_RC": str(import_rc),
+            "VERSION_RC": str(version_rc),
             "GENESIS_TRANSCRIPT_ANALYTICS_DISABLED": "1",
         },
         capture_output=True,

@@ -344,8 +344,11 @@ transcript_analytics_imports_ready() {
 install_transcript_analytics_extra() {
     local repo_dir="$1" venv_path="$2" selection
     if selection=$(transcript_analytics_selection "$venv_path/bin/python") && [[ "$selection" == on:* ]]; then
+        # The version check last: the guard masks a failed pip, and an older release still imports.
         editable_install_guarded "$repo_dir" "$venv_path" transcript-analytics &&
-            transcript_analytics_imports_ready "$venv_path"
+            transcript_analytics_imports_ready "$venv_path" &&
+            "$venv_path/bin/python" -P "$repo_dir/scripts/lib/venv_matches_pyproject.py" \
+                --extras transcript-analytics < "$repo_dir/pyproject.toml"
     fi
 }
 
