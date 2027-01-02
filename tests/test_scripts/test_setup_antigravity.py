@@ -108,10 +108,10 @@ def test_backup_syncs_every_directory_entry_it_needs(tmp_path, monkeypatch, exis
     backup, = (base / "deploy-backups").glob("*/settings.json")
     assert backup.read_bytes() == b"{}"
     assert not list((base / "deploy-backups").glob("*/*.partial"))
-    # deploy-backups holds the new backup's entry and its parent holds
-    # deploy-backups'; each directory this call created has its entry synced
-    # too, up to the first directory that already existed.
-    expected = [base / "deploy-backups", base]
+    # The backup's own directory holds the renamed file's entry, deploy-backups
+    # the backup directory's and its parent deploy-backups'; each directory this
+    # call created has its entry synced too, up to the first that already existed.
+    expected = [backup.parent, base / "deploy-backups", base]
     assert synced == (expected if existing else [*expected, tmp_path / "a", tmp_path])
 
 

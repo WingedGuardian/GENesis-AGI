@@ -138,15 +138,16 @@ def _backup(home, data):
         _sync(os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), data)
         os.replace(partial, directory / "settings.json")
     except BaseException:
-        shutil.rmtree(directory, ignore_errors=True)
+        # The temp's own unlink is what scripts/check_atomic_writes.py credits as
+        # cleanup; the rmtree then removes the backup directory itself.
         partial.unlink(missing_ok=True)
+        shutil.rmtree(directory, ignore_errors=True)
         raise
-    with _directory(directory) as handle:
-        os.fsync(handle)
     # A directory's entry lives in its parent: the backup is reachable after a
-    # crash only once deploy-backups and every directory this call made above
-    # it are synced (an existing parent may be another writer's unsynced one).
-    for parent in dict.fromkeys((backups, backups.parent, *(p.parent for p in created))):
+    # crash only once its own directory (the rename), deploy-backups and every
+    # directory this call made above it are synced (an existing parent may be
+    # another writer's unsynced one).
+    for parent in dict.fromkeys((directory, backups, backups.parent, *(p.parent for p in created))):
         _sync_directory(parent)
 
 

@@ -739,6 +739,14 @@ _NOT_WIRED = {
     # 2026-12-07: 0 references in .claude/settings.json, scripts/hooks/ or .github/;
     # its only .claude/ mention is merge-gate-findings.md's instruction to run it.
     "merge_receipts.py": "a read-only CLI run by hand, not a hook: wired nowhere in .claude/settings.json",
+    # Not a hook: the Antigravity setup command a person runs by hand to reconcile
+    # CLI read grants. Its `return 2` is "setup incomplete" or "no primary
+    # checkout". A failed sibling import exits 1 with a traceback, which its docs
+    # give to drift or conflict; no hook or script reads that code, and the
+    # person running it sees the traceback. MEASURED 2027-01-01: 0 references in
+    # .claude/settings.json, .claude/, .codex/ or .agents/; its only scripts/hooks/
+    # mention is git_push_guard.py's review-routing path list.
+    "setup_antigravity.py": "a hand-run setup CLI, not a hook: wired nowhere in .claude/, .codex/ or .agents/",
 }
 
 
