@@ -804,6 +804,7 @@ async def test_stdin_failure_still_drains_when_both_kill_methods_refuse(
     assert meta["error"] == "execution_failed"
 
 
+@pytest.mark.real_killpg
 @pytest.mark.parametrize("behavior", ["result", "eof", "cancel"])
 @pytest.mark.parametrize(
     "scoped",
@@ -1100,6 +1101,7 @@ async def test_orphan_with_committed_outcome_keeps_its_outcome(
     assert (row["outcome"], row["outcome_reason"]) == (outcome, reason)
 
 
+@pytest.mark.real_killpg
 async def test_successful_managed_run_lets_the_child_flush_before_the_group_kill(
     db, native, tmp_path, monkeypatch
 ):

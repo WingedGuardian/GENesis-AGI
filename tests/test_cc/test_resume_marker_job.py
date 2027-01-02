@@ -76,6 +76,7 @@ def test_sweep_command_runs_the_cli_at_low_priority(monkeypatch):
     assert init.sweep_command()[1:] == ["-m", "genesis.cc.resume_marker", "run"]
 
 
+@pytest.mark.real_killpg
 async def test_run_child_returns_the_summary_and_kills_a_hung_child():
     import sys
 
@@ -96,6 +97,7 @@ def test_learning_init_wires_the_job():
     assert "_wire_resume_marker_job(rt._learning_scheduler, rt)" in src.read_text()
 
 
+@pytest.mark.real_killpg
 async def test_run_child_kills_the_child_when_the_job_is_cancelled():
     import asyncio
     import os
@@ -126,6 +128,7 @@ async def test_run_child_kills_the_child_when_the_job_is_cancelled():
         os.kill(pids[0], 0)
 
 
+@pytest.mark.real_killpg
 async def test_stop_child_lets_the_sweep_cancel_before_killing_it(tmp_path):
     """SIGTERM reaches the CLI as task cancellation (where the headless runner kills
     each judge's group); SIGKILL comes only after the grace period."""
@@ -166,6 +169,7 @@ sys.exit(cli.main(["run", "--dry"]))
     assert cleaned.exists() and proc.returncode != -9  # cancelled, not SIGKILLed
 
 
+@pytest.mark.real_killpg
 async def test_stop_child_kills_a_sweep_that_ignores_sigterm():
     import asyncio
     import sys
@@ -206,6 +210,7 @@ sys.exit(cli.main(["run", "--dry"]))
 """
 
 
+@pytest.mark.real_killpg
 async def test_sigterm_reaches_the_judges_through_the_real_sweep(tmp_path):
     """The real run_sweep, the real headless runner and a fake claude that hangs:
     after stop_child, no judge process is left, though each ran in its own session."""
@@ -271,6 +276,7 @@ async def test_sigterm_reaches_the_judges_through_the_real_sweep(tmp_path):
     assert alive == []
 
 
+@pytest.mark.real_killpg
 async def test_a_second_cancellation_kills_the_child_and_stays_a_cancellation():
     import asyncio
     import sys
