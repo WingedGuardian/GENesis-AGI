@@ -464,13 +464,24 @@ def _label_value_spans(text: str) -> list[tuple[int, int]]:
 # gap cost gap x line per attempt: measured 51 s on 5,000 lines of key + spaces).
 _QUOTED_KEY_EXTRA_LABEL = r"(?<![A-Za-z])(?:client[_\s-]?secret|id[_\s-]?token|secret|token|passwd)"
 _QUOTED_KEY_JOINED_LABEL = r"[A-Za-z0-9]{1,64}(?:password|passwd|passphrase|secret)"
-_QUOTED_KEY_CREDENTIAL_PATTERN = re.compile(
+_QUOTED_KEY_CREDENTIAL_PREFIX = (
     r"(?<=[\"'])_{0,4}(?:[A-Za-z0-9]{1,64}[_.-]){0,32}"
     r"(?:" + _TOKEN_LABEL + r"|" + _PASSWORD_LABEL + r"|" + _QUOTED_KEY_EXTRA_LABEL
     + r"|" + _QUOTED_KEY_JOINED_LABEL + r")"
-    r"\\{0,15}[\"'][ \t\r\n]{0,256}[:=][ \t\r\n]{0,256}(?P<value>\S[^\r\n]*)",
+    r"\\{0,15}[\"'][ \t\r\n]{0,256}[:=]"
+)
+
+_QUOTED_KEY_CREDENTIAL_PATTERN = re.compile(
+    _QUOTED_KEY_CREDENTIAL_PREFIX
+    + r"[ \t\r\n]{0,256}(?P<value>\S[^\r\n]*)",
     re.IGNORECASE,
 )
+
+_QUOTED_KEY_CONTINUATION_PATTERN = re.compile(
+    _QUOTED_KEY_CREDENTIAL_PREFIX + r"(?P<gap>[ \t\r]{0,256})",
+    re.IGNORECASE,
+)
+
 _QUOTED_KEY_SCAN_LINES = 256
 
 
@@ -772,12 +783,233 @@ _RULES = (
 )
 
 
+def _quoted_key_continuations(
+    line_start, line, next_start, next_line, spans, span_starts
+):
+    """Recover credential values on the immediate successor of a touched line."""
+    out = []
+    structured = []
+    escaped_structured = set()
+    span_index = max(0, bisect_right(span_starts, line_start) - 1)
+
+    for match in _QUOTED_KEY_CONTINUATION_PATTERN.finditer(line):
+        key_start = line_start + match.start()
+        value_start = match.end()
+        key_end = line_start + value_start
+
+        # Keys and spans are ordered: advance without rescanning spans.
+        while span_index < len(spans) and spans[span_index][1] <= key_start:
+            span_index += 1
+        if span_index == len(spans):
+            break
+        if spans[span_index][0] >= key_end:
+            continue
+
+        if value_start < len(line):
+            if line[value_start] in "[{":
+                structured.append(value_start)
+                if match.start() >= 2 and line[match.start() - 2] == "\\":
+                    escaped_structured.add(value_start)
+            continue
+
+        # Only a key ending at the physical line boundary can have a
+        # scalar value starting on its immediate successor.
+        next_value_start = len(next_line) - len(next_line.lstrip(" \t\r"))
+        if len(match.group("gap")) + 1 + next_value_start > 256:
+            continue
+        if next_value_start == len(next_line):
+            continue
+        if next_line[next_value_start].isspace():
+            continue
+
+        value_end = next_line.find("\r", next_value_start)
+        if value_end == -1:
+            value_end = len(next_line)
+
+        value = next_line[next_value_start:value_end].rstrip()
+        if value.startswith(("'", '"')):
+            close = _quoted_scalar_end(value)
+            if close is not None:
+                value_end = next_value_start + close
+
+        elif value.startswith("\\") and value.lstrip("\\").startswith(("'", '"')):
+            decoded, offsets = _unescape_quoted_layer(value)
+            if decoded.startswith(("'", '"')):
+                close = _quoted_scalar_end(decoded)
+                if close is not None:
+                    value_end = next_value_start + offsets[close]
+
+        elif value.startswith(("[", "{")) or any(ch.isspace() for ch in value):
+            continue
+
+        out.append((next_start + next_value_start, next_start + value_end))
+
+    if structured:
+        closes = _structured_continuation_closes(line, next_line, set(structured))
+
+        if escaped_structured:
+            escaped_closes = _escaped_structured_continuation_closes(
+                line, next_line, escaped_structured
+            )
+            for start, close in escaped_closes.items():
+                closes[start] = max(closes.get(start, 0), close)
+
+        last = len(line.rstrip()) - 1
+        successor = next_line.lstrip(" \t").lstrip("\\")
+        quoted_successor = successor.startswith(("'", '"'))
+
+        for value_start in structured:
+            close = closes.get(value_start)
+            if close is not None:
+                out.append((line_start + value_start, next_start + close))
+            elif value_start == last and quoted_successor:
+                # Preserve the recall-first fallback for ambiguous values.
+                out.append((line_start + value_start, next_start + len(next_line)))
+
+    return out
+
+
+def _quoted_scalar_end(value: str) -> int | None:
+    """Find a quoted scalar's end without treating escaped quotes as delimiters."""
+    quote = value[0]
+    escaped = False
+
+    for i, ch in enumerate(value[1:], start=1):
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == quote:
+            tail = value[i + 1:].lstrip()
+            if not tail or tail.startswith((",", "}", "]")):
+                return i + 1
+            return None
+
+    return None
+
+
+def _unescape_quoted_layer(value: str) -> tuple[str, list[int]]:
+    """Decode one escaping layer and retain original character boundaries."""
+    chars = []
+    offsets = [0]
+    i = 0
+
+    while i < len(value):
+        if (
+            value[i] == "\\"
+            and i + 1 < len(value)
+            and value[i + 1] in "\\\"'"
+        ):
+            i += 1
+
+        chars.append(value[i])
+        i += 1
+        offsets.append(i)
+
+    return "".join(chars), offsets
+
+
+def _escaped_structured_continuation_closes(
+    line: str, next_line: str, candidates: set[int]
+) -> dict[int, int]:
+    """Find escaped container closes without changing original coordinates."""
+    decoded_line, line_offsets = _unescape_quoted_layer(line)
+    decoded_next, next_offsets = _unescape_quoted_layer(next_line)
+
+    candidate_map = {
+        i: offset
+        for i, offset in enumerate(line_offsets)
+        if offset in candidates
+    }
+
+    closes = _structured_continuation_closes(
+        decoded_line, decoded_next, set(candidate_map)
+    )
+
+    return {
+        candidate_map[start]: next_offsets[end]
+        for start, end in closes.items()
+    }
+
+
+def _structured_continuation_closes(
+    line: str, next_line: str, candidates: set[int]
+) -> dict[int, int]:
+    """Find candidate containers' successor closes in linear time."""
+    split = len(line) + 1
+    text = line + "\n" + next_line
+    n = len(text)
+    blocked = (-1, -1, -1)
+    stops = [blocked] * (n + 1)
+
+    # Record escaped quote positions in a single forward pass.
+    escaped = bytearray(n)
+    slashes = 0
+    for i, ch in enumerate(text):
+        if ch == "\\":
+            slashes += 1
+        else:
+            if ch in "\"'" and slashes % 2:
+                escaped[i] = 1
+            slashes = 0
+
+    quotes = {"'": -1, '"': -1}
+    segment_end = n
+    result = {}
+
+    # Each entry gives the first unmatched close for three incoming
+    # states: no bare token, inside a bare token, and after a bare token.
+    # Scanning backwards lets nested containers and quotes reuse their
+    # computed ends instead of scanning the same suffix repeatedly.
+    for i in range(n - 1, -1, -1):
+        ch = text[i]
+
+        if ch == "\n":
+            quotes = {"'": -1, '"': -1}
+            segment_end = i
+
+        if ch in "\"'":
+            close = quotes[ch]
+            jump = close + 1 if close >= 0 else min(segment_end + 1, n)
+            end = stops[jump][0]
+            stops[i] = (end, end, end)
+            if not escaped[i]:
+                quotes[ch] = i
+
+        elif ch in "[{":
+            close = stops[i + 1][0]
+            if close >= 0 and (ch, text[close]) in (("[", "]"), ("{", "}")):
+                if i in candidates and close >= split:
+                    result[i] = close + 1 - split
+
+                end = stops[close + 1][0]
+                stops[i] = (end, end, end)
+
+        elif ch in "]}":
+            stops[i] = (i, i, i)
+
+        elif ch in ",:=":
+            end = stops[i + 1][0]
+            stops[i] = (end, end, end)
+
+        elif ch.isspace():
+            start, _, gap = stops[i + 1]
+            stops[i] = (start, gap, gap)
+
+        else:
+            _, bare, _ = stops[i + 1]
+            stops[i] = (bare, bare, -1)
+
+    return result
+
+
 def _on_touched_lines(rule, text, starts, spans):
-    """Run ``rule`` on each line a placeholder touches, alone, so no span leaves it."""
+    """Run rules on touched lines, with narrow quoted-key successor recovery."""
     idx = set()
     for a, b in spans:
         idx.update(range(bisect_right(starts, a) - 1, bisect_right(starts, b - 1)))
     out = []
+    span_starts = [a for a, _ in spans] if rule is _quoted_key_spans else None
     for i in sorted(idx):
         off = starts[i]
         end = starts[i + 1] - 1 if i + 1 < len(starts) else len(text)
@@ -785,6 +1017,17 @@ def _on_touched_lines(rule, text, starts, spans):
         if line.endswith("\r"):
             line = line[:-1]
         out.extend((off + x, off + y) for x, y in rule(line))
+        if rule is _quoted_key_spans and i + 1 < len(starts):
+            next_off = starts[i + 1]
+            next_end = starts[i + 2] - 1 if i + 2 < len(starts) else len(text)
+            next_line = text[next_off:next_end]
+            if next_line.endswith("\r"):
+                next_line = next_line[:-1]
+            out.extend(
+                _quoted_key_continuations(
+                    off, line, next_off, next_line, spans, span_starts
+                )
+            )
     return out
 
 
@@ -808,8 +1051,10 @@ def scrub(text: str) -> str:
         # env rule then never sees `DB_PASSWORD=`, so `<v>` stayed (#5777; a
         # connection URL inside a label's value lost its password the same way).
         # So once any rule has redacted something, each later rule also runs on the
-        # text before any rule ran, on each line a redaction touches, one line at a
-        # time, and those spans are joined too. Only those lines: three rules
+        # text before any rule ran, on each line a redaction touches, and those
+        # spans are joined too. Quoted credential keys get one narrow continuation
+        # check to the immediate successor, anchored to the earlier redaction.
+        # Outside that bounded check, only touched lines are scanned: three rules
         # (header, quoted key, env) can match across lines, and on the whole text a
         # stray bracket or quote in a log message made one run over every later
         # record main keeps (#5798 round 1: 5,519 of 20,000 generated multi-line
