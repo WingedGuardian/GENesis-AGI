@@ -28,6 +28,46 @@ def test_safe_public_url():
     assert result.safe is True
 
 
+@pytest.mark.parametrize(
+    "text,redacted",
+    [
+        (
+            "postgres://alice:s3cret@db.example.com/app",
+            "postgres://alice:[redacted:url_credential]@db.example.com/app",
+        ),
+        (
+            "redis://:s3cret@cache.example.com:6379/0",
+            "redis://:[redacted:url_credential]@cache.example.com:6379/0",
+        ),
+    ],
+)
+def test_url_credential_detected_and_password_redacted(text, redacted):
+    from genesis.security.output_scanner import redact_credentials
+
+    result = scan_outbound(text)
+    assert not result.safe
+    assert "url_credential" in result.detected
+    assert result.risk_level == "high"
+    out, found = redact_credentials(text)
+    assert out == redacted
+    assert "url_credential" in found
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://alice@example.com/profile",
+        "https://example.com/path:segment",
+        "https://example.com:8443/profile",
+    ],
+)
+def test_url_without_password_not_flagged(text):
+    from genesis.security.output_scanner import redact_credentials
+
+    assert "url_credential" not in scan_outbound(text).detected
+    assert redact_credentials(text) == (text, [])
+
+
 # --- API key detection ---
 
 
