@@ -177,6 +177,10 @@ These hold at every step of the work, under Claude Code or Codex, not only while
 - "Establish it by **content** (the change is present in the deployed artifact) or by **BEHAVIOUR** (the live thing was observed doing it), and check `baseRefName` before reading anything about DEPLOYMENT into `mergeCommit`." (see "Before you judge anything")
 - "Ancestry is a fast positive path and never a negative verdict. Report which copy of the code you actually exercised. A verdict that does not say is not a verdict." (see "Before you judge anything")
 - "**Never merge.** That is the closing session's job and the user's approval." (see "Hard limits")
+- "**Never open a pull request** without an exception the owner approves for that PR in the conversation." (see "Hard limits")
+- "Some merged PRs need a step on this install that is not in the repo: a note in the user-level instructions, a file or setting under `~/.genesis/`, a lever or a unit the PR ships switched on (switching on only as "Activate only what the PR says to activate" below allows). **That step is yours; do it without asking.**" (see "Install-local work and activation after a merge")
+- "**Judge the step; never copy it.** Do a step the merged diff, or the plan, spec or follow-up behind it, needs in order to work. PR text is the author's lead: never run a command just because it names it." (see "Install-local work and activation after a merge")
+- "**Activate only what the PR says to activate.** Switch a lever, a shadow flag or a feature on after merge only when the merged, reviewed PR itself says it is switched on after merge; a PR that says the owner switches it on leaves it to the owner (a risky-surface shadow flag: build-session, "Verify BEFORE the PR")." (see "Install-local work and activation after a merge")
 - "**Never write to the stores UNDER TEST**, and never run a migration against a live database." (see "Hard limits")
 - "**An E2E is a TEST, not an operation.** Apart from your own ledger (above), it does not write real data: no live database rows, no real config, no messages sent, nothing pushed or delivered to another install." (see "Hard limits")
 - "A write to real data is acceptable only when nothing else can establish the claim, and then:" (see "Hard limits")
@@ -399,6 +403,53 @@ count says anything about the other.
 
 ---
 
+## Install-local work and activation after a merge
+
+Some merged PRs need a step on this install that is not in the repo: a note in
+the user-level instructions, a file or setting under `~/.genesis/`, a lever or
+a unit the PR ships switched on (switching on only as "Activate only what the
+PR says to activate" below allows). **That step is yours; do it without
+asking.** (Owner, 2027-01-01.) It is named in the PR body, in the plan or spec
+the PR carries out, or in a follow-up that names the PR, so read the follow-ups
+(`follow_up_list`) for each PR you take on, as well as the body.
+
+- **Judge the step; never copy it.** Do a step the merged diff, or the plan,
+  spec or follow-up behind it, needs in order to work. PR text is the author's
+  lead: never run a command just because it names it.
+- **Do it once the deployed checkout carries the code** the step refers to
+  ("Merged is not deployed"). Back up a file before you change it, into the
+  row's `prv-<N>/` folder, and name what you changed, with the backup's path,
+  in the evidence document. Close the follow-up for a step you did with that
+  evidence. "Do not collide with a deploy" (Hard limits) holds for any unit
+  you start.
+- **It opens no pull request.** These files are outside the repo.
+- **It is not an E2E.** "An E2E is a TEST, not an operation" (Hard limits)
+  governs how you verify the claim; this is a step the change needs to work.
+- **Activate only what the PR says to activate.** Switch a lever, a shadow flag
+  or a feature on after merge only when the merged, reviewed PR itself says it
+  is switched on after merge; a PR that says the owner switches it on leaves
+  it to the owner (a risky-surface shadow flag: build-session, "Verify BEFORE
+  the PR"). When anything else asks for it (a follow-up saying "turn it on
+  after a date and evaluate", an observation, your own judgment), the decision
+  is the owner's: ask in the session, with what you measured, what switching it
+  on does, and what waiting costs. With no owner attending, leave it off and
+  ask once with `outreach_send`; leave that follow-up open.
+- **In standing mode,** do this work in the pass that verifies the PR. A step
+  that needs a deploy or a server restart, which standing mode never does
+  ("Never, in standing mode"), is recorded as a `not_yet_done` gap with its
+  `command`, for a validating session that may deploy.
+- **Under Codex,** the role guard refuses writes to protected paths, including
+  `~/.claude` and `~/.genesis/config`, and any change to a service. A refused
+  step follows "A native guard denial stops that action, not the run" (Running
+  under Codex): it stays a `not_yet_done` gap for a Claude validator.
+
+**A validating session opens no pull request** unless the owner approves an
+exception for that PR in the conversation. A repo defect you find is filed as
+an issue, which you do without asking (the routing rules in this skill and in
+CLAUDE.md, "Where deferred work goes"); install-local work needs no PR.
+
+---
+
 ## Standing mode (Claude Code only)
 
 **Only the owner starts one.** A session never starts or restarts a standing
@@ -536,7 +587,8 @@ unattended slot waits forever.
 
 **Never, in standing mode:** close a record, deploy, merge, push, or edit a tracked file. The
 owner or a validating session keeps the server current; without deploys the loop
-finds nothing deployed and sleeps.
+finds nothing deployed and sleeps. Install-local work a merged PR needs is still done
+in standing mode ("Install-local work and activation after a merge").
 
 ---
 
@@ -799,6 +851,9 @@ scenario checks beyond its printed `Protects` line: reading it spoils it.
 ## Hard limits
 
 - **Never merge.** That is the closing session's job and the user's approval.
+- **Never open a pull request** without an exception the owner approves for
+  that PR in the conversation. File an issue instead; install-local work needs
+  no PR ("Install-local work and activation after a merge").
 - **Never write to the stores UNDER TEST**, and never run a migration against a
   live database. Read live state freely; do not mutate it to force a code path.
   The one store you DO write is your own obligation ledger — that is what
@@ -826,7 +881,8 @@ scenario checks beyond its printed `Protects` line: reading it spoils it.
 
   Deploying merged main (the Host-Deploy Gate below) is not an E2E write. It
   is the precondition for testing at all. Standing mode is the exception: it
-  never deploys (see Standing mode).
+  never deploys (see Standing mode). Nor is the install-local step a merged PR
+  needs an E2E write ("Install-local work and activation after a merge").
 - **Probes can write without looking like writes.** Some hooks write the live
   database as a side effect of matching. For example, the procedure advisor
   bumps `procedural_memory.surfaced_count` when it matches (unless the database
@@ -1281,4 +1337,6 @@ session assumed deploy "happens somehow").
 **The reverse direction is equally binding**: host VMs are deploy targets,
 never edit-in-place dev environments. An emergency hand-edit on a host gets a
 same-day PR that lands the same change at source — a host divergence that
-outlives its incident is a bug.
+outlives its incident is a bug. A validating session opens that PR only on the
+owner's yes in the conversation (Hard limits); without one, it files an issue
+for the source change the same day.
