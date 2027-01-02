@@ -12,18 +12,16 @@ visibility, a running process and a connected MCP are separate facts.
 |-------|-------|-------|----------|
 | **1. Text search** | Grep, Glob, Read | All files | String patterns, config, docs, non-code, known file paths |
 | **2. Serena** | `mcp__serena__*` | Python only | Symbol definitions, references, type hierarchies, safe rename/refactor |
-| **3. codebase-memory-mcp** | `mcp__codebase-memory-mcp__*` | 66 languages | Code graph, architecture overview, call tracing, cross-language search |
-| **4. GitNexus** | `mcp__gitnexus__*` | Git + graph | Blast radius, impact analysis, execution flows, rename across codebase |
-| **5. Ripwire** | `mcp__ripwire__explore`, `mcp__ripwire__situational_awareness` | Target project | Orientation and affected tests |
+| **3. Ripwire** | `explore`, `impact`, `uses`, `situational_awareness` | Selected tree | Orientation, change impact and regression tests |
+| **4. Codebase Memory** | Managed on-demand analysis | Verified main snapshot | Deep dependency investigations |
 
 ## Foreground Claude pilot
 
 From the target checkout launch a fresh session with
 `claude --settings .claude/code-intelligence-pilot.json`. Omit that option
 to roll back. No user settings, registrations or permissions are changed.
-If a linked checkout has newer pilot settings, the original discovery tip
-continues until the canonical launcher finds the pilot script and a Python
-interpreter. The readiness check does not execute the hook.
+Use the hook version available on the canonical checkout. Generated
+task notifications are excluded from prompt recommendations.
 The [shared Serena launcher](../../docs/reference/serena-shared-main.md)
 has its own configuration. This pilot leaves its transport unchanged.
 
@@ -62,38 +60,26 @@ Use the session trace to verify which evidence informed the answer.
 | "Where is this config value set?" | Grep | `Grep(pattern, glob="*.yaml")` |
 | "What files match this name?" | Glob | `Glob(pattern)` |
 | "Read this specific file" | Read | `Read(file_path)` |
-| "Where is class X defined?" | Serena | `find_symbol(name_path="X", include_body=True)` |
-| "What methods does class X have?" | Serena | `find_symbol(name_path="X", depth=1)` |
+| "Where is class X defined?" | Serena | `find_symbol(name_path_pattern="X", include_body=True)` |
+| "What methods does class X have?" | Serena | `find_symbol(name_path_pattern="X", depth=1)` |
 | "Who calls function Y?" | Serena | `find_referencing_symbols(name_path="Y", relative_path="src/module.py")` |
-| "What's the project architecture?" | CBM | `get_architecture(aspects=["overview"])` |
-| "Find all functions related to Z" | CBM | `search_graph(name_pattern="Z")` |
-| "Trace the call chain from A to B" | CBM | `trace_path(function_name="A")` |
-| "What would break if I change Y?" | GitNexus | `impact(target="Y", direction="upstream")` |
-| "Show execution flow through endpoint" | GitNexus | `query(search_query="endpoint")` |
-| "Rename symbol across the codebase" | Serena (Python) / GitNexus (any) | `rename_symbol` / `rename` |
+| Map a subsystem | Ripwire | `explore(task, path)` |
+| Locate non-Python definitions | Ripwire | `find_symbol` with a narrow scope, then search local declarations |
+| Find the implementation of an MCP tool | Local search | Follow its registered name to the handler and dispatch tests |
+| Trace an outbound call or execution flow | Source and Ripwire | Read the entry point, then follow calls with `path_between` when the destination is known |
+| Trace the users of a symbol | Ripwire | `uses(symbol, path)` |
+| Assess the impact of a change | Ripwire | `impact(symbol, path)`, then check direct callers |
+| Connect two known endpoints | Ripwire | `path_between` with a scope containing both |
+| Trace several packages from one endpoint | Codebase Memory | On demand, use a qualified function name, direction and depth on a verified main graph |
+| Find a missing API consumer | Local search | Search the literal route, client helpers and tests |
+| Understand a traceback | Ripwire | `from_trace`, then reproduce the failure |
+| Select regression tests | Ripwire | `situational_awareness` with the actual diff |
+| Check changed execution paths | Git and Ripwire | Review the actual diff and use `affected` for changed files. Confirm by running the affected paths. |
+| Review an edit | Ripwire | `edit_check`, then `quality_delta` with a valid baseline |
 
-## When Tools Overlap
-
-- **Finding Python callers**: Serena `find_referencing_symbols` (LSP-precise)
-  vs CBM `trace_path` (graph-based, cross-language). Serena is more precise
-  for Python; CBM works across languages and shows the full chain.
-- **Symbol lookup**: Serena `find_symbol` (type signatures, containing class)
-  vs CBM `search_graph` (label/pattern-based, all languages). Use Serena
-  for Python type info; CBM for broader structural search.
-- **Rename**: Serena `rename_symbol` (LSP-safe, Python only) vs GitNexus
-  `rename` (git-aware, any language). Serena for Python refactors;
-  GitNexus when you need blast-radius awareness.
-
-## Exploration & Planning Rule
-
-When exploring code for extraction, coupling analysis, or planning:
-- **Dependency tracing** ("what depends on X?", "how many callers?") →
-  Serena `find_referencing_symbols` or GitNexus `impact`
-- **Coupling analysis** ("what Genesis imports does this file have?") →
-  GitNexus `context` for 360° view
-- **Architecture understanding** ("how do these subsystems connect?") →
-  CBM `get_architecture` or `trace_path`
-- **Reading specific known files** → Direct Read/Grep
+For a Python definition or caller, prefer the language server attached to
+the target tree. Escalate to a managed dependency trace when the direct
+references leave a multi-hop question unresolved.
 
 Use text search alongside a graph or language server for aliased imports,
 dynamic dispatch and tests that load scripts. Continue locally if a provider
@@ -112,74 +98,37 @@ file synchronization and reference processing can all take time. A main-rooted
 client editing a linked tree can still serve main. A fresh worktree does not
 inherit the ignored project `.mcp.json`. Verify the root or use local search.
 
-**codebase-memory-mcp** — Tree-sitter code graph, SQLite index (~48MB for
-Genesis). Supports 66 languages. Managed execution disables visualization,
-watching and automatic indexing.
-Reindexed by the idle-gated runner, not inline on every commit — a commit
-queues a request marker and the runner rebuilds when the box is quiet (see
-below). If you need a fresh index, queue a marker; do NOT call the
-`index_repository` MCP tool directly for `~/genesis` (it bypasses the lock +
-host freeze — see the storm warning below).
-`.claude/mcp/run-codebase-memory` selects the installed interpreter through literal
-absolute `VENV_PATH` or the primary checkout `.venv`, without a system-Python
-fallback. Empty/unset HOME uses the passwd home before managed path selection.
-The capped child uses a fixed environment bridge for literal paths with systemd
-249-compatible options. The launcher requires immutable pinned managed settings and
-an explicitly enabled, running native query service. Each analysis reader has
-256MiB/zero-swap/Tasks32 under a 2GiB/zero-swap/Tasks512 aggregate; the permanent
-backend has its separate2GiB cap. There is no raw/PATH or address-space fallback
-and no legacy cap override. Missing setup refuses; registration never activates
-the service. A contained reader failure can be reconnected with `/mcp`; backend
-failure requires deliberate recovery. See `docs/reference/codebase-managed.md`.
-Queued Codebase indexing uses the exact pinned native worker in the existing
-8 GiB, zero-swap batch scope, with a 6 GiB native budget and fresh in-scope
-managed admission. Unavailability preserves pending Codebase work; a combined
-request can complete GitNexus and retain Codebase. There is no PATH-provider
-fallback or automatic activation. The coordinator retains its inherited
-nonmaximum OOM adjustment; only the native indexing child is promoted to 1000.
-Canonical repository-lock failure refuses managed work. These mechanisms do
-not establish production capacity or unattended resource-failure readiness.
+**Codebase Memory** is a specialist for repeated deep traces. Require
+a managed backend, matching indexed revision and confirmed project root.
+Use the [operator guide](../../docs/reference/codebase-managed.md) for
+readiness, recovery and resource controls. A successful queue record alone
+does not prove what a warm daemon has loaded.
 
-**GitNexus** — LadybugDB graph (v1.6.12). Snapshot-based: correct only when the
-indexed files match the working tree. Local commits and code-only deployments
-that advance the checkout queue work for the idle runner. A queued request
-does not establish freshness. From main, request a refresh with
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast` when necessary.
-Use local verification while waiting. `query` (FTS) may be unavailable depending on the LadybugDB
-extension — it degrades gracefully (skips FTS, no crash).
+## GitNexus retirement and reconsideration
 
-**Grep/Glob/Read** — Always available, zero overhead. Preferred for config
-files, markdown, YAML, JSON, shell scripts, SQL, and any non-code content.
+Keep GitNexus off the automatic paths. A reader retained substantial memory
+after an impact query and after closing the database. Refreshes also incurred
+high CPU and peak memory costs, and the database reached its size ceiling
+([#5935](https://github.com/WingedGuardian/GENesis-AGI/issues/5935)).
+The caller sample showed limited extra coverage. These observations do
+not prove an unbounded leak.
 
-## Worktrees Are Never Indexed
+Watch stable releases for lower retained memory, cheaper and bounded
+indexing, revision isolation across worktrees or distinctive verified
+cross-language results. Before reactivation, compare discovery, one read,
+idle cleanup and exit using process-tree PSS, swap, CPU and index size.
+Repeat the Guardian inbound path, campaign JavaScript consumer and inbox
+seven-hop trace against source. Include concurrent readers under separate
+resource approval. Preserve rollback binaries, index and configuration
+until a separate cleanup decision. A release alert grants no activation.
 
-Linked git worktrees get NO CBM/GitNexus indexing — by design, not oversight.
-Each worktree index builds a full separate graph (gigabytes of RAM + heavy
-disk writes); three concurrent worktree indexers once saturated the
-container's disk-write throttle and wedged the whole container in a D-state
-I/O storm. In a worktree session, use Serena only when attached to that
-tree. Treat main graphs as leads.
+## Indexing boundaries
 
-Indexing flows through a **request queue, not per-commit spawns** (fire-and-forget
-full indexes on every commit stormed the container twice in 2026-07). Triggers
-(post-commit hook, setup, a code-only deploy or pull that moves HEAD, the gitnexus
-surplus job, disk_reclaim) drop a marker
-via `scripts/lib/index_marker.py`; the idle-gated runner
-(`genesis-code-intel.timer` → `scripts/code_intel_runner.sh`) is the ONLY thing
-that consumes a marker and invokes `scripts/lib/code_intel_index.sh` — the single
-entrypoint enforcing worktree-skip, a per-repo single-flight lock, memory/CPU
-caps, and a **pressure watchdog** that pauses the index (cgroup freeze — the only
-working I/O throttle here) under load and kills a run that can't make headway. A
-guardrail test (`tests/test_scripts/test_code_intel_index.py`) fails the build on
-any new raw spawn site. `CODE_INTEL_INDEX_DISABLE=1` skips indexing entirely.
-
-**Automatic consumption is currently paused.** Until the queue protocol's
-explicit strict cutover lands, the runner observes readiness first and defers
-each tick that reaches it (exit 0, logged "automatic queue protocol incomplete"), so markers
-accumulate and no index refreshes on its own, including a fresh install's first
-index. Refresh by hand when freshness matters:
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast` (the manual entrypoint is
-not fenced).
+Never index linked worktrees. Use a live provider attached to that checkout
+or inspect its files. The managed queue serializes indexing and checks
+capacity. A timer can be active while an old queue still defers. Check
+`python3 scripts/lib/index_marker.py automatic-ready` from the installation.
+A legacy schema requires the supervised cutover in the operator guide.
 
 **Emergency kill-switch — `genesis-code-intel-freeze`.** A managed systemd USER
 unit (`scripts/code_intel_freeze.sh`) that holds BOTH single-flight locks (the
@@ -198,16 +147,8 @@ systemctl --user stop    genesis-code-intel-freeze    # disarm
 For a single index run, `CODE_INTEL_INDEX_DISABLE=1` or stopping
 `genesis-code-intel.timer` are lighter alternatives.
 
-**Do NOT call CBM's `index_repository` MCP tool for a fresh full index of
-`~/genesis`.** It runs in-process and bypasses the lock, the caps, AND the
-freeze kill-switch — a from-scratch full index that way is exactly what
-read-saturated the container. Queue a marker instead and let the idle runner do it:
-`python3 scripts/lib/index_marker.py write --repo ~/genesis --tools both --mode fast`.
-
----
-
-For deep GitNexus reference (Cypher syntax, edge types, MCP resources,
-graph schema): `.claude/docs/code-intelligence-guide.md`
+Never call `index_repository` directly. It bypasses managed admission.
+Never start providers or request indexing from advisory hooks.
 
 See the [versioned capability catalog](../../docs/reference/code-intelligence-catalog.md)
 for exact operation names, task recipes, client exposure and source-scope

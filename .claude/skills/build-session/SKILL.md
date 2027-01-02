@@ -214,8 +214,8 @@ semaphore) with no other recovery mechanism.
 
 ### Verify Outcomes, Not Just Tests
 
-When planning a change, check upstream impact with `mcp__gitnexus__impact`
-if its snapshot covers the target. Before choosing tests, ask
+When planning a change, check `mcp__ripwire__impact` and `mcp__ripwire__uses`
+on the target checkout when available. Before choosing tests, ask
 `mcp__ripwire__situational_awareness` about the actual worktree diff.
 Discover deferred tools with `ToolSearch select:<exact name>`. Cross-check
 aliases, dynamic tests and uncommitted changes against source. Continue

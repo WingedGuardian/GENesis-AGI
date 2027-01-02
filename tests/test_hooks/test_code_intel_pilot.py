@@ -59,8 +59,8 @@ def invoke(home, event="UserPromptSubmit", env=None, **data):
     ("prompt", "route"),
     [
         ("Who calls load_channel_defaults?", "serena__find_referencing_symbols"),
-        ("Trace the call chain from submit_job", "codebase-memory-mcp__trace_path"),
-        ("What is the blast radius of change_policy?", "gitnexus__impact"),
+        ("Trace the call chain from submit_job", "ripwire__find_symbol"),
+        ("What is the blast radius of change_policy?", "ripwire__impact"),
         ("Map the architecture of the dispatch subsystem", "ripwire__explore"),
         ("Which tests should I run for this diff?", "ripwire__"),
     ],
@@ -72,6 +72,15 @@ def test_early_route(tmp_path, prompt, route):
         assert "smallest relevant directory" in output and "partial" in output
     assert "fallback" in output.lower()
     assert not invoke(tmp_path, prompt=prompt)
+
+
+def test_completion_is_not_a_new_lookup(tmp_path):
+    report = (
+        "  <task-notification>\n<task-id>example</task-id>\n"
+        "<result>No stale references to moved names.</result>\n</task-notification>"
+    )
+    assert not invoke(tmp_path, prompt=report)
+    assert "serena__find_referencing_symbols" in invoke(tmp_path, prompt="Who calls moved?")
 
 
 def test_scoped_bash_and_read_evidence(tmp_path):

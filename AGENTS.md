@@ -288,38 +288,17 @@ volume without defects.
 Executable code is unaffected by this section — review it in full.
 <!-- END prose-review-scope -->
 
-## GitNexus — Code Intelligence (advisory)
+## Code intelligence
 
-When the preferred graph tools are unavailable or cover a different
-revision, use a live provider attached to the target checkout or local
-search. Ripwire's `explore` and `situational_awareness`, when exposed,
-can orient a session and suggest tests for a diff. Confirm aliases,
-dynamic imports and test callers in the actual tree. Claude-specific
-discovery and pilot settings are in `.claude/docs/code-intelligence.md`.
+Use Ripwire for orientation, impact and affected tests. Use Serena for
+Python symbols and references on the target checkout. Follow aliases and
+runtime dispatch in source. For difficult multi-package dependency paths,
+use managed Codebase Memory on demand when its snapshot covers main.
+Check the actual tool menu and fall back to local search immediately on
+missing tools, timeouts or mismatched roots. Never index linked worktrees.
 
-This repo is indexed by GitNexus. The MCP tools (`impact`, `query`,
-`context`, `explain`, `trace`, `detect_changes`) give call-graph, blast-radius,
-and execution-flow answers that grep can't. Use them when they fit the
-question — **none is a mandatory pre-edit gate** (see CLAUDE.md → Code
-Intelligence for the tool-selection matrix; Serena is the live-symbol
-default, GitNexus is snapshot-based. From the main checkout, run
-`scripts/lib/code_intel_index.sh "$PWD" gitnexus fast` when freshness matters;
-linked worktrees deliberately skip indexing, so use Serena for live branch truth).
-
-Useful entry points:
-
-| Tool/Resource | Use for |
-|---|---|
-| `impact({target, direction: "upstream"})` | multi-hop blast radius before large refactors |
-| `query({search_query})` | find execution flows by concept |
-| `context({name})` | callers/callees/flows for one symbol |
-| `detect_changes({scope: "compare", base_ref: "main"})` | regression-scope check on a branch |
-| `gitnexus://repo/GENesis-AGI/processes` | all indexed execution flows |
-
-GitNexus doc/skill injection is disabled at the source via the committed
-`.gitnexusrc` (`skipAgentsMd` + `skipSkills`) — this file is hand-curated;
-`surplus/jobs/gitnexus.py` strips any marker block an rc-unaware GitNexus
-version re-injects.
+GitNexus is retired from everyday navigation. Keep the suppression settings
+in `.gitnexusrc` during rollback. See the [decision guide](.claude/docs/code-intelligence.md).
 
 <!-- genesis:skills:start -->
 

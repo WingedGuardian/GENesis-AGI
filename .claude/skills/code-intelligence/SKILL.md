@@ -13,11 +13,12 @@ within the session's permissions. Use its current schema.
 
 | Question | First lookup |
 |---|---|
-| What belongs to this subsystem? | `mcp__ripwire__explore` with the task and smallest relevant directory, or `mcp__codebase-memory-mcp__get_architecture` for main |
+| What belongs to this subsystem? | `mcp__ripwire__explore` with the task and smallest relevant directory |
 | Where is this Python symbol? | `mcp__serena__find_symbol` |
 | Who uses it? | `mcp__serena__find_referencing_symbols` with the definition's relative path and name path |
-| Which modules call into this one? | `mcp__codebase-memory-mcp__trace_path` with an unambiguous function and direction |
-| What depends on this change? | `mcp__gitnexus__impact` with an upstream target |
+| Which modules call into this one? | `mcp__ripwire__uses` for a symbol, then verify the calling files |
+| What depends on this change? | `mcp__ripwire__impact` with the symbol and relevant directory |
+| Which distant entry points reach a function? | For unresolved multi-hop questions, use managed Codebase Memory on demand with a verified main graph. Follow aliases in source. |
 | Which tests cover my changes? | `mcp__ripwire__situational_awareness` against the worktree diff |
 | Where is this literal or configuration? | Local text search |
 

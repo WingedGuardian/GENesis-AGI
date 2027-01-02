@@ -45,7 +45,7 @@
         ]
       },
       {
-        "matcher": "^(Grep|mcp__(serena|gitnexus|codebase-memory-mcp|ripwire)__.*)$",
+        "matcher": "^(Grep|mcp__(serena|ripwire)__.*)$",
         "hooks": [
           {
             "type": "command",
@@ -57,7 +57,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^(Read|mcp__(serena|gitnexus|codebase-memory-mcp|ripwire)__.*)$",
+        "matcher": "^(Read|mcp__(serena|ripwire)__.*)$",
         "hooks": [
           {
             "type": "command",
@@ -69,7 +69,7 @@
     ],
     "PostToolUseFailure": [
       {
-        "matcher": "^mcp__(serena|gitnexus|codebase-memory-mcp|ripwire)__.*$",
+        "matcher": "^mcp__(serena|ripwire)__.*$",
         "hooks": [
           {
             "type": "command",

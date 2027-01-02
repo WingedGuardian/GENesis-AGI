@@ -66,7 +66,7 @@ When permitted and exposed in Claude, discover with `ToolSearch select:mcp__sere
 
 Distinguish calls, bindings, aliases and tests. Follow indirect invocations in local source.
 
-Trace inbound CBM edges for a verified snapshot and check the source.
+Check aliases and dynamic uses with local search.
 
 ### Where is this Python interface implemented?
 
@@ -92,42 +92,6 @@ Check the diagnostic source and severity.
 
 Run the repository’s type checker and lint checks.
 
-### What does this symbol call?
-
-When permitted and exposed in Claude, discover with `ToolSearch select:mcp__codebase-memory-mcp__trace_path` if deferred.
-
-```json
-{"project": "PROJECT", "function_name": "launch", "direction": "outbound", "depth": 2, "include_tests": true}
-```
-
-Substitute the project from list_projects. Qualify ambiguous names with search_graph and verify coverage.
-
-Use scoped Ripwire or inspect local callers and callees.
-
-### Which non-Python symbols match this pattern?
-
-When permitted and exposed in Claude, discover with `ToolSearch select:mcp__codebase-memory-mcp__search_graph` if deferred.
-
-```json
-{"project": "PROJECT", "name_pattern": "Handler", "limit": 20}
-```
-
-Confirm the index covers the language and relevant files. Follow pagination.
-
-Use scoped Ripwire or local source search.
-
-### What services or packages appear in the graph?
-
-When permitted and exposed in Claude, discover with `ToolSearch select:mcp__codebase-memory-mcp__get_architecture` if deferred.
-
-```json
-{"project": "PROJECT"}
-```
-
-Verify the index before relying on its edges. Consult the subsystem map for policy.
-
-Use Genesis codebase_navigate and the subsystem map.
-
 ### Does one symbol reach another?
 
 When permitted and exposed in Claude, discover with `ToolSearch select:mcp__ripwire__path_between` if deferred.
@@ -138,7 +102,7 @@ When permitted and exposed in Claude, discover with `ToolSearch select:mcp__ripw
 
 Substitute qualified names and scope that contains both endpoints. Verify each load-bearing edge.
 
-Use GitNexus trace on a qualified snapshot or inspect local intermediate calls.
+Follow intermediate calls in source. Consider managed CBM on demand for a longer path on a verified main snapshot.
 
 ### Who imports, reads or writes this symbol?
 
@@ -154,63 +118,15 @@ Use Serena references for Python and follow aliases locally.
 
 ### What breaks if this symbol changes?
 
-When permitted and exposed in Claude, discover with `ToolSearch select:mcp__gitnexus__impact` if deferred.
+When permitted and exposed in Claude, discover with `ToolSearch select:mcp__ripwire__impact` if deferred.
 
 ```json
-{"repo": "REPOSITORY", "target": "ready", "file_path": "scripts/codebase_managed.py", "direction": "upstream", "maxDepth": 2}
+{"path": "scripts", "symbol": "ready"}
 ```
 
-Substitute the repository name from list_repos. Check the indexed revision and local changes. Review the bound and warnings.
+Confirm which definition matched. Inspect warnings, aliases and callers outside the selected directory.
 
-Use scoped Ripwire impact and verify directly against source.
-
-### How does this feature run end to end?
-
-When permitted and exposed in Claude, discover with `ToolSearch select:mcp__gitnexus__query` if deferred.
-
-```json
-{"repo": "REPOSITORY", "search_query": "message dispatch", "limit": 3}
-```
-
-Check index revision and inspect the relevant flow through context and source.
-
-Use a CBM trace from a known entry point.
-
-### Who depends on this endpoint?
-
-When permitted and exposed in Claude, discover with `ToolSearch select:mcp__gitnexus__api_impact` if deferred.
-
-```json
-{"repo": "REPOSITORY", "route": "/api/example", "method": "GET"}
-```
-
-Verify handler, consumers and contract tests.
-
-Search for the route and handler locally.
-
-### Where is an MCP tool defined and handled?
-
-When permitted and exposed in Claude, discover with `ToolSearch select:mcp__gitnexus__tool_map` if deferred.
-
-```json
-{"repo": "REPOSITORY", "tool": "codebase_navigate"}
-```
-
-Compare with the effective client tool menu and registration.
-
-Use the Genesis capability catalog and local source.
-
-### Which execution flows does this diff affect?
-
-When permitted and exposed in Claude, discover with `ToolSearch select:mcp__gitnexus__detect_changes` if deferred.
-
-```json
-{"repo": "REPOSITORY", "scope": "compare", "base_ref": "main"}
-```
-
-Use the actual base. Check worktree identity and whether local changes are covered.
-
-Use Git diff and scoped Ripwire impact.
+Use Serena references for Python and verify directly against source.
 
 ### Which regression tests should I run?
 
@@ -419,7 +335,7 @@ No verified observation for this surface.
 
 ## Codebase Memory 0.12.1
 
-Managed analysis capture from the provider qualification run. The local Codex registration is disabled. Claude has the managed launcher registered and must establish connection.
+Managed analysis capture from the provider qualification run. Use the managed reader on demand for deep dependency investigations on a verified main snapshot. This inventory records the qualified profile, independent of client registration.
 Qualify ambiguous names. Check coverage, revision, direction, edge types and pagination. Index and administration commands have separate operator procedures.
 
 | Operation | Intended use | Side effects or access | Input fields |
@@ -454,7 +370,7 @@ No verified observation for this surface.
 
 ## GitNexus 1.6.12
 
-Schema exported by the installed MCP module. Codex exposes 15 operations. Graph reads can have incidental cache or recovery effects.
+Retired from routine use. The historical Codex capture exposed 15 operations. Graph reads can have incidental cache or recovery effects.
 Verify the indexed revision and relevant local changes. Treat lower-bound or partial edges accordingly. Dependence queries need an index built with the corresponding data.
 
 | Operation | Intended use | Side effects or access | Input fields |
@@ -505,4 +421,4 @@ No verified observation for this surface.
 **CLI**
 
 - Graph CLI commands include list, status, doctor, query, context, impact, trace, cypher, detect-changes and check. Additional operational commands include setup, uninstall, auto-sync, watch, analyze, index, serve, mcp, update, embeddings, install, sync, clean, remove, wiki, augment, group, eval-server and help. The hidden __update-check is an internal helper. Publish is an explicit external action.
-- Use `.claude/mcp/run-gitnexus --help` for commands and `.claude/mcp/run-gitnexus status` to check the installed index. Request refreshes only through the managed queue. See [Codex GitNexus](codex-gitnexus.md).
+- Use `.claude/mcp/run-gitnexus --help` for commands and `.claude/mcp/run-gitnexus status` to check the installed index. Do not start a refresh for ordinary navigation. See [Codex GitNexus](codex-gitnexus.md).
