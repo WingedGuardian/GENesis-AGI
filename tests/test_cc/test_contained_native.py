@@ -119,7 +119,7 @@ async def test_native_managed_failover_and_committed_result(managed, monkeypatch
             monkeypatch.setattr(b.runner, "_build_invocation", forbidden)
             fallback_state.enter("primary", "earlier", "rate_limit")
             await record_fallback(b.db, "earlier", "previous", success=True)
-            peer_availability.note_failure("backup", CCQuotaExhaustedError("Synthetic old refusal"))
+            peer_availability.note_failure("backup", CCQuotaExhaustedError("usage limit reached"))
             before = peer_availability.read_peer("backup")
             from dataclasses import replace
             req = replace(request(True), prompt=f"Public question. Consider @{attachment}", timeout_s=45)

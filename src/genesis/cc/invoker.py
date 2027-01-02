@@ -101,6 +101,17 @@ def _contained_call(method):
 # not count at all (a model's own text can say a queue "looks overloaded").
 # The CLI's JSON result is classified from its structured fields instead (see
 # ``_cli_result_payload``), so this only sees stderr and error prose.
+_QUOTA_PATTERNS = (
+    "usage limit",
+    "quota exceeded",
+    "limit reached",
+    "usage cap",
+    "spending limit",
+    "token limit exceeded",
+    "session limit",
+    "weekly limit",
+)
+
 _OVERLOADED_RE = re.compile(r"overloaded_error|\b529\b\W{0,3}overloaded\b|\bapi error:?\s*529\b")
 _STATUS_429_RE = re.compile(r"\b429\b")
 
@@ -3370,24 +3381,15 @@ class CCInvoker:
         # generic CCProcessError, so the rate-limit park/resume layer never
         # engaged and background sessions died instead of parking (reflex signal
         # CCProcessError×cc, 2026-07/08).
-        _QUOTA_PATTERNS = (
-            "usage limit",
-            "quota exceeded",
-            "limit reached",
-            "usage cap",
-            "spending limit",
-            "token limit exceeded",
-            "session limit",
-            "weekly limit",
-        )
         # A server-side throttle whose own text says it is NOT the usage limit
         # ("Server is temporarily limiting requests (not your usage limit)")
         # must not match the "usage limit" quota pattern below: that parks on
         # the hours-long quota horizon for a transient capacity condition.
+        structured_raw = "\n".join(part for part in pattern_parts if part) or combined
         if "not your usage limit" in lower or "temporarily limiting requests" in lower:
-            return CCRateLimitError(stderr_text or stdout_text, raw_text=combined)
+            return CCRateLimitError(stderr_text or stdout_text, raw_text=structured_raw)
         if any(p in lower for p in _QUOTA_PATTERNS):
-            return CCQuotaExhaustedError(stderr_text or stdout_text, raw_text=combined)
+            return CCQuotaExhaustedError(stderr_text or stdout_text, raw_text=structured_raw)
         # Provider overload (HTTP 529) in free text: "API Error: 529 Overloaded.
         # This is a server-side issue, usually temporary", "Repeated 529
         # Overloaded errors", or the API body type ``overloaded_error``. The

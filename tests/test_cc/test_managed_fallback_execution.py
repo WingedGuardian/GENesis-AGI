@@ -55,7 +55,7 @@ async def test_home_identity_comes_from_selection_not_a_stale_runtime_read(manag
             return await readiness(on_event)
         managed.tasks.append(invocation)
         await invocation.on_spawn(424215)
-        raise CCQuotaExhaustedError()
+        raise CCQuotaExhaustedError('usage limit reached')
 
     managed.invoker.run_streaming.side_effect = run
     row, _ = await settle(managed, await start(managed))
@@ -71,14 +71,14 @@ async def test_actual_refusal_updates_only_attributable_health(managed, provider
     managed.runner._rt._cc_invoker = CCInvoker(on_cc_status_change=status)
     peer_availability.note_success("backup")
     pressure = CCMemoryPressureError(
-        OOMEvidence("synthetic", (1, 2), (1, 2), 4, 5, -9), cause=CCQuotaExhaustedError(),
+        OOMEvidence("synthetic", (1, 2), (1, 2), 4, 5, -9), cause=CCQuotaExhaustedError('usage limit reached'),
     )
     errors = {
-        "quota": CCQuotaExhaustedError(),
+        "quota": CCQuotaExhaustedError('usage limit reached'),
         "rate": CCRateLimitError(),
         "credit": CCProcessError("insufficient credit"),
-        "wrapped": CCReplayUnsafeError(cause=CCQuotaExhaustedError()),
-        "mcp": CCReplayUnsafeError("MCP tool failure", cause=CCQuotaExhaustedError()),
+        "wrapped": CCReplayUnsafeError(cause=CCQuotaExhaustedError('usage limit reached')),
+        "mcp": CCReplayUnsafeError("MCP tool failure", cause=CCQuotaExhaustedError('usage limit reached')),
         "local": CCProcessError("local validation failure"),
         "pressure": pressure,
         "wrapped_pressure": CCReplayUnsafeError(cause=pressure),
@@ -87,7 +87,7 @@ async def test_actual_refusal_updates_only_attributable_health(managed, provider
     async def run(invocation, on_event=None):
         if invocation.disable_tools:
             if provider == "backup" and invocation.anthropic_base_url is None:
-                raise CCQuotaExhaustedError()
+                raise CCQuotaExhaustedError('usage limit reached')
             return await readiness(on_event)
         managed.tasks.append(invocation)
         await invocation.on_spawn(424215)
@@ -126,7 +126,7 @@ async def test_returned_work_keeps_final_quota_evidence(
     async def run(invocation, on_event=None):
         if invocation.disable_tools:
             if provider == "backup" and invocation.anthropic_base_url is None:
-                raise CCQuotaExhaustedError()
+                raise CCQuotaExhaustedError('usage limit reached')
             return await readiness(on_event)
         managed.tasks.append(invocation)
         await invocation.on_spawn(424215)

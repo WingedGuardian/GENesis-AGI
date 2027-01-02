@@ -57,7 +57,7 @@ def test_read_missing_is_empty():
     assert PA.read_peer("peer-x") is None
 
 
-@pytest.mark.parametrize("exc", [CCRateLimitError("429 limit"), CCQuotaExhaustedError("cap")])
+@pytest.mark.parametrize("exc", [CCRateLimitError("429 limit"), CCQuotaExhaustedError("usage cap")])
 def test_provider_refusal_is_recorded(exc):
     assert PA.note_failure("peer-x", exc) is True
     st = PA.read_peer("peer-x")
@@ -557,16 +557,13 @@ def test_invariant_recording_never_raises_on_a_hostile_exception():
     peer loop and abandons every REMAINING peer — turning an observability
     helper into an outage amplifier."""
 
-    class Hostile(CCRateLimitError):
+    class _HostileArg:
         def __str__(self):
             raise RuntimeError("hostile __str__")
 
-    # True now, and that is an IMPROVEMENT worth stating rather than a
-    # regression: the old False came from `detail = str(exc)` raising inside the
-    # guard. With no free-text field there is nothing to stringify on this path,
-    # so a hostile __str__ no longer costs us the observation. The property under
-    # test is unchanged and is the one that matters — it does not RAISE.
-    assert PA.note_failure("peer-x", Hostile()) is True
+    hostile = CCRateLimitError(_HostileArg())
+    # Exact CCRateLimitError with a hostile __str__ is still recorded and never raises.
+    assert PA.note_failure("peer-x", hostile) is True
     assert PA.note_success("peer-x") is True
 
 
@@ -1005,6 +1002,104 @@ def test_a_genuine_peer_refusal_is_still_recorded():
     assert PA.read_peer("peer-x").reason == PA.QUOTA
 
 
+
+# ── closed allowlist (#4733) ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        CCQuotaExhaustedError("usage limit reached", raw_text="prompt exceeds context length"),
+        CCQuotaExhaustedError("usage limit reached", raw_text="request size exceeded"),
+        CCQuotaExhaustedError("prompt too long: exceeds context length"),
+        CCQuotaExhaustedError("request size too large"),
+    ],
+)
+def test_context_length_or_request_size_quota_shape_is_not_a_peer_refusal(exc):
+    """Request-size and context-length errors do not match the quota allowlist."""
+    assert PA.is_provider_refusal(exc) is False
+    assert PA.note_failure("peer-x", exc) is False
+    assert PA.read_peer("peer-x") is None
+
+
+@pytest.mark.parametrize(
+    "wording",
+    [
+        "usage limit reached",
+        "daily token limit exceeded",
+        "weekly limit reached",
+    ],
+)
+def test_invoker_quota_patterns_are_peer_refusals(wording):
+    """Shared _QUOTA_PATTERNS classify consistently across invoker and peer_availability."""
+    from genesis.cc.invoker import CCInvoker
+
+    exc = CCInvoker._classify_error(wording)
+    assert isinstance(exc, CCQuotaExhaustedError)
+    assert PA.is_provider_refusal(exc) is True
+
+
+def test_overload_error_is_explicitly_allowlisted():
+    """CCOverloadedError is an explicit allowlist entry."""
+    from genesis.cc.exceptions import CCOverloadedError
+
+    exc = CCOverloadedError("API Error: 529 Overloaded")
+    assert PA.is_provider_refusal(exc) is True
+    assert PA.note_failure("peer-x", exc) is True
+
+
+@pytest.mark.parametrize(
+    "info,expected",
+    [
+        ({"status": "rejected", "isUsingOverage": False}, True),
+        ({"status": "rejected", "isUsingOverage": True}, False),
+        ({"status": "allowed"}, False),
+        ({"status": "unknown"}, False),
+        ({}, False),
+    ],
+)
+def test_rate_limit_event_is_decided_by_the_canonical_rejection(info, expected):
+    """Stream rate_limit_event is decided solely by provider_readiness.rate_limit_rejected."""
+    exc = CCRateLimitError(
+        "CC rate limited (stream event)",
+        raw_event={"type": "rate_limit_event", "rate_limit_info": info},
+    )
+    assert PA.is_provider_refusal(exc) is expected
+    assert PA.note_failure("peer-x", exc) is expected
+
+
+def test_bare_rate_limit_event_with_no_following_result_is_not_a_refusal():
+    exc = CCRateLimitError("x", raw_event={"type": "rate_limit_event"})
+    assert PA.is_provider_refusal(exc) is False
+    assert PA.note_failure("peer-x", exc) is False
+
+
+def test_mcp_error_type_without_mcp_text_is_not_a_peer_refusal():
+    exc = CCMCPError("API error: insufficient balance")
+    assert PA.is_provider_refusal(exc) is False
+    assert PA.note_failure("peer-x", exc) is False
+
+
+def test_unknown_cc_error_subclass_is_not_a_peer_refusal():
+    """Reject-by-default: unknown CCError and CCRateLimitError subclasses return False."""
+    from genesis.cc.exceptions import CCError
+
+    class _UnknownCCError(CCError):
+        pass
+
+    class _UnknownRateLimitError(CCRateLimitError):
+        pass
+
+    for exc in (
+        _UnknownCCError("some new provider error"),
+        _UnknownRateLimitError("some new rate-limit subtype"),
+        CCProcessError("a brand-new failure mode"),
+        ValueError("unexpected shape"),
+    ):
+        assert PA.is_provider_refusal(exc) is False
+        assert PA.note_failure("peer-x", exc) is False
+        assert PA.read_peer("peer-x") is None
+
 def test_an_unreadable_state_file_is_reported_not_silently_empty(tmp_path, caplog):
     """A file that exists but cannot be read must not look like no file at all.
 
@@ -1327,3 +1422,36 @@ def test_invalid_utf8_is_corrupt_state_never_a_repaired_identity(tmp_path):
     # Self-heal: the next record OVERWRITES the poisoned file.
     assert PA.note_success("peer-x") is True
     assert set(PA.read()) == {"peer-x"}
+
+
+def test_structured_quota_error_field_retains_evidence_for_provider_refusal():
+    """A streaming CLI result whose quota wording lives only in errors[] must
+    still satisfy _is_provider_refusal when error_text is generic (e.g. CC error)."""
+    from genesis.cc.invoker import CCInvoker
+    from genesis.cc.peer_availability import _is_provider_refusal
+
+    invoker = CCInvoker()
+    exc = invoker._classify_error(
+        "CC error\n",
+        result={"is_error": True, "errors": ["usage limit reached"]},
+    )
+    assert type(exc).__name__ == "CCQuotaExhaustedError"
+    assert _is_provider_refusal(exc) is True
+
+
+def test_memory_pressure_wrapper_over_rate_limit_event_is_not_provider_refusal():
+    """CCMemoryPressureError copies raw_event from its cause for observability
+    but is a local replay-unsafe abort, never a provider capacity refusal."""
+    from types import SimpleNamespace
+
+    from genesis.cc.exceptions import CCMemoryPressureError, CCRateLimitError
+    from genesis.cc.peer_availability import _is_provider_refusal
+
+    rejected_event = {
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "rejected"},
+    }
+    cause = CCRateLimitError("CC rate limited (stream event)", raw_event=rejected_event)
+    evidence = SimpleNamespace(correlated=True, oom_kill_delta=1)
+    exc = CCMemoryPressureError(evidence, cause=cause)
+    assert _is_provider_refusal(exc) is False

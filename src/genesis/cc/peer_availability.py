@@ -612,19 +612,86 @@ def _mentions_mcp(exc: BaseException) -> bool:
         return False
 
 
+def _exception_signal_text(exc: BaseException) -> str:
+    """Return the lowercased classifier text for allowlist matching, or '' on hostile __str__."""
+    raw_text = getattr(exc, "raw_text", None)
+    if isinstance(raw_text, str) and raw_text:
+        return raw_text.lower()
+    try:
+        return str(exc).lower()
+    except Exception:
+        return ""
+
+
+def _is_stream_rate_limit_rejection(exc: BaseException) -> bool:
+    from genesis.cc.exceptions import CCReplayUnsafeError
+
+    if isinstance(exc, CCReplayUnsafeError):
+        return False
+    raw_event = getattr(exc, "raw_event", None)
+    if isinstance(raw_event, dict) and raw_event.get("type") == "rate_limit_event":
+        from genesis.cc.provider_readiness import rate_limit_rejected
+
+        return bool(rate_limit_rejected(raw_event))
+    return False
+
+
+def _is_overload_refusal(exc: BaseException) -> bool:
+    from genesis.cc.exceptions import CCOverloadedError
+
+    return type(exc) is CCOverloadedError
+
+
+def _is_rate_limit_refusal(exc: BaseException) -> bool:
+    from genesis.cc.exceptions import CCRateLimitError
+
+    if type(exc) is not CCRateLimitError:
+        return False
+    raw_event = getattr(exc, "raw_event", None)
+    return not (isinstance(raw_event, dict) and raw_event.get("type") == "rate_limit_event")
+
+
+def _is_quota_refusal(exc: BaseException) -> bool:
+    from genesis.cc.exceptions import CCQuotaExhaustedError
+    from genesis.cc.invoker import _QUOTA_PATTERNS
+
+    if type(exc) is not CCQuotaExhaustedError:
+        return False
+    text = _exception_signal_text(exc)
+    return any(p in text for p in _QUOTA_PATTERNS) or any(p in text for p in _BALANCE_REFUSALS)
+
+
+def _is_balance_refusal(exc: BaseException) -> bool:
+    from genesis.cc.exceptions import CCProcessError
+
+    if type(exc) is not CCProcessError:
+        return False
+    text = _exception_signal_text(exc)
+    return any(p in text for p in _BALANCE_REFUSALS)
+
+
+_PROVIDER_REFUSAL_ALLOWLIST = (
+    _is_stream_rate_limit_rejection,
+    _is_overload_refusal,
+    _is_rate_limit_refusal,
+    _is_quota_refusal,
+    _is_balance_refusal,
+)
+
+
 def _is_provider_refusal(exc: BaseException) -> bool:
-    """True only for an error the PROVIDER returned about capacity or credit.
+    """True only for an error matching the closed allowlist of provider capacity signals.
 
-    Deliberately narrow. Every other ``CCError`` on the failover path is
-    ambiguous about the peer (see the module docstring), and a wrong "down" is
-    worse than no record.
+    Deliberately narrow and reject-by-default. Every other ``CCError`` on the
+    failover path is ambiguous about the peer (see the module docstring), and
+    a wrong "down" is worse than no record.
     """
-    from genesis.cc.exceptions import CCProcessError, CCQuotaExhaustedError, CCRateLimitError
+    from genesis.cc.exceptions import CCMCPError
 
-    # ONE rule, applied before any type check: anything wearing MCP evidence is
-    # not evidence about the PEER. A Genesis MCP tool that hits ITS OWN ceiling —
-    # a search API answering 429, a paid endpoint reporting no credit — fails
-    # inside a peer's turn and is not the peer's fault.
+    # ONE rule, applied before any allowlist check: anything wearing MCP
+    # evidence is not evidence about the PEER. A Genesis MCP tool that hits ITS
+    # OWN ceiling — a search API answering 429, a paid endpoint reporting no
+    # credit — fails inside a peer's turn and is not the peer's fault.
     #
     # It has to be tested FIRST because the type does not separate the cases.
     # `_classify_error` matches the rate-limit and quota families BEFORE its MCP
@@ -643,19 +710,10 @@ def _is_provider_refusal(exc: BaseException) -> bool:
     # MISSING observation, the cheap direction — the peer is still tried, and a
     # human simply is not told. It also makes CCMCPError's exclusion no longer a
     # special case but this same rule, uniformly applied.
-    if _mentions_mcp(exc):
+    if _mentions_mcp(exc) or isinstance(exc, CCMCPError):
         return False
 
-    if isinstance(exc, (CCRateLimitError, CCQuotaExhaustedError)):
-        return True
-    # A drained account is a refusal in substance but reaches us as a generic
-    # process error, because the global classifier deliberately does not know
-    # these phrases (see above). Text-matching is confined to this advisory path.
-    if isinstance(exc, CCProcessError):
-        blob = str(exc).lower()
-        return any(p in blob for p in _BALANCE_REFUSALS)
-    return False
-
+    return any(matcher(exc) for matcher in _PROVIDER_REFUSAL_ALLOWLIST)
 
 def note_failure(peer: str, exc: BaseException) -> bool:
     """Record a failed attempt IFF the failure is attributable to the provider.
