@@ -4055,6 +4055,9 @@ class CCInvoker:
         line_count = 0
         oversized_dropped = 0
         depth_dropped = 0
+        # Non-JSON lines on a clean stream: skipped, so a tool call could hide in
+        # one. Only the error-result flag reads it (#5197).
+        undecodable_lines = 0
         # Buffer overruns, which is NOT the same number. A physical line much
         # larger than the limit makes `readline()` raise once per buffer fill:
         # MEASURED on Python 3.12, one 20,000,000-byte line raised 18 times
@@ -4190,6 +4193,7 @@ class CCInvoker:
                             )
                             continue
                         logger.warning("CC stream non-JSON line: %s", line[:200])
+                        undecodable_lines += 1
                         continue
 
                     etype = event_raw.get("type", "?")
@@ -4545,6 +4549,10 @@ class CCInvoker:
                         over_limit=oversized_dropped,
                         depth_dropped=depth_dropped,
                     ) from err
+                # Read through the result event with no line dropped or skipped:
+                # every tool call the run made was seen, unless the background
+                # output was cut.
+                err.stream_complete = not bg_truncated and not undecodable_lines
                 raise err
 
             # A later allowed state supersedes a rejection. A real final

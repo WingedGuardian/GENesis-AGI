@@ -1123,6 +1123,9 @@ class DirectSessionResult:
     # partial answer committed for a turn cut off at its deadline.
     interrupted: bool = False
     deadline_partial: bool = False
+    # Set only by the managed runner: the run failed with the CLI's own error
+    # result read to its end, so ``tools_called`` is complete (#5197).
+    record_complete: bool = False
     # How the run was recorded on its cc_sessions row (crud.cc_sessions.OUTCOMES).
     # A clean exit can still be a stop (partial, or self-reported blocked or
     # failed, or a model refusal), so the messages below read this, not

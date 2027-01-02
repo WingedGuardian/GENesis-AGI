@@ -18,6 +18,11 @@ class CCError(Exception):
     # Optional reported CLI transcript identity, never a Genesis lifecycle ID.
     # Populated by structured-result classification, not inferred from prose.
     cc_session_id: str | None = None
+    # True only when this error is the CLI's own error result, raised after the
+    # stream was read through that result event with no line dropped or skipped
+    # and no background output cut, so every tool call the run streamed was
+    # seen (#5197).
+    stream_complete: bool = False
 
 
 class CCTimeoutError(CCError):

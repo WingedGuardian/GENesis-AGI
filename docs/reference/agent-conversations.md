@@ -122,8 +122,11 @@ followed by the session's own summary, quoted and cut to 200 characters. A tool
 not on the read-only set counts as acting, so a newly added tool alerts by
 default. The alert reads the full tool record, not the stored summary (which
 keeps only the first 100 calls). A session whose record may be incomplete (a
-partial stream, or one cut off by a restart and finished by boot reconciliation)
-alerts that it may have acted. Alerts are exempt from the daily notification
+partial stream, a run that failed or was stopped before its stream was read to
+the end, or one cut off by a restart and finished by boot reconciliation) alerts
+that it may have acted. A run that failed with Claude Code's own error result,
+read to its end with nothing dropped or cut, has a complete record: it alerts
+only if it used a tool that counts as acting. Alerts are exempt from the daily notification
 budget and quiet hours but not from duplicate suppression, so the session id
 leads the text. A retried finalization never queues a second alert.
 The alert is queued before the session's terminal status commits, at

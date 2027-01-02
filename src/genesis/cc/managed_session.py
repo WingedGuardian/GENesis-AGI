@@ -422,15 +422,21 @@ async def _execute(runner, request, sid, capture):
                 logger.debug("Init-event write not scheduled", exc_info=True)
 
     error = "execution_failed"
+    complete = False
     try:
         output = await runner._invoke(request, sid, on_event)
         result = runner._result(sid, output, telemetry, time.monotonic() - start)
         result.success = result.success and output.result_received and not output.bg_truncated
+        result.record_complete = (
+            output.result_received and not output.bg_truncated and not output.stream_lines_dropped
+        )
         return result
     except asyncio.CancelledError:
         error = "cancelled"
-    except Exception:
-        pass  # Classified below; never park/replay or propagate private details.
+    except Exception as exc:
+        # Classified below; never park/replay or propagate private details. Only
+        # the CLI's own error result, read to its end, vouches for the tool record.
+        complete = getattr(exc, "stream_complete", False) is True
     finally:
         shutil.rmtree(_bg_session_root(sid), ignore_errors=True)
     return DirectSessionResult(
@@ -439,6 +445,7 @@ async def _execute(runner, request, sid, capture):
         tools_called=telemetry,
         duration_s=round(time.monotonic() - start, 1),
         interrupted=error == "cancelled",
+        record_complete=complete,
     )
 
 
@@ -553,11 +560,12 @@ async def _finalize(runner, request, result, state, capture):
                 result.session_id,
                 [t.get("name") for t in result.tools_called or () if isinstance(t, dict)],
                 # A launched run that did not succeed may have stopped before its
-                # stream was read to the end, so its tool record may be missing calls.
+                # stream was read to the end, so its tool record may be missing
+                # calls, unless it ended in the CLI's own result read to its end.
                 uncertain=bool(
                     result.partial
                     or result.stream_lines_dropped
-                    or (launched and state != "succeeded")
+                    or (launched and state != "succeeded" and not result.record_complete)
                 ),
                 ended=ended,
                 reason=reason,
