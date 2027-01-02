@@ -453,7 +453,7 @@ async def test_the_shutdown_flush_is_bounded(monkeypatch, tmp_path, caplog) -> N
     finally:
         GenesisRuntime.reset()
         write_counts._reset()
-    assert "1 event(s) dropped" in caplog.text
+    assert "1 event(s) left in memory and lost at exit" in caplog.text
 
 
 @pytest.mark.asyncio

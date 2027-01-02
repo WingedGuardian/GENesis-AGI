@@ -31,6 +31,7 @@ import asyncio
 import contextlib
 import logging
 import sqlite3
+import weakref
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -65,6 +66,9 @@ FLUSH_LOCK_WAIT_MS = 500
 MCP_FLUSH_INTERVAL_S = 30.0
 
 _counts: dict[tuple[str, str, str], list[int]] = {}
+_flush_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
 _missing_table_logged = False
 # The lever as last read (None: not read yet). record() runs under the shared
 # connection's lock, so it never reads the settings file: it counts until the
@@ -136,6 +140,19 @@ def pending_events() -> int:
     return sum(entry[0] for entry in _counts.values())
 
 
+def _flush_lock() -> asyncio.Lock:
+    """This event loop's flush lock. Every flush holds it from its lever read
+    and emptiness check to its commit or merge-back, so a flush cancelled
+    mid-write (the server's scheduled job, at stop) puts its counts back
+    before the next flush (the final one at stop) reads the counter. One per
+    loop, because a process's tests run several loops."""
+    loop = asyncio.get_running_loop()
+    lock = _flush_locks.get(loop)
+    if lock is None:
+        lock = _flush_locks[loop] = asyncio.Lock()
+    return lock
+
+
 async def flush(
     db_path: str | Path,
     *,
@@ -154,7 +171,17 @@ async def flush(
     rows may already be saved. ``lock_wait_ms`` shortens the connection's
     SQLite lock wait, for a flush that may be cancelled. With the lever off,
     counts already held are dropped, so none is saved later under the wrong
-    day."""
+    day. Flushes in one process run one at a time (``_flush_lock``); only
+    this function takes that lock, since the others call it."""
+    async with _flush_lock():
+        return await _flush_locked(
+            db_path, process=process, reraise=reraise, lock_wait_ms=lock_wait_ms
+        )
+
+
+async def _flush_locked(
+    db_path: str | Path, *, process: str, reraise: bool, lock_wait_ms: int | None
+) -> int | None:
     global _missing_table_logged, _enabled
     _enabled = enabled()
     if not _enabled:
@@ -224,9 +251,15 @@ async def flush_within(db_path: str | Path, *, process: str, limit: float | None
             flush(db_path, process=process, lock_wait_ms=FLUSH_LOCK_WAIT_MS), limit
         )
     except TimeoutError:
+        # Both counts, since neither alone is the loss: the first misses counts
+        # a cancelled flush had taken and not yet put back; the second misses a
+        # write cut off at COMMIT, which may or may not have been saved.
         logger.warning(
-            "discard-count flush did not finish within %.0f s; %d event(s) dropped",
+            "discard-count flush did not finish within %.0f s; %d event(s) left in "
+            "memory and lost at exit; %d were pending when it began (a write cut "
+            "off at COMMIT may or may not have been saved)",
             limit,
+            pending_events(),
             waiting,
         )
     except Exception:

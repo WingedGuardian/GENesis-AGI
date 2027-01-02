@@ -98,7 +98,10 @@ def test_declared_memory_keys_follow_real_configured_provider_resolver(monkeypat
     monkeypatch.setattr("genesis.env.repo_root", lambda: root)
     config = load_config(root / "config/model_routing.yaml", check_api_keys=False)
     providers = {name for provider in config.providers.values() for name in api_key_env_names(provider.provider_type)}
-    common = {"GENESIS_DB_PATH", "GENESIS_DB_BUSY_TIMEOUT_MS", "GENESIS_MCP_HTTP_TOKEN", "GENESIS_MCP_ENV_RECORDER"}
+    common = {
+        "GENESIS_DB_PATH", "GENESIS_DB_BUSY_TIMEOUT_MS", "GENESIS_MCP_HTTP_TOKEN", "GENESIS_MCP_ENV_RECORDER",
+        "GENESIS_DB_WRITE_COUNTS_DISABLED",
+    }
     assert _external_file_keys("health") == common
     keys = _external_file_keys("memory")
     assert providers <= keys

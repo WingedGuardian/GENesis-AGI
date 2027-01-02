@@ -111,6 +111,8 @@ def _external_file_keys(server: str) -> frozenset[str]:
     common = frozenset({
         "GENESIS_DB_PATH", "GENESIS_DB_BUSY_TIMEOUT_MS", "GENESIS_MCP_HTTP_TOKEN",
         "GENESIS_MCP_ENV_RECORDER",
+        # Both external readers count shared-connection discards (#4511).
+        "GENESIS_DB_WRITE_COUNTS_DISABLED",
     })
     if server == "health":
         return common
@@ -848,6 +850,9 @@ def main(argv: list[str] | None = None) -> None:
         # the settings tool decides whether an enable pages from it, so one set
         # in secrets.env must reach this process as it reaches the server.
         "GENESIS_FILE_VIEWER_SECRETS_DISABLED",
+        # Discard-count kill switch (db/write_counts_config.py, #4511): every MCP
+        # process counts and saves, so one set in secrets.env must reach them all.
+        "GENESIS_DB_WRITE_COUNTS_DISABLED",
         "GENESIS_MCP_ENV_RECORDER",  # File-only opt-out must precede installation.
     }
     import os

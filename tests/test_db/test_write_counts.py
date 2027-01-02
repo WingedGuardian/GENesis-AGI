@@ -26,7 +26,21 @@ from genesis.db import write_counts
 from genesis.db.schema._tables import TABLES
 
 MIGRATION = "20261231233353_shared_db_write_counts"
-TODAY = lambda: datetime.now(UTC).strftime("%Y-%m-%d")  # noqa: E731
+# One clock for a test and the code under test, so no assertion breaks at a UTC
+# midnight between them (the house pattern, tests/test_routing/test_model_profiles.py).
+_NOW = datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
+
+
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):  # type: ignore[override]
+        return _NOW if tz is not None else _NOW.replace(tzinfo=None)
+TODAY = lambda: _NOW.strftime("%Y-%m-%d")  # noqa: E731
+
+
+@pytest.fixture(autouse=True)
+def _frozen_clock(monkeypatch):
+    monkeypatch.setattr(write_counts, "datetime", _FrozenDatetime)
 
 
 def _migration():
@@ -451,7 +465,8 @@ async def test_a_bounded_flush_gives_up_at_its_limit_and_says_what_was_dropped(
     write_counts.record("discarded", "close", "b:g", rows=1)
     with caplog.at_level(logging.WARNING, logger="genesis.db.write_counts"):
         await asyncio.wait_for(write_counts.flush_within(dbfile, process="server", limit=0.2), 10)
-    assert "2 event(s)" in caplog.text
+    # The write was in flight when the limit hit: not back in memory, not confirmed saved.
+    assert "0 event(s) left in memory and lost at exit; 2 were pending when it began" in caplog.text
 
 
 @pytest.mark.parametrize("busy_ms", ["5000", "15000"])  # the server's, the MCP processes'
@@ -472,9 +487,89 @@ async def test_a_bounded_flush_holds_its_limit_against_a_real_lock(dbfile, monke
         await write_counts.flush_within(dbfile, process="server", limit=1.0)
         elapsed = time.monotonic() - started
         await holder.rollback()
-    assert elapsed < 2.0, f"a 1 s limit took {elapsed:.2f} s"
+    # Loose on purpose (a paused runner adds wall time); without the short lock
+    # wait this took 5 s or 15 s. The exact wait is pinned below.
+    assert elapsed < 4.0, f"a 1 s limit took {elapsed:.2f} s"
     # Cancelled while waiting for the lock, before COMMIT was queued: kept.
     assert write_counts.pending_events() == 1
+
+
+async def test_a_bounded_flush_uses_the_short_lock_wait(monkeypatch):
+    seen = []
+
+    async def _spy(db_path, *, process, reraise=False, lock_wait_ms=None):
+        seen.append(lock_wait_ms)
+
+    monkeypatch.setattr(write_counts, "flush", _spy)
+    await write_counts.flush_within("/x", process="server")
+    assert seen == [write_counts.FLUSH_LOCK_WAIT_MS] and write_counts.FLUSH_LOCK_WAIT_MS == 500
+
+
+async def test_the_final_flush_waits_for_a_cancelled_flush_to_put_its_counts_back(
+    dbfile, monkeypatch
+):
+    """The server's scheduled flush, cancelled at stop while its BEGIN waits on
+    another writer, puts its counts back only after its cleanup; the final flush
+    must not read the counter before that (it would find it empty and save
+    nothing). One lock per loop orders them.
+
+    The outside writer takes its lock only once the job has connected and
+    reached BEGIN, so the job is cancelled while blocked at BEGIN (a lock held
+    before the job connects would fail its connect instead)."""
+    from genesis.db import owned_write
+
+    at_begin = asyncio.Event()
+    writer_locked = asyncio.Event()
+    real_begin = owned_write._begin_immediate
+
+    async def _begin(db):
+        at_begin.set()
+        await writer_locked.wait()
+        await real_begin(db)
+
+    monkeypatch.setattr(owned_write, "_begin_immediate", _begin)
+    write_counts.record("discarded", "rollback", "a:f", rows=7)
+    async with aiosqlite.connect(str(dbfile)) as holder:
+        await holder.execute("PRAGMA journal_mode=WAL")
+        await holder.commit()
+        job = asyncio.create_task(
+            write_counts.flush(dbfile, process="server", lock_wait_ms=write_counts.FLUSH_LOCK_WAIT_MS)
+        )
+        await asyncio.wait_for(at_begin.wait(), 10)  # the job holds the counts
+        await holder.execute("BEGIN IMMEDIATE")
+        writer_locked.set()
+        await asyncio.sleep(0.1)  # the job's BEGIN now waits on the writer
+        job.cancel()
+        final = asyncio.create_task(write_counts.flush_within(dbfile, process="server"))
+        await asyncio.sleep(0.3)
+        await holder.rollback()  # the outside writer lets go
+        await final
+    with contextlib.suppress(asyncio.CancelledError):
+        await job
+    assert [(r[4], r[5], r[6]) for r in await _rows(dbfile)] == [("a:f", 1, 7)]
+    assert write_counts.pending_events() == 0
+
+
+def test_the_kill_switch_reaches_every_mcp_process():
+    """An MCP process reads secrets.env only through its allowlists: _MCP_VARS for
+    the session and shared-service processes, _external_file_keys for the
+    external health and memory readers. A switch on neither list is inert there."""
+    import ast
+    from pathlib import Path
+
+    import scripts.genesis_mcp_server as entry
+
+    src = Path(entry.__file__).read_text()
+    allowed: set[str] = set()
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "_MCP_VARS" for t in node.targets
+        ):
+            allowed |= {e.value for e in node.value.elts if isinstance(e, ast.Constant)}
+    assert allowed, "no _MCP_VARS set literal found"
+    assert "GENESIS_DB_WRITE_COUNTS_DISABLED" in allowed
+    for server in ("health", "memory"):
+        assert "GENESIS_DB_WRITE_COUNTS_DISABLED" in entry._external_file_keys(server)
 
 
 def test_a_count_never_reads_the_lever_and_a_flush_does(monkeypatch):
@@ -623,8 +718,8 @@ async def test_a_session_mcp_lifespan_takes_the_30_second_default(monkeypatch):
 
 
 async def test_rows_past_400_days_are_pruned_and_newer_ones_kept(dbfile):
-    old = (datetime.now(UTC) - timedelta(days=401)).strftime("%Y-%m-%d")
-    edge = (datetime.now(UTC) - timedelta(days=399)).strftime("%Y-%m-%d")
+    old = (_NOW - timedelta(days=401)).strftime("%Y-%m-%d")
+    edge = (_NOW - timedelta(days=399)).strftime("%Y-%m-%d")
     async with aiosqlite.connect(str(dbfile)) as db:
         for day in (old, edge, TODAY()):
             await db.execute(

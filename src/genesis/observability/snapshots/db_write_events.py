@@ -81,7 +81,7 @@ async def db_write_events(db: aiosqlite.Connection | None) -> dict:
         return {"status": "error", "line": f"{_TITLE}: unreadable ({type(exc).__name__})"}
 
     kinds: dict[tuple[str, str], list] = {}
-    origins: dict[str, list[int]] = {}
+    origins: dict[str, list] = {}
     owned: dict[str, int] = {}
     for event, closer, origin, events, nrows, upper in rows:
         events, nrows = int(events or 0), int(nrows or 0)
@@ -90,9 +90,10 @@ async def db_write_events(db: aiosqlite.Connection | None) -> dict:
             kind[0] += events
             kind[1] += nrows
             kind[2] = kind[2] or bool(upper)
-            by_origin = origins.setdefault(origin, [0, 0])
+            by_origin = origins.setdefault(origin, [0, 0, False])
             by_origin[0] += events
             by_origin[1] += nrows
+            by_origin[2] = by_origin[2] or bool(upper)
         elif event in _OWNED:
             owned[event] = owned.get(event, 0) + events
 
@@ -103,8 +104,8 @@ async def db_write_events(db: aiosqlite.Connection | None) -> dict:
         )
     ]
     top = [
-        {"origin": o, "events": n, "rows": r}
-        for o, (n, r) in sorted(origins.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))[
+        {"origin": o, "events": n, "rows": r, "rows_upper_bound": up}
+        for o, (n, r, up) in sorted(origins.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))[
             :TOP_ORIGINS
         ]
     ]
@@ -114,7 +115,9 @@ async def db_write_events(db: aiosqlite.Connection | None) -> dict:
             f"{'up to ' if d['rows_upper_bound'] else ''}{_plural(d['rows'], 'row')}"
             for d in discards
         )
-        body += "; top origins by rows: " + ", ".join(f"{o['origin']} {o['rows']}" for o in top)
+        body += "; top origins by rows: " + ", ".join(
+            f"{o['origin']} {'up to ' if o['rows_upper_bound'] else ''}{o['rows']}" for o in top
+        )
     else:
         body = "none"
     off = _counting_is_off()

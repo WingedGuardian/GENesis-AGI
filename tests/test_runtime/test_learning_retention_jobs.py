@@ -324,11 +324,24 @@ async def test_the_flush_job_skips_a_database_with_no_file(monkeypatch, path):
     assert rt.failed == []
 
 
-async def test_the_daily_prune_drops_discard_counts_past_400_days(db):
+async def test_the_daily_prune_drops_discard_counts_past_400_days(db, monkeypatch):
     from datetime import UTC, datetime, timedelta
 
+    from genesis.db import write_counts
+
+    # One clock for the rows and the prune, so a UTC midnight between them
+    # cannot move the cutoff.
+    now = datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[override]
+            return now if tz is not None else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(write_counts, "datetime", _Frozen)
+
     def _day(ago):
-        return (datetime.now(UTC) - timedelta(days=ago)).strftime("%Y-%m-%d")
+        return (now - timedelta(days=ago)).strftime("%Y-%m-%d")
 
     for ago in (401, 10):
         await db.execute(
