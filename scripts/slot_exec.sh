@@ -9,10 +9,16 @@
 #   oomd's monitored ancestor has the scope's owner (the user manager). Under a
 #   root-owned monitor such as user.slice, oomd ignores the mark
 #   (systemd.resource-control(5), ManagedOOMPreference=).
-#   A slot's scope sets TasksMax=15% (599 measured on a 4000-task box): one runaway session
-#   hits "Cannot fork" itself instead of filling the sessions' shared cap
-#   (genesis.slice, 45%). MEASURED peaks: a normal session 136 tasks, the bare
-#   slot 228, a browser-driving job 363. Its description is the label, never the
+#   A slot's scope sets no TasksMax of its own: it inherits the user manager's
+#   DefaultTasksMax (15% unless an admin changed it; 600 on a 4000-task box), so
+#   one runaway session hits "Cannot fork" itself instead of filling the
+#   sessions' shared cap (genesis.slice, 45%). Never pass a percentage here:
+#   systemd v244-v259 stores a percent TasksMax in the transient unit file as a
+#   tenth of itself (issue 41009, fixed in v260), and the next daemon-reload
+#   cut a live session from 599 tasks to 60 (MEASURED 2026-12-29). An inherited
+#   default is never written there, so a reload leaves it alone. MEASURED
+#   peaks: a normal session 136 tasks, the bare slot 228, a browser-driving job
+#   363. Its description is the label, never the
 #   command line: an argv can carry a prompt, and systemd logs the description.
 #   Any other scope (the tmux server's, --omit server) keeps TasksMax=infinity:
 #   it is not a session, and it holds every pane process tmux has not moved.
@@ -139,7 +145,7 @@ if [ "$_sd_literal_rc" -eq 1 ]; then
 fi
 
 _base=(-p TasksMax=infinity)
-[ "$_slot_request" = "1" ] && _base=(-p TasksMax=15%)
+[ "$_slot_request" = "1" ] && _base=()   # inherits DefaultTasksMax (see the header)
 [ "$omit" = "1" ] && _base+=(-p ManagedOOMPreference=omit)
 _caps=()
 if [ "$_slot_request" = "1" ]; then
@@ -187,7 +193,10 @@ if [ "${#_caps[@]}" -gt 0 ]; then
 else
     _tiers=("base")
 fi
+# A slot's base tier can be empty (no TasksMax of its own), so success is a
+# flag, never "the properties are non-empty".
 _props=()
+_scoped=0
 _cap_err=""
 for _tier in "${_tiers[@]}"; do
     case "$_tier" in
@@ -199,6 +208,7 @@ for _tier in "${_tiers[@]}"; do
     _rc=$?
     if [ "$_rc" = 0 ]; then
         _props=("${_try[@]}")
+        _scoped=1
         if [ "$_tier" = "base" ] && [ "${#_caps[@]}" -gt 0 ]; then
             echo "slot_exec: systemd refused the session memory cap (${_cap_err:-no detail}); starting in a scope without it." >&2
         fi
@@ -211,7 +221,7 @@ for _tier in "${_tiers[@]}"; do
     esac
     break
 done
-if [ "${#_props[@]}" = 0 ]; then
+if [ "$_scoped" = 0 ]; then
     _err="${_err//$'\n'/ }"
     echo "slot_exec: could not create a systemd scope (${_err:-no detail}); starting without one." >&2
     exec "$@"

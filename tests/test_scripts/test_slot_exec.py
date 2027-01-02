@@ -192,7 +192,7 @@ def test_omit_and_custom_prefix_and_slice(shim):
     )
     assert "--unit=genesis-tmux-server-" in calls[1]
     # The tmux server is not a session: it keeps no task cap of its own.
-    assert all("-p TasksMax=infinity" in c and "TasksMax=15%" not in c for c in calls), calls
+    assert all("-p TasksMax=infinity" in c and c.count("TasksMax=") == 1 for c in calls), calls
 
 
 def test_unsafe_label_is_replaced_not_passed(shim):
@@ -267,11 +267,14 @@ def test_swap_cap_override_is_validated(shim, value, expected):
     assert all(f"-p MemorySwapMax={expected} " in c for c in _calls(shim.log)), _calls(shim.log)
 
 
-def test_slot_task_cap_and_no_argv_in_the_description(shim):
+def test_slot_inherits_the_default_task_cap_and_no_argv_in_the_description(shim):
+    """A slot passes no TasksMax: it inherits the user manager's DefaultTasksMax.
+    systemd stores a percent TasksMax in the transient unit as a tenth of itself
+    (`15%` -> `1.5%`), so a daemon-reload cut live sessions to 60 tasks (measured)."""
     r = shim("4", "--", "bash", "-c", "echo secret-prompt-text")
     assert r.returncode == 0, r.stderr
     probe, launch = _calls(shim.log)
-    assert "-p TasksMax=15%" in probe and "-p TasksMax=15%" in launch
+    assert "TasksMax" not in probe and "TasksMax" not in launch.split(" -- ", 1)[0]
     assert "--description=Genesis genesis-slot 4" in launch
     assert "secret-prompt-text" not in launch.split(" -- ", 1)[0], "argv leaked into the unit description"
 
@@ -369,6 +372,9 @@ def test_a_refused_memory_cap_keeps_the_scope_and_says_so(refusing):
     assert r.stdout.strip() == "ran"
     assert "refused the session memory cap (" in r.stderr
     assert "); starting in a scope without it" in r.stderr
+    # The slot's base tier is empty (it sets no TasksMax), and an empty tier that
+    # probed fine still means a scope: never the unscoped fallback.
+    assert "could not create a systemd scope" not in r.stderr, r.stderr
     launch = _calls(refusing.log)[-1]
     assert "--unit=genesis-slot-5-" in launch and "MemoryMax" not in launch
 

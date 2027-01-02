@@ -46,6 +46,14 @@ bootstrap_refuse_if_server_live "$@" || exit 3
 . "$SCRIPT_DIR/lib/deploy_checkout.sh"
 # shellcheck source=lib/deploy_recovery.sh
 . "$SCRIPT_DIR/lib/deploy_recovery.sh"
+# A session scope launched with a percent TasksMax (Genesis did, from #5992 until
+# the fix that sets none) has it stored as a tenth of itself, so a daemon-reload
+# below would cut that session to 60 tasks. Pin such scopes first. update.sh runs
+# this script after it takes the new code, so the update that ships the fix is
+# covered too.
+# shellcheck source=lib/scope_tasks_pin.sh
+. "$SCRIPT_DIR/lib/scope_tasks_pin.sh"
+( scope_tasks_pin ) || true
 
 # BEGIN crash-recovery
 UPDATE_STATE="$HOME/.genesis/update_state.json"

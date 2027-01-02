@@ -554,6 +554,10 @@ fi
 # The pre-update backup's lock-wait bound, shared with backup.sh (#5288).
 # shellcheck source=scripts/lib/dr_lock.sh
 . "$SCRIPT_DIR/lib/dr_lock.sh"
+# Pins a running session scope's percent TasksMax before each reload below
+# (systemd stores a percentage there as a tenth of itself).
+# shellcheck source=scripts/lib/scope_tasks_pin.sh
+. "$SCRIPT_DIR/lib/scope_tasks_pin.sh"
 
 # ── Suppression-outcome channel, CONSUMED (cleared) BEFORE anything in this
 # deploy can repair the keys.
@@ -3226,6 +3230,7 @@ if [[ ${#WERE_RUNNING[@]} -gt 0 ]]; then
     echo "--- Restarting services ---"
 
     # Reload systemd in case templates changed during bootstrap
+    ( scope_tasks_pin ) || true
     systemctl --user daemon-reload 2>/dev/null || true
 
     for svc in "${WERE_RUNNING[@]}"; do
@@ -3568,6 +3573,7 @@ trap - ERR INT TERM
 # restart it when this update changed its code — only then, since a restart
 # re-arms its OOM baseline. Placed AFTER the success disarm: a rolled-back
 # deploy must not leave it running the new code.
+( scope_tasks_pin ) || true
 systemctl --user daemon-reload 2>/dev/null || true
 _restart_tmp_watchgod_if_stale
 # The shared MCP services (scripts/lib/shared_mcp_units.sh; none installed or

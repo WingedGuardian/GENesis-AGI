@@ -855,10 +855,16 @@ def test_scope_argv_carries_a_fixed_description():
         "MemoryHigh=62%",
         "-p",
         "MemoryMax=75%",
-        "-p",
-        "TasksMax=15%",
         "--",
     ]
+
+
+def test_scope_sets_no_task_cap_of_its_own():
+    """The scope inherits DefaultTasksMax: systemd stores a percent TasksMax in the
+    transient unit as a tenth of itself, so a daemon-reload cut live sessions to 60."""
+    import genesis.cc.invoker as inv_mod
+
+    assert not any(p.startswith("TasksMax") for p in inv_mod._SCOPE_PROPERTIES)
 
 
 def test_scope_description_never_carries_the_command():

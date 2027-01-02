@@ -1225,6 +1225,15 @@ _rollback_body() {
     # it does NOT re-render installed systemd units or hooks; those self-heal on
     # the next successful update. daemon-reload picks up any unit-file drift left
     # on disk so the restart below uses a consistent unit.
+    # BEGIN rollback-scope-pin (extracted by tests/test_scripts/test_scope_tasks_pin.py)
+    # Pin running session scopes first (lib/scope_tasks_pin.sh): systemd stores a
+    # percent TasksMax as a tenth of itself, and this reload would apply it. Loaded
+    # from this rollback's own lib, because the update.sh that launched it may
+    # predate the helper; a missing or broken copy changes nothing.
+    if [ -f "${SCRIPT_DIR:-}/lib/scope_tasks_pin.sh" ]; then
+        ( . "$SCRIPT_DIR/lib/scope_tasks_pin.sh" && scope_tasks_pin ) || true
+    fi
+    # END rollback-scope-pin
     systemctl --user daemon-reload 2>/dev/null || true
 
     # Restart only when both old code and its database were restored. External
