@@ -141,7 +141,9 @@ def test_any_other_picker_answer_refuses_before_anything_changes(world, rc):
     assert "GENESIS_DEPLOY_UNGREEN=1" in result.stdout
 
 
-@pytest.mark.parametrize("out", ["", "zzz 1", "abc", "{c2}", "{c2} x", "{c2} 1 extra"])
+@pytest.mark.parametrize(
+    "out", ["", "zzz 1", "abc", "{c2}", "{c2} x", "{c2} 1 extra", "{c2} 1\nunexpected output"]
+)
 def test_a_found_answer_that_is_not_a_commit_and_a_count_refuses(world, out):
     c2 = world["shas"][1]
     result, _, pinned = _pick(world, PICKER_RC=0, PICKER_OUT=out.format(c2=c2))

@@ -113,6 +113,7 @@ _SCRIPT_FILES = (
     "lib/live_checkout.py",
     "lib/venv_matches_pyproject.py",
     "lib/pin_target.py",
+    "wait_main_ci.py",
 )
 
 

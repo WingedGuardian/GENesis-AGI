@@ -3584,6 +3584,18 @@ verified: 204c69c1f 2026-11-22
   can see (the host, a process owned by another user, or I/O byte counters
   miss, such as fsync storms and swap). Unreadable processes are counted, and
   command lines are never logged.
+- **Deploys install the newest CI-green main commit** (#4937): `scripts/wait_main_ci.py
+  --newest-green <head> --remote <name> -C <root>` is the one picker. It names the commit on the head
+  line closest to the head whose own `ci.yml` run (push, schedule or dispatch) passed, asking gh about
+  github.com by name. Exit 0 prints `<commit> <behind>`; 4 means no passing run was found; 5 means CI
+  is not readable here (gh missing, no github.com login, or a remote not on GitHub); anything else
+  means a read failed. `update.sh` picks before its pre-update backup and installs exactly that commit.
+  `deploy_code_only.sh deploy|pull` pick only when there is something to merge, and move there
+  through `scripts/lib/pin_target.py` (#6226). When nothing newer than HEAD has passed, they merge
+  nothing. Exit 4 or 5 takes main's head with a warning (`update.sh` records `ci:*` in its history
+  row); any other answer refuses with nothing changed. `GENESIS_DEPLOY_UNGREEN=1` takes the head for
+  one run and is refused in a supervised update session. An explicit `pull --to` is used as given. A
+  `live` rebuild with candidates still bases on main's head (#6286).
 - **`live` is armed** (#2978): `scripts/lib/deploy_live.sh` is the readiness
   marker. `deploy_candidates add` and `rebuild` refuse until it is in the
   server's base (merge-base of the commit the server booted from and
