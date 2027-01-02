@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -19,7 +20,21 @@ from pathlib import Path
 # Background sessions need skill nudges just as much — without them,
 # dispatched sessions have tools but no knowledge of how to use them.
 
-CATALOG_PATH = Path.home() / ".genesis" / "skill_catalog.json"
+def _configured_genesis_home() -> Path:
+    raw = os.environ.get("GENESIS_HOME", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".genesis"
+
+
+CATALOG_PATH = _configured_genesis_home() / "skill_catalog.json"
+_INITIAL_CATALOG_PATH = CATALOG_PATH
+
+
+def _active_catalog_path() -> Path:
+    if CATALOG_PATH != _INITIAL_CATALOG_PATH:
+        return CATALOG_PATH
+    return _configured_genesis_home() / "skill_catalog.json"
 _CATALOG_MAX_AGE_S = 3600  # Regenerate catalog if older than 1h
 
 # Minimum raw match score — the skill's FULL name or one explicit-keyword hit
@@ -78,7 +93,14 @@ _NAME_TOKEN_STOPLIST = frozenset({
 #: words only) and no alias is left ungated rather than silently muted.
 #: The vendor word and a name word must both fall within the extractor's
 #: first 12 significant words.
-_SKILL_LIBRARY_DIR = Path.home() / ".genesis" / "skill-library"
+_SKILL_LIBRARY_DIR = _configured_genesis_home() / "skill-library"
+_INITIAL_SKILL_LIBRARY_DIR = _SKILL_LIBRARY_DIR
+
+
+def _active_skill_library_dir() -> Path:
+    if _SKILL_LIBRARY_DIR != _INITIAL_SKILL_LIBRARY_DIR:
+        return _SKILL_LIBRARY_DIR
+    return _configured_genesis_home() / "skill-library"
 _VENDOR_ALIASES: dict[str, frozenset[str]] = {
     # Only words nobody types outside this vendor's context. "lambda" and
     # "amazon" are deliberately absent: an open gate skips the stoplist, so an
@@ -125,9 +147,10 @@ def _ensure_catalog_fresh() -> None:
     catalog serves the next prompt.
     """
     try:
-        if CATALOG_PATH.exists():
+        catalog_path = _active_catalog_path()
+        if catalog_path.exists():
             import time
-            age = time.time() - CATALOG_PATH.stat().st_mtime
+            age = time.time() - catalog_path.stat().st_mtime
             if age < _CATALOG_MAX_AGE_S:
                 return
         # Locate the generator and spawn it detached
@@ -147,10 +170,11 @@ def _ensure_catalog_fresh() -> None:
 
 def _load_catalog() -> dict:
     """Load the skill catalog from disk."""
-    if not CATALOG_PATH.exists():
+    catalog_path = _active_catalog_path()
+    if not catalog_path.exists():
         return {"tier1": [], "tier2": []}
     try:
-        return json.loads(CATALOG_PATH.read_text())
+        return json.loads(catalog_path.read_text())
     except Exception:
         return {"tier1": [], "tier2": []}
 
@@ -198,7 +222,7 @@ def _vendor_of(skill: dict) -> str | None:
     if not isinstance(path, str) or not path:
         return None
     try:
-        rel = Path(path).relative_to(_SKILL_LIBRARY_DIR)
+        rel = Path(path).relative_to(_active_skill_library_dir())
     except ValueError:
         return None
     parts = rel.parts

@@ -12,6 +12,7 @@ Tier 2 sources (skill library):
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -54,11 +55,48 @@ else:  # pragma: no cover - pyyaml is a declared dependency
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TIER1_DIR = REPO_ROOT / ".claude" / "skills"
-TIER2_DIRS = [
-    REPO_ROOT / "src" / "genesis" / "skills",
-    Path.home() / ".genesis" / "skill-library",
-]
-CATALOG_PATH = Path.home() / ".genesis" / "skill_catalog.json"
+
+
+def _configured_genesis_home() -> Path:
+    """Resolve the configured Genesis home directory, matching ``genesis.env.genesis_home()``."""
+    try:
+        from genesis.env import genesis_home
+
+        return genesis_home()
+    except ImportError:
+        raw = os.environ.get("GENESIS_HOME", "").strip()
+        if raw:
+            return Path(raw).expanduser()
+        return Path.home() / ".genesis"
+
+
+def _default_tier2_dirs() -> list[Path]:
+    return [
+        REPO_ROOT / "src" / "genesis" / "skills",
+        _configured_genesis_home() / "skill-library",
+    ]
+
+
+def _default_catalog_path() -> Path:
+    return _configured_genesis_home() / "skill_catalog.json"
+
+
+TIER2_DIRS = _default_tier2_dirs()
+CATALOG_PATH = _default_catalog_path()
+_INITIAL_TIER2_DIRS = list(TIER2_DIRS)
+_INITIAL_CATALOG_PATH = CATALOG_PATH
+
+
+def _active_tier2_dirs() -> list[Path]:
+    if TIER2_DIRS != _INITIAL_TIER2_DIRS:
+        return list(TIER2_DIRS)
+    return _default_tier2_dirs()
+
+
+def _active_catalog_path() -> Path:
+    if CATALOG_PATH != _INITIAL_CATALOG_PATH:
+        return CATALOG_PATH
+    return _default_catalog_path()
 
 # Real skill frontmatters are <5 KB. Above this, skip the YAML parse and use the
 # linear legacy regex: a crafted mapping-heavy frontmatter (e.g. 100k `x: y`
@@ -386,7 +424,7 @@ def generate_catalog() -> dict:
     seen_names = {s["name"].lower() for s in tier1}
 
     tier2: list[dict] = []
-    for t2_dir in TIER2_DIRS:
+    for t2_dir in _active_tier2_dirs():
         for skill in _scan_tier(t2_dir, 2, REPO_ROOT):
             # Deduplicate (case-insensitive): skip if name exists in Tier 1
             # or was already added from another Tier 2 directory
@@ -403,21 +441,22 @@ def generate_catalog() -> dict:
 
 def main() -> None:
     catalog = generate_catalog()
+    catalog_path = _active_catalog_path()
 
-    CATALOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    catalog_path.parent.mkdir(parents=True, exist_ok=True)
     # Atomic write: the injection hook reads this file on every prompt and
     # regeneration now runs detached in the background — a reader must never
     # see a half-written catalog.
-    tmp_path = CATALOG_PATH.with_suffix(".json.tmp")
+    tmp_path = catalog_path.with_suffix(".json.tmp")
     tmp_path.write_text(json.dumps(catalog, indent=2), encoding="utf-8")
-    tmp_path.replace(CATALOG_PATH)
+    tmp_path.replace(catalog_path)
 
     total = len(catalog["tier1"]) + len(catalog["tier2"])
     print(
         f"Skill catalog generated: {len(catalog['tier1'])} Tier 1, "
         f"{len(catalog['tier2'])} Tier 2 ({total} total)"
     )
-    print(f"Written to: {CATALOG_PATH}")
+    print(f"Written to: {catalog_path}")
 
 
 if __name__ == "__main__":
