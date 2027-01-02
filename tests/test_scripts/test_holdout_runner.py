@@ -1640,11 +1640,72 @@ def test_at_ref_masks_a_step_script_echo_too(repo, tmp_path, capsys):
     assert "steps.sh" not in line and STEP_MARKER not in line
 
 
-def test_an_escaped_copy_of_a_step_line_is_not_masked_as_documented():
-    """The documented limit: the mask matches a verbatim line only."""
+def test_an_escaped_copy_of_a_step_line_is_masked():
+    """A JSON-escaped copy (``\\"x\\"``) of a step line must not reach ``observed``."""
+    steps = 'import calc; print(calc.f("x"))'
+    arm = hr.Arm(False, 1, 'import calc; print(calc.f(\\"x\\"))\n', False)
+    described = hr.describe_failed_arm(arm, steps)
+    assert described == f"exit=1, stdout={json.dumps(hr.MASKED_STEP_LINE)}"
+    assert "import calc" not in described
+
+
+def test_a_json_encoded_copy_of_a_step_line_is_masked():
+    """``json.dumps`` of a record holding a step line holds its exact escaped form."""
     steps = '"$HOLDOUT_PYTHON" -c "import calc"'
     arm = hr.Arm(False, 1, json.dumps({"f": steps}) + "\n", False)
-    assert hr.MASKED_STEP_LINE not in hr.describe_failed_arm(arm, steps)
+    described = hr.describe_failed_arm(arm, steps)
+    assert described == f"exit=1, stdout={json.dumps(hr.MASKED_STEP_LINE)}"
+    assert "import calc" not in described
+
+
+def test_json_output_without_a_step_line_is_not_masked():
+    """Exact escaped matching, not quote-stripping: ordinary JSON stays visible.
+
+    The dequoted record below is what the reverted strip-quotes-and-backslashes
+    normalisation would have masked; it holds no whole step line verbatim or
+    in exact escaped form, so it is shown as ordinary JSON output is.
+    """
+    steps = '"$HOLDOUT_PYTHON" -c "import calc; print(calc.f())"'
+    for stdout in (
+        json.dumps({"result": "beta-two"}),
+        json.dumps({"cmd": "$HOLDOUT_PYTHON -c import calc; print(calc.f())"}),
+    ):
+        arm = hr.Arm(False, 1, stdout + "\n", False)
+        assert hr.describe_failed_arm(arm, steps) == f"exit=1, stdout={json.dumps(stdout)}"
+
+
+def test_a_step_line_wrapped_across_output_lines_is_masked():
+    """Neither wrapped line holds the whole step line; both are masked."""
+    steps = "import calc; print(calc.f())"
+    arm = hr.Arm(False, 1, "import calc;\nprint(calc.f())\n", False)
+    shown = f"{hr.MASKED_STEP_LINE}\n{hr.MASKED_STEP_LINE}"
+    assert hr.describe_failed_arm(arm, steps) == f"exit=1, stdout={json.dumps(shown)}"
+
+
+def test_an_escaped_step_line_wrapped_across_output_lines_is_masked():
+    steps = 'import calc; print(calc.f("x"))'
+    arm = hr.Arm(False, 1, 'import calc;\nprint(calc.f("x"))\n', False)
+    described = hr.describe_failed_arm(arm, steps)
+    assert "import calc" not in described and "calc.f" not in described
+    assert described.count(hr.MASKED_STEP_LINE) == 2
+
+
+def test_an_escaped_copy_wrapped_at_both_space_and_midword_boundary():
+    """A copy wrapped at both a space and a mid-word boundary must be masked."""
+    steps = 'import calc; print(calc.f("x"))'
+    arm = hr.Arm(False, 1, 'import calc;\nprint(ca\nlc.f(\\"x\\"))\n', False)
+    described = hr.describe_failed_arm(arm, steps)
+    assert "import calc" not in described and "print(ca" not in described and "lc.f" not in described
+    assert described.count(hr.MASKED_STEP_LINE) == 3
+
+
+def test_short_step_line_exit_1_does_not_blank_ordinary_output():
+    """STEP_LINE_MIN = 7 prevents short lines like `exit 1` from blanking ordinary output."""
+    steps = "exit 1\nimport calc; print(calc.f())"
+    arm = hr.Arm(False, 1, "command failed with exit 1 on retry\n", False)
+    described = hr.describe_failed_arm(arm, steps)
+    assert "command failed with exit 1 on retry" in described
+    assert hr.MASKED_STEP_LINE not in described
 
 
 def _locked_worktrees(root) -> int:
@@ -2085,3 +2146,63 @@ def test_a_git_that_ignores_sigterm_is_killed_after_the_grace(tmp_path, monkeypa
     while hr._group_alive(proc.pid):
         assert time.monotonic() < end, "a SIGKILL'd member is still running"
         time.sleep(0.02)
+
+
+def test_mask_steps_masks_mixed_boundary_wrapped_copy():
+    steps = "import calc; print(calc.f())"
+    wrapped = "prefix\nimport calc;\nprint(calc.\nf())\nsuffix"
+    masked = hr._mask_steps(wrapped, steps)
+    assert masked.splitlines() == [
+        "prefix",
+        hr.MASKED_STEP_LINE,
+        hr.MASKED_STEP_LINE,
+        hr.MASKED_STEP_LINE,
+        "suffix",
+    ]
+
+
+def test_mask_steps_preserves_unwrapped_diagnostic_differing_in_whitespace():
+    """An unwrapped diagnostic like count=10 must not be masked by a step line
+    containing count = 10."""
+    steps = "count = 10\nprint(f'count={count}')"
+    out = hr._mask_steps("count=10", steps)
+    assert out == "count=10"
+
+
+def test_mask_steps_handles_many_repeated_echoes_in_linear_time():
+    """Repeated step-line echoes plus one diagnostic must finish quickly without
+    quadratic segment rescans."""
+    import time
+
+    steps = "echo hello world"
+    noisy = "\n".join(["echo hello world"] * 4000 + ["diagnostic=42"])
+    t0 = time.perf_counter()
+    out = hr._mask_steps(noisy, steps)
+    elapsed = time.perf_counter() - t0
+    assert out.endswith("diagnostic=42")
+    assert elapsed < 2.0, f"_mask_steps took {elapsed:.2f}s on 4000 echoes"
+
+
+def test_unescape_output_preserves_unknown_escapes_and_decodes_json_control_chars():
+    """Unknown escapes like \\= keep their backslash; \\b/\\f decode to control chars."""
+    steps = "count=10\nprint(f'count={count}')"
+    assert hr._mask_steps(r"count\=10", steps) == r"count\=10"
+    assert hr._unescape_output(r"count\=10") == r"count\=10"
+    assert hr._unescape_output(r"\bfoo\fbar") == "\x08foo bar"
+    assert hr._unescape_output(r"\u123g") == r"\u123g"
+    assert hr._unescape_output(r"\u003d") == "="
+
+
+def test_mask_steps_long_non_matching_output_stays_fast():
+    """A 257-char step line against ~1 MiB of non-matching 'a's finishes quickly."""
+    import time
+
+    step_single = "a" * 256 + "b"
+    step_multi = "a" * 255 + " b"
+    noisy = "a" * (1024 * 1024) + "\ndiagnostic=42"
+    t0 = time.perf_counter()
+    out = hr._mask_steps(noisy, f"{step_single}\n{step_multi}")
+    elapsed = time.perf_counter() - t0
+    assert out.endswith("\ndiagnostic=42")
+    assert hr.MASKED_STEP_LINE not in out
+    assert elapsed < 5.0, f"_mask_steps took {elapsed:.2f}s on 1 MiB non-matching output"

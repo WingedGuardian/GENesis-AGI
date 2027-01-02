@@ -71,6 +71,7 @@ could not be completed (the reason is printed).
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import datetime as dt
 import fnmatch
@@ -131,7 +132,7 @@ GIT_STOP_GRACE_S = 10
 # Observed output from a failing arm is shown so the failure can be acted on.
 # It is bounded, and the omission is stated, never silent.
 OBSERVED_CHARS = 400
-STEP_LINE_MIN = 6
+STEP_LINE_MIN = 7
 MASKED_STEP_LINE = "[a line of this scenario's steps]"
 
 # Port 9 (discard) on loopback: a Qdrant client gets a refused connection
@@ -513,6 +514,68 @@ def _kill_marked(marker: str) -> None:
             return
 
 
+def _escaped_variants(piece: str) -> set[str]:
+    """Exact escaped spellings of one step line: its JSON/repr inner forms.
+
+    Matching these (and undoing escapes on the output side) masks a copy that
+    really is the step line escaped, without stripping quotes or backslashes
+    from both sides. JSON output that does not contain a whole step line
+    verbatim or in one of these exact escaped forms stays visible.
+    """
+    variants = {
+        piece,
+        json.dumps(piece, ensure_ascii=False)[1:-1],
+        json.dumps(piece)[1:-1],
+        piece.replace("\\", "\\\\").replace('"', '\\"'),
+        piece.replace("\\", "\\\\").replace("'", "\\'"),
+        repr(piece)[1:-1],
+    }
+    collapsed = {" ".join(v.split()) for v in variants}
+    return {v for v in collapsed if len(v) >= STEP_LINE_MIN}
+
+
+_SIMPLE_OUTPUT_ESCAPES = {
+    '"': '"',
+    "'": "'",
+    "\\": "\\",
+    "/": "/",
+    "n": "\n",
+    "t": "\t",
+    "r": "\r",
+    "b": "\b",
+    "f": "\f",
+}
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _unescape_output(s: str) -> str:
+    """Undo JSON and Python repr escapes while preserving unknown backslashes.
+
+    Only escapes that JSON or repr produce (``\\"``, ``\\'``, ``\\\\``, ``\\/``,
+    ``\\n``, ``\\t``, ``\\r``, ``\\b``, ``\\f``, and ``\\uXXXX`` with four hex
+    digits) are decoded. Any other backslash sequence (such as ``\\=``) keeps
+    its backslash so non-matching diagnostics stay visible.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt == "u" and i + 6 <= n and all(ch in _HEX_DIGITS for ch in s[i + 2 : i + 6]):
+                out.append(chr(int(s[i + 2 : i + 6], 16)))
+                i += 6
+                continue
+            decoded = _SIMPLE_OUTPUT_ESCAPES.get(nxt)
+            if decoded is not None:
+                out.append(decoded)
+                i += 2
+                continue
+        out.append(s[i])
+        i += 1
+    return " ".join("".join(out).split())
+
+
 def _mask_steps(text: str, steps: str | None) -> str:
     """Replace each output line that echoes a line of the scenario's own steps.
 
@@ -520,22 +583,150 @@ def _mask_steps(text: str, steps: str | None) -> str:
     under test can read it and print it; this line is then shown to validators
     where the fence does not scan. An output line is masked when it holds a
     whole step line of ``STEP_LINE_MIN`` characters or more, whitespace
-    collapsed. A fragment of a step line is not masked: steps print their own
-    labels and values, and masking those would hide the result. It catches a
-    verbatim whole-line echo of the script only; an escaped (JSON, repr),
-    encoded, wrapped or partial copy passes, and the script stays readable
-    (beside ``$TMPDIR``, and through the step's own command line).
+    collapsed, whether the copy is verbatim, an exact escaped (JSON/repr)
+    copy, or wrapped across output lines (every line carrying the wrapped
+    copy is masked). Encoded copies, partial fragments (steps print their
+    own labels and values, so those stay visible), and the read of the
+    script itself are not closed by this mask.
     """
     pieces = [" ".join(ln.split()) for ln in (steps or "").splitlines()]
     pieces = [p for p in pieces if len(p) >= STEP_LINE_MIN]
     if not pieces:
         return text
-    lines = []
-    for line in text.split("\n"):
-        flat = " ".join(line.split())
-        echoed = len(flat) >= STEP_LINE_MIN and any(p in flat for p in pieces)
-        lines.append(MASKED_STEP_LINE if echoed else line)
-    return "\n".join(lines)
+    variants: set[str] = set()
+    for piece in pieces:
+        variants |= _escaped_variants(piece)
+    lines = text.split("\n")
+    flats = [" ".join(ln.split()) for ln in lines]
+    unescaped = [_unescape_output(flat) for flat in flats]
+    masked: list[bool] = []
+    for idx, flat in enumerate(flats):
+        if len(flat) < STEP_LINE_MIN and len(unescaped[idx]) < STEP_LINE_MIN:
+            masked.append(False)
+            continue
+        masked.append(any(v in flat for v in variants) or any(p in unescaped[idx] for p in pieces))
+    unmasked_count = masked.count(False)
+    if unmasked_count == 0:
+        return "\n".join(MASKED_STEP_LINE for _ in lines)
+
+    def _mark_span(seg_starts: list[int], seg_ends: list[int], start: int, end: int) -> None:
+        nonlocal unmasked_count
+        # First segment whose end > start; iterate while seg_start < end.
+        i = bisect.bisect_right(seg_ends, start)
+        n_segs = len(seg_starts)
+        while i < n_segs and seg_starts[i] < end:
+            if not masked[i]:
+                masked[i] = True
+                unmasked_count -= 1
+            i += 1
+
+    # A copy wrapped across lines holds no whole step line on any one line:
+    # search the lines rejoined (with a space, with nothing between them for a
+    # break inside a word, and with newlines allowing wraps ONLY at line breaks
+    # while preserving intra-line whitespace). Map match spans via bisect so
+    # repeated echoes stay O(N log N) instead of rescanning every line per hit.
+    for hay_flats, needles in ((flats, variants), (unescaped, pieces)):
+        if unmasked_count == 0:
+            break
+        # Precompute line spans over "\n"-joined lines once for mixed-boundary wrap regex.
+        nl_starts: list[int] = []
+        nl_ends: list[int] = []
+        pos = 0
+        for flat in hay_flats:
+            nl_starts.append(pos)
+            nl_ends.append(pos + len(flat))
+            pos += len(flat) + 1
+        for sep in (" ", ""):
+            if unmasked_count == 0:
+                break
+            seg_starts: list[int] = []
+            seg_ends: list[int] = []
+            pos = 0
+            for flat in hay_flats:
+                seg_starts.append(pos)
+                seg_ends.append(pos + len(flat))
+                pos += len(flat) + len(sep)
+            haystack = sep.join(hay_flats)
+            for needle in needles:
+                if unmasked_count == 0:
+                    break
+                start = haystack.find(needle)
+                while start != -1:
+                    end = start + len(needle)
+                    _mark_span(seg_starts, seg_ends, start, end)
+                    if unmasked_count == 0:
+                        break
+                    start = haystack.find(needle, end)
+        # Mixed-boundary wraps break at spaces on one line and mid-token on
+        # another (e.g. "import calc;" / "print(calc." / "f())"). Single-word
+        # needles are already covered by sep="" above; multi-word needles are
+        # checked only inside merged windows around actual line breaks using
+        # linear substring search on whitespace-stripped text followed by exact
+        # gap verification (requiring [ \n] between words and "" or "\n" inside
+        # a word), preserving distinct unwrapped tokens like "count=10" vs
+        # "count = 10" without quadratic regex backtracking.
+        if unmasked_count > 0 and len(hay_flats) > 1:
+            multi_needles = [(n, n.split()) for n in needles]
+            multi_needles = [(n, ws) for n, ws in multi_needles if len(ws) >= 2]
+            if multi_needles:
+                nl_haystack = "\n".join(hay_flats)
+                hay_len = len(nl_haystack)
+                max_half_win = max(len(n) for n, _ in multi_needles) * 2
+                # Merge windows crossing actual newlines (located at nl_ends[:-1]).
+                windows: list[tuple[int, int]] = []
+                for nl_pos in nl_ends[:-1]:
+                    w_start = max(0, nl_pos - max_half_win)
+                    w_end = min(hay_len, nl_pos + max_half_win + 1)
+                    if windows and w_start <= windows[-1][1]:
+                        windows[-1] = (windows[-1][0], max(windows[-1][1], w_end))
+                    else:
+                        windows.append((w_start, w_end))
+                for w_start, w_end in windows:
+                    if unmasked_count == 0:
+                        break
+                    chunk = nl_haystack[w_start:w_end]
+                    compact_chars: list[str] = []
+                    compact_to_nl: list[int] = []
+                    for offset, ch in enumerate(chunk):
+                        if ch != " " and ch != "\n":
+                            compact_chars.append(ch)
+                            compact_to_nl.append(w_start + offset)
+                    hay_compact = "".join(compact_chars)
+                    for _needle, words in multi_needles:
+                        if unmasked_count == 0:
+                            break
+                        compact_needle = "".join(words)
+                        word_lens = [len(w) for w in words]
+                        cn_len = len(compact_needle)
+                        c_pos = hay_compact.find(compact_needle)
+                        while c_pos != -1:
+                            ok = True
+                            idx = c_pos
+                            for wi, wlen in enumerate(word_lens):
+                                # Between words: single ' ' or '\n'.
+                                if wi > 0 and compact_to_nl[idx] - compact_to_nl[idx - 1] != 2:
+                                    ok = False
+                                    break
+                                for step in range(wlen - 1):
+                                    p0 = compact_to_nl[idx + step]
+                                    p1 = compact_to_nl[idx + step + 1]
+                                    gap = p1 - p0 - 1
+                                    if gap != 0 and not (gap == 1 and nl_haystack[p0 + 1] == "\n"):
+                                        ok = False
+                                        break
+                                if not ok:
+                                    break
+                                idx += wlen
+                            if ok:
+                                span_start = compact_to_nl[c_pos]
+                                span_end = compact_to_nl[c_pos + cn_len - 1] + 1
+                                _mark_span(nl_starts, nl_ends, span_start, span_end)
+                                if unmasked_count == 0:
+                                    break
+                                c_pos = hay_compact.find(compact_needle, c_pos + cn_len)
+                            else:
+                                c_pos = hay_compact.find(compact_needle, c_pos + 1)
+    return "\n".join(MASKED_STEP_LINE if m else ln for ln, m in zip(lines, masked, strict=True))
 
 
 def describe_failed_arm(arm: Arm, steps: str | None = None) -> str:
