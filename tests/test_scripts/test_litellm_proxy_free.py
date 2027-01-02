@@ -18,6 +18,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from tests.conftest import private_module
 
 REPO = Path(__file__).resolve().parents[2]
@@ -185,6 +187,142 @@ def test_an_unregistered_inline_ignore_on_pip_audit_line_is_a_violation() -> Non
         "CVE-2099-0011" in problem and "CI_EXEMPTIONS" in problem
         for problem in problems_eq
     ), problems_eq
+
+
+def _pip_audit_with(argument: str) -> str:
+    base_ci = CI.read_text(encoding="utf-8")
+    assert "pip-audit \\" in base_ci
+    return base_ci.replace("pip-audit \\", f"pip-audit {argument} \\", 1)
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "--ignore-vuln 'CVE-2099-0001'",
+        '--ignore-vuln "CVE-2099-0001"',
+        "--ignore-vuln='CVE-2099-0001'",
+        '--ignore-vuln="CVE-2099-0001"',
+        "'--ignore-vuln=CVE-2099-0001'",
+        "--ignore-vuln \\\n            CVE-2099-0001",
+        '--ignore-""vuln CVE-2099-0001',
+        "--ignore\\-vuln CVE-2099-0001",
+        "--desc=a#b --ignore-vuln CVE-2099-0001",
+    ],
+)
+def test_quoting_does_not_hide_an_unregistered_ignore(argument: str) -> None:
+    """The shell passes the same ID however it is written, so each form fails."""
+    problems = _script_module().check_exemptions(_pip_audit_with(argument))
+    assert len(problems) == 1, problems
+    assert "CVE-2099-0001" in problems[0] and "CI_EXEMPTIONS" in problems[0]
+
+
+def test_a_quoted_registered_ignore_still_passes() -> None:
+    ci_text = CI.read_text(encoding="utf-8").replace(
+        "--ignore-vuln CVE-2025-69872 ", "--ignore-vuln 'CVE-2025-69872' "
+    )
+    assert "'CVE-2025-69872'" in ci_text
+    assert _script_module().check_exemptions(ci_text) == []
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        '--ignore-vuln "$ADVISORY"',
+        "--ignore-vuln=",
+        "--ignore-vuln 'CVE-2099",
+        "--ignore-vuln=PYSEC-2026-2476$",
+        "--ignore-$'vuln' CVE-2099-0001",
+        '--ignore-$"vuln" CVE-2099-0001',
+        "--ignore-$'vuln'=CVE-2099-0001",
+    ],
+)
+def test_an_ignore_that_cannot_be_read_is_a_violation(argument: str) -> None:
+    problems = _script_module().check_exemptions(_pip_audit_with(argument))
+    assert problems and all("cannot read" in problem for problem in problems), problems
+
+
+@pytest.mark.parametrize("flag", ['--ignore-""vuln', "--ignore-$'vuln'"])
+def test_a_quoted_flag_on_a_line_that_cannot_be_split_is_a_violation(flag: str) -> None:
+    """The backticks hold an open quote for shlex, and no other flag is on the line."""
+    ci_text = CI.read_text(encoding="utf-8")
+    assert AUDIT_NAME in ci_text
+    step = f'- run: pip-audit {flag} CVE-2099-0001 `"`\n'
+    problems = _script_module().check_exemptions(
+        ci_text.replace(AUDIT_NAME, f"{step}      {AUDIT_NAME}")
+    )
+    assert len(problems) == 1 and "cannot read" in problems[0], problems
+
+
+@pytest.mark.parametrize(
+    "ending", ["; true", " # don't change these IDs", " # note \\", " && echo done", " > audit.txt"]
+)
+def test_what_follows_the_last_id_is_not_part_of_it(ending: str) -> None:
+    """Shell operators and comments end the ID, as they do for pip-audit."""
+    ci_text = CI.read_text(encoding="utf-8")
+    last = "--ignore-vuln PYSEC-2026-2476"
+    assert f"{last}\n" in ci_text
+    changed = ci_text.replace(f"{last}\n", f"{last}{ending}\n")
+    assert _script_module().check_exemptions(changed) == []
+
+
+@pytest.mark.parametrize("flag", ["--ignore-vuln", '--ignore-""vuln'])
+def test_a_quoted_hash_in_a_substitution_does_not_hide_an_ignore(flag: str) -> None:
+    """The ``#`` is not a comment to the shell, so the ID after it is live."""
+    base_ci = CI.read_text(encoding="utf-8")
+    assert "pip-audit \\" in base_ci
+    prefix = 'echo "$(printf " # audit started")"; '
+    changed = base_ci.replace(
+        "pip-audit \\", f"{prefix}pip-audit {flag} CVE-2099-0001 \\", 1
+    )
+    problems = _script_module().check_exemptions(changed)
+    assert len(problems) == 1 and "cannot read" in problems[0], problems
+
+
+AUDIT_NAME = "- name: Audit dependencies for known CVEs\n"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Explain --ignore-vuln 'CVE-2099-0001'",
+        "Audit # explains --ignore-vuln",
+        "&unused Explain --ignore-vuln CVE-2099-0001",
+        "!!str Explain --ignore-vuln CVE-2099-0001",
+        ">-\n          Audit dependencies\n\n          (--ignore-vuln)",
+        "|\n          Audit dependencies\n          (--ignore-vuln)",
+        "Audit dependencies\n          (--ignore-vuln)",
+        '"Audit dependencies\n          (--ignore-vuln)"',
+    ],
+)
+def test_a_step_name_that_mentions_the_flag_is_not_an_exemption(name: str) -> None:
+    ci_text = CI.read_text(encoding="utf-8")
+    assert AUDIT_NAME in ci_text
+    changed = ci_text.replace(AUDIT_NAME, f"- name: {name}\n")
+    assert _script_module().check_exemptions(changed) == []
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "- name: >-\n          Audit\n        run: pip-audit --ignore-vuln CVE-2099-0001\n",
+        "- run: |\n          name: x ||\n            pip-audit --ignore-vuln CVE-2099-0001\n",
+        "- name: &audit pip-audit --ignore-vuln CVE-2099-0001\n        run: *audit\n",
+        "- name: !!str &audit pip-audit --ignore-vuln CVE-2099-0001\n        run: *audit\n",
+        "- run: &audit pip-audit --ignore-vuln CVE-2099-0001\n        name: *audit\n",
+    ],
+)
+def test_a_name_does_not_hide_a_command(step: str) -> None:
+    """Only the name itself is skipped, and not when a ``run:`` can reuse it."""
+    ci_text = CI.read_text(encoding="utf-8")
+    assert AUDIT_NAME in ci_text
+    changed = ci_text.replace(AUDIT_NAME, f"{step}      {AUDIT_NAME}")
+    problems = _script_module().check_exemptions(changed)
+    assert len(problems) == 1 and "CVE-2099-0001" in problems[0], problems
+
+
+def test_a_workflow_that_is_not_yaml_is_refused(tmp_path: Path) -> None:
+    result = run(make_root(tmp_path, ci_text="jobs: ["))
+    assert result.returncode == 2, result.stdout + result.stderr
 
 
 def test_a_registered_ignore_missing_from_ci_is_a_violation(tmp_path: Path) -> None:

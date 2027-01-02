@@ -47,8 +47,11 @@ from __future__ import annotations
 import argparse
 import ast
 import re
+import shlex
 import sys
 from pathlib import Path
+
+import yaml
 
 TAG = "LITELLM-PROXY-FREE"
 
@@ -192,34 +195,162 @@ def check_sources(root: Path) -> list[str]:
     return problems
 
 
-# Collect every `--ignore-vuln <ID>` and `--ignore-vuln=<ID>` on non-comment
-# lines (including inline on the `pip-audit` command line), while keeping
-# `#`-prefixed comments and prose out of the set.
-_IGNORE_VULN = re.compile(
-    r"--ignore-vuln(?:=|\s+)([A-Za-z0-9][A-Za-z0-9._-]*)"
-)
+_IGNORE_FLAG = "--ignore-vuln"
+_ADVISORY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+#: The anchor at the start of a YAML value, after its tag if it has one.
+_ANCHOR = re.compile(r"(?:!\S*\s+)?&([\w-]+)")
+_TRAILING_COMMENT = re.compile(r"[ \t]+#.*")
+#: Escapes and quoted text (kept), or a comment: ``#`` where a word would start.
+#: ``shlex`` is not left to do this, because it also cuts a word at an inner ``#``.
+_QUOTED_OR_COMMENT = re.compile(r"""\\.#?|'[^']*'|"(?:\\.|[^"\\])*"|(?<![^\s;&|()<>])#.*""")
+
+
+def _values(node: yaml.Node | None, *keys: str) -> list[yaml.Node]:
+    """The values under ``keys`` in a YAML mapping, or all of them without ``keys``."""
+    if not isinstance(node, yaml.MappingNode):
+        return []
+    return [value for key, value in node.value if not keys or key.value in keys]
+
+
+def _without_labels(ci_text: str) -> str:
+    """The workflow without the names of itself, its jobs and its steps.
+
+    They are labels the runner never executes. YAML decides where each one ends, so
+    a name written over several lines is removed whole. A name whose anchor is reused
+    stays, because a ``run:`` can be what reuses it.
+    """
+    try:
+        root = yaml.compose(ci_text, Loader=yaml.SafeLoader)
+        events = list(yaml.parse(ci_text, Loader=yaml.SafeLoader))
+    except yaml.YAMLError as exc:
+        raise Refusal(f"cannot parse ci.yml: {exc}") from exc
+    reused = {event.anchor for event in events if isinstance(event, yaml.AliasEvent)}
+    labels = _values(root, "name", "run-name")
+    for jobs in _values(root, "jobs"):
+        for job in _values(jobs):
+            labels += _values(job, "name")
+            for steps in _values(job, "steps"):
+                if isinstance(steps, yaml.SequenceNode):
+                    for step in steps.value:
+                        labels += _values(step, "name")
+    spans = {(label.start_mark.index, label.end_mark.index) for label in labels}
+    for start, end in sorted(spans, reverse=True):
+        anchor = _ANCHOR.match(ci_text, start)
+        if anchor and anchor[1] in reused:
+            continue
+        comment = _TRAILING_COMMENT.match(ci_text, end)
+        ci_text = f"{ci_text[:start]}\n{ci_text[comment.end() if comment else end :]}"
+    return ci_text
+
+
+def _split_comment(line: str) -> tuple[str, str]:
+    for match in _QUOTED_OR_COMMENT.finditer(line):
+        if match[0].startswith("#"):
+            return line[: match.start()], match[0]
+    return line, ""
+
+
+def _shell_lines(ci_text: str) -> tuple[list[str], list[str]]:
+    """Lines without comments or labels, joined where a trailing ``\\`` continues them.
+
+    Also the comments cut from the end of a line. Quotes nested in ``$(...)`` are not
+    parsed, so such a "comment" can be live code.
+    """
+    lines: list[str] = []
+    comments: list[str] = []
+    pending = ""
+    for line in _without_labels(ci_text).splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        line, comment = _split_comment(line)
+        if comment:
+            comments.append(comment)
+        if line.endswith("\\"):
+            pending += line[:-1]
+            continue
+        lines.append(pending + line)
+        pending = ""
+    if pending:
+        lines.append(pending)
+    return lines, comments
+
+
+def _shell_words(line: str) -> list[str]:
+    """Split as the shell does, with operators such as ``;`` as words of their own."""
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    return list(lexer)
+
+
+def _names_flag(text: str) -> bool:
+    """Whether ``text`` spells the flag once quotes, ``\\`` and ``$`` are dropped."""
+    return _IGNORE_FLAG in re.sub(r"[\"'\\$]", "", text)
+
+
+def _ignored_advisories(ci_text: str) -> tuple[set[str], list[str]]:
+    """The IDs passed as ``--ignore-vuln``, and a problem for each use not readable.
+
+    Words are split the way the shell splits them, so quoting an ID does not hide
+    it. A use whose ID is still not literal (a variable, a command quoted as one
+    YAML string) is a problem rather than a silent pass.
+    """
+    found: set[str] = set()
+    problems: list[str] = []
+    lines, comments = _shell_lines(ci_text)
+    for comment in comments:
+        if _names_flag(comment):
+            problems.append(
+                f"cannot read {_IGNORE_FLAG} after a # in ci.yml: {comment!r}; put a "
+                "comment that names the flag on its own line"
+            )
+    for line in lines:
+        try:
+            words = _shell_words(line)
+        except ValueError as exc:
+            # Most of the file is not shell, so only a line that names the flag matters.
+            if _names_flag(line):
+                problems.append(f"cannot read the {_IGNORE_FLAG} line {line.strip()!r}: {exc}")
+            continue
+        for index, word in enumerate(words):
+            if _IGNORE_FLAG not in word:
+                if _names_flag(word):
+                    problems.append(
+                        f"cannot read {_IGNORE_FLAG} in ci.yml from {word!r}; write "
+                        "the flag without quotes or $"
+                    )
+                continue
+            if word == _IGNORE_FLAG:
+                value = words[index + 1] if index + 1 < len(words) else ""
+            else:
+                value = word.removeprefix(f"{_IGNORE_FLAG}=")
+            if _ADVISORY_ID.fullmatch(value):
+                found.add(value)
+            else:
+                problems.append(
+                    f"cannot read the advisory ID of {_IGNORE_FLAG} in ci.yml from "
+                    f"{value!r}; write it as a literal ID"
+                )
+    return found, problems
 
 
 def check_exemptions(ci_text: str) -> list[str]:
     """ci.yml's ignore list and the registry here must name the same IDs."""
-    found: set[str] = set()
-    for line in ci_text.splitlines():
-        if line.lstrip().startswith("#"):
-            continue
-        found.update(_IGNORE_VULN.findall(line))
-    problems: list[str] = []
+    found, problems = _ignored_advisories(ci_text)
+    # An unreadable use may hold a registered ID, so nothing can be called missing.
+    all_read = not problems
     for advisory in sorted(found - CI_EXEMPTIONS.keys()):
         problems.append(
             f"ci.yml exempts {advisory} with --ignore-vuln but CI_EXEMPTIONS here "
             "does not register it; add it with its unreachability argument (and to "
             "LITELLM_PROXY_EXEMPTIONS if that argument is the proxy-free invariant)"
         )
-    for advisory in sorted(CI_EXEMPTIONS.keys() - found):
+    for advisory in sorted(CI_EXEMPTIONS.keys() - found if all_read else ()):
         problems.append(
             f"CI_EXEMPTIONS here registers {advisory} but ci.yml no longer exempts "
             "it; remove the stale registration (or restore the exemption)"
         )
-    for advisory in sorted(LITELLM_PROXY_EXEMPTIONS - found):
+    for advisory in sorted(LITELLM_PROXY_EXEMPTIONS - found if all_read else ()):
         problems.append(
             f"{advisory} rests on the litellm proxy-free invariant but is not "
             "exempted in ci.yml; the registry and the workflow have drifted"
