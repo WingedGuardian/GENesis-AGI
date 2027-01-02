@@ -60,6 +60,7 @@ def load(rt: GenesisRuntime) -> None:
         path = secrets_path()
         if path.is_file():
             load_dotenv(str(path), override=True)
+            rt._secrets_loaded = True
             logger.info("Secrets loaded from %s", path)
         else:
             logger.critical("No secrets.env found at %s", path)

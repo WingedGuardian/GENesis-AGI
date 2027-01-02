@@ -23,6 +23,7 @@ def _rt():
     rt._db = MagicMock()
     rt._event_bus = MagicMock()
     rt._reflex_ingestor = None
+    rt._reflex_disabled = None
     return rt
 
 
@@ -37,6 +38,10 @@ class TestGating:
             await reflex_init.init(rt)
         rt._event_bus.subscribe.assert_not_called()
         assert rt._reflex_ingestor is None
+        # Deliberate-off marker: the bootstrap runner records "disabled"
+        # (rank-equal to "ok" in the deploy manifest comparison), so a
+        # shipped-default-off reflex is not a false upgrade regression.
+        assert rt._reflex_disabled is True
         assert tasks_mod._default_event_bus is None  # nerve NOT wired
 
     @pytest.mark.asyncio
@@ -49,6 +54,8 @@ class TestGating:
         ):
             await reflex_init.init(rt)
         rt._event_bus.subscribe.assert_not_called()
+        # Missing prerequisite is degradation, not a deliberate disable.
+        assert rt._reflex_disabled is None
         assert tasks_mod._default_event_bus is None
 
     @pytest.mark.asyncio
@@ -72,6 +79,7 @@ class TestGating:
         assert rt._event_bus.subscribe.call_args.kwargs["min_severity"].name == "ERROR"
         # ingestor stashed on the runtime, worker started
         assert rt._reflex_ingestor is not None
+        assert rt._reflex_disabled is None
         assert rt._reflex_ingestor._worker_task is not None
         # THE nerve wiring: default bus installed for all tracked_task sites
         assert tasks_mod._default_event_bus is rt._event_bus

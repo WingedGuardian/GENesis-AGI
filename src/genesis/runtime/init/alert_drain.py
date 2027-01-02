@@ -30,6 +30,7 @@ def wire(rt) -> None:
     if loop is None:
         return
     loop.set_alert_queue_drainer(_make_drainer(rt))
+    rt._alert_drain_wired = True
     logger.debug("alert-queue drainer wired to awareness tick")
 
 

@@ -39,6 +39,10 @@ async def init(rt: GenesisRuntime) -> None:
 
     cfg = load_reflex_config()
     if not cfg.ingest_enabled:
+        # Deliberate off (the shipped default): set the disable marker so
+        # _run_init_step_async records "disabled", not "degraded" — an
+        # unchanged config must not read as a regression on upgrade.
+        rt._reflex_disabled = True
         logger.info("Reflex ingestion disabled (ingest_enabled=false) — nerve stays dark")
         return
 

@@ -102,6 +102,9 @@ async def init(rt: GenesisRuntime) -> None:
 
         config = load_ego_config()
         if not config.enabled:
+            # Deliberate off: disable marker -> manifest records "disabled",
+            # not "degraded" (see _INIT_DISABLED_CHECKS in runtime/_core.py).
+            rt._ego_disabled = True
             logger.info("Ego disabled by config — skipping")
             return
 
@@ -538,6 +541,11 @@ async def init(rt: GenesisRuntime) -> None:
                 min_severity=Severity.ERROR,
             )
             logger.info("Ego event signal subscriber registered (ERROR+ threshold)")
+
+        # Completion marker for _INIT_CHECKS: only reached when both egos
+        # and all wiring above succeeded, so a failure swallowed by the
+        # excepts below records "degraded" rather than "ok" (issue #1782).
+        rt._ego_ready = True
 
     except ImportError:
         logger.warning("genesis.ego not available")

@@ -84,6 +84,15 @@ try:
         except Exception:
             pass
 
+    raw_reasons = doc.get("reasons") if isinstance(doc, dict) else None
+    reasons = raw_reasons if isinstance(raw_reasons, dict) else {}
+
+    def fmt(subsys):
+        reason = reasons.get(subsys)
+        if isinstance(reason, str) and reason.strip():
+            return f"{subsys} ({reason.strip()})"
+        return subsys
+
     bad = []
     if not baseline_known:
         # First deploy on this install, or the pre-restart manifest was not the old
@@ -92,7 +101,7 @@ try:
         bad.append("check:no-baseline")
     for name, status in sorted(after.items()):
         if rank(status) == 0:
-            bad.append(name)  # hard failure, baseline or not
+            bad.append(fmt(name))  # hard failure, baseline or not
         elif not baseline_known:
             continue
         elif name not in before:
@@ -100,9 +109,9 @@ try:
             # a newly added init step whose module swallows its own exception and
             # so records "degraded" rather than "failed:".
             if rank(status) < 2:
-                bad.append(name)
+                bad.append(fmt(name))
         elif rank(status) < rank(before[name]):
-            bad.append(name)  # regressed across the restart
+            bad.append(fmt(name))  # regressed across the restart
     if baseline_known:
         # Present before, absent after. A manifest key is written on BOTH branches of
         # _run_init_step, so an absent key means the step never ran at all — a
