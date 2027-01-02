@@ -31,6 +31,11 @@ by branch name.
 
 ## Session workflows
 
+Build, rebuilder and multi-purpose sessions doing build work finish the item
+with an open PR and its author handoff. Continue the next item. Use the
+Genesis development skill’s "When a session is finished" rule for dependencies.
+Try safe local options first. Only pursue a necessary merge on owner direction.
+
 Read [spec-session](.claude/skills/spec-session/SKILL.md) to shape a change,
 [build-session](.claude/skills/build-session/SKILL.md) to implement and open
 its PR, or [closing-session](.claude/skills/closing-session/SKILL.md) to

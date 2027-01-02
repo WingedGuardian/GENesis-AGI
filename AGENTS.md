@@ -4,6 +4,21 @@ Cross-tool agent entry point (Codex, Cursor, OpenCode, …). The canonical
 project instructions live in **CLAUDE.md** — read it first; everything below
 is supplementary.
 
+## When build work ends
+
+Build, rebuilder and multi-purpose sessions finish each build item at PR
+opening and the required author handoff. Continue the next planned item.
+Leave CI watching, follow-up review requests, fixes and merging to closing.
+Board builders make their required opening review request and never merge.
+A status question, "ok" or "continue" does not change the assignment.
+
+For a source dependency, build on its branch and target `main`. For running
+code, prefer isolation, then a permitted local candidate as described below.
+Only pursue a dependency toward merge if a remaining task requires it merged,
+you have explained why safe local options cannot work, and the owner directs
+you to pursue that PR. Merge authorization stays separate. See
+[When a session is finished](.claude/skills/genesis-development/SKILL.md).
+
 ## Codex and Genesis
 
 Codex connects to Genesis through the project `.codex/config.toml`. An

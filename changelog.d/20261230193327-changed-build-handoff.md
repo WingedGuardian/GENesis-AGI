@@ -1,0 +1,1 @@
+- Build, rebuilder and multi-purpose sessions finish each build item when the PR is open and the author handoff is complete. They use dependency branches and safe local execution first. If a remaining task requires a merge, they explain the blocker and get owner direction before pursuing that PR. Merge approval stays separate.

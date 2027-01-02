@@ -189,6 +189,12 @@ handoff file whose `For:` line names the type, or a spec whose status is
 `approved`. A dispatched session takes its type from its dispatcher's prompt; a
 subagent and a channel conversation have none.
 
+Build, rebuilder and multi-purpose sessions doing build work finish the item
+with an open PR and its author handoff. Continue the next item. Before doing
+any closing work on a dependency, follow the local-first rule in
+`genesis-development`, "When a session is finished". A review or merge
+procedure below does not assign that work.
+
 ## Vision
 
 - **Philosophical foundation**: `docs/architecture/genesis-v3-vision.md` —

@@ -96,31 +96,28 @@ then on; work already done stays done. A session whose mission still says
   skip-list entry. An owner who keeps one
   session for both spec and build updates its recorded type when the build starts.
 
-**When a session is finished** (owner ruling, 2026-12-21):
+**When a session is finished** (owner ruling, 2026-12-30):
 
 | Type | Finished when | Drives a merge |
 |---|---|---|
 | spec | its spec is approved and handed off | no |
-| build, rebuilder | every PR it owes is open | never |
+| build, rebuilder | all PRs open and author handoffs complete | only the dependency exception below |
 | closing, reviewer | every PR it took on is merged, sent back, closed under an authorized replacement, or handed off with its `ready` follow-up | yes, under `closing-session`'s authorization rule |
 | validating | every merged PR it took on has a recorded open verdict, a closing verdict saved for independent review, or a tracked reason it has none | no |
-| multi-purpose | every ledger row is done or disposed of; an open PR completes a build row | only when the owner asks |
+| multi-purpose | all items done or disposed of | for build work, only the dependency exception below |
 
-- An acknowledgment ("ok", "continue", "do it", "keep going") continues the
-  current type; it never extends a session past the point where its type is
-  finished. Asked "are we done?", a build or rebuilder session that has opened
-  every PR it owes answers yes, and lists those PRs separately as waiting on
-  review. Unmerged PRs count against it only when its own remaining work cannot
-  be built without them.
-- When a build or rebuilder session's next item depends on one of its own open
-  PRs, it bases the next branch on that PR's branch and opens the next PR
-  against main, naming that PR in the body. It never sets the base to that
-  PR's branch: no CI runs for that base, and on the public repo the branch's
-  next push is refused (#2035). When the next item needs the earlier code
-  running, it adds the earlier branch to this install's local integration
-  branch with `scripts/deploy_candidates add`, then `rebuild`, then a restart,
-  and opens both PRs with the order they must merge in. The script's header
-  has the rules: a stack goes on as its top branch.
+- A status question or acknowledgment ("ok", "continue", "do it") keeps the
+  assignment. Build, rebuilder and multi-purpose sessions finish each build
+  item at PR opening and author handoff, then continue the next planned item.
+  Report completed builds separately from PRs awaiting review.
+  Closing owns CI watching, follow-up review requests, fixes and merging.
+  Board builders still make one opening review request and never merge.
+  Their dispatch restrictions apply even to dependencies.
+- For source, build on the dependency branch and open the next PR against
+  main, naming the dependency and merge order. Targeting another PR skips CI
+  and can block pushes. For running code, try isolated execution first. If
+  the next task needs this install, use the top branch of your own stack
+  with `scripts/deploy_candidates add`, then `rebuild`, then a restart.
   - This route is for building the next item, not for verifying the earlier one
     (build-session's "Verify BEFORE the PR" still governs that), and a branch on
     that skill's never-run list never goes on it.
@@ -143,10 +140,11 @@ then on; work already done stays done. A session whose mission still says
     "Working the queue", step 8 (owner, 2026-12-22, decisions 0132b3e2 and
     4eb27e5d). Any session may drop a gate candidate that crashes the gate
     or blocks falsely (step 8).
-- A multi-purpose session has the same routes and one more: it may drive the
-  earlier PR through the merge gate instead. It asks the owner once which,
-  unless the owner has already said. Choosing that route is not merge
-  authorization: the merge itself still needs what `closing-session` requires.
+- **Dependency exception.** If remaining work requires a merged PR, name the
+  blocked task and PR and explain why neither stacking nor safe local execution
+  works. Get owner direction before proceeding. Pursue only that PR under
+  `closing-session`. Its gates and separate merge authorization still apply.
+  Resume building as soon as unblocked.
 
 **A subagent** follows its prompt and loads a type skill only when the prompt
 says so. **A dispatched session** (no owner attending: Genesis launched it with
