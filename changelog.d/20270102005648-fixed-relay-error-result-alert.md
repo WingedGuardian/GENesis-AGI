@@ -1,0 +1,1 @@
+- A request relayed by an owner-granted peer agent that failed with Claude Code's own error (for example a rate limit at startup) no longer tells the owner the session "may have acted" when its full tool record was read. It reports the tools it actually used, or nothing if it only read. A run cut off by a timeout, a crash or lost output still warns.

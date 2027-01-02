@@ -4545,6 +4545,9 @@ class CCInvoker:
                         over_limit=oversized_dropped,
                         depth_dropped=depth_dropped,
                     ) from err
+                # Read through the result event with no line dropped: every tool
+                # call the run made was seen, unless the background output was cut.
+                err.stream_complete = not bg_truncated
                 raise err
 
             # A later allowed state supersedes a rejection. A real final

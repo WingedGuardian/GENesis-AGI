@@ -1622,6 +1622,75 @@ async def test_a_failed_run_with_only_reads_still_warns_it_may_have_acted(db, na
     assert len(rows) == 1 and "may have acted" in rows[0]["message"]
 
 
+async def _relay_run_ending_in(db, native, exc, tool_names):
+    """A launched relayed run that emits ``tool_names`` and then raises ``exc``."""
+    from genesis.cc.types import StreamEvent
+
+    runner, _, invoker = native
+    raw = {
+        "type": "assistant",
+        "message": {
+            "content": [{"type": "tool_use", "name": name, "input": {}} for name in tool_names]
+        },
+    }
+
+    async def execute(invocation, on_event=None):
+        with contextlib.suppress(Exception):
+            await invocation.on_spawn(4242)
+        if tool_names:
+            await on_event(StreamEvent.from_raw(raw))
+        raise exc
+
+    invoker.run_streaming.side_effect = execute
+    req = request()
+    sid = await prepare(db, req, peer_id="alpha", owner_relay=True)
+    await runner.adopt(sid, req)
+    await settled(runner, sid)
+    assert (await cc_sessions.get_by_id(db, sid))["status"] == "failed"
+    rows = await (await db.execute("SELECT message FROM pending_outreach")).fetchall()
+    return sid, [r["message"] for r in rows]
+
+
+def _cli_error_result(complete=True):
+    from genesis.cc.exceptions import CCRateLimitError
+
+    exc = CCRateLimitError("CC rate limited")
+    exc.stream_complete = complete
+    return exc
+
+
+async def test_a_run_that_ended_in_the_clis_own_error_result_is_not_may_have_acted(db, native):
+    """The CLI's own error result arrives after its whole stream was read, so a run
+    that used only reads and then failed that way did not act (#5197)."""
+    _, messages = await _relay_run_ending_in(db, native, _cli_error_result(), ["Read"])
+    assert messages == []
+
+
+async def test_an_error_result_after_an_act_alerts_without_the_incomplete_note(db, native):
+    sid, messages = await _relay_run_ending_in(
+        db, native, _cli_error_result(), ["mcp__genesis-outreach__outreach_send"]
+    )
+    assert len(messages) == 1
+    assert messages[0].startswith(f"[{sid[:8]}] Acted on your behalf via alpha: used outreach_send")
+    assert "may be incomplete" not in messages[0]
+
+
+@pytest.mark.parametrize(
+    "make_exc",
+    [
+        lambda: _cli_error_result(complete=False),
+        lambda: __import__("genesis.cc.exceptions", fromlist=["x"]).CCTimeoutError("timeout"),
+        lambda: __import__("genesis.cc.exceptions", fromlist=["x"]).CCProcessError("exit 1"),
+    ],
+    ids=["truncated-error-result", "timeout", "process-error"],
+)
+async def test_a_failure_whose_record_may_be_short_still_warns(db, native, make_exc):
+    """Only an error result read to its end clears the warning; a truncated one,
+    a timeout or a process error may have cut the record short (#5197)."""
+    _, messages = await _relay_run_ending_in(db, native, make_exc(), ["Read"])
+    assert len(messages) == 1 and "may have acted" in messages[0]
+
+
 async def test_a_run_refused_before_launch_sends_no_owner_alert(db, native, monkeypatch):
     """Nothing ran, so nothing could have acted: no alert, which would otherwise
     bypass quiet hours (#4905 review)."""
