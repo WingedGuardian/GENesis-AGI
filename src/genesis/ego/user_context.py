@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import aiosqlite
@@ -780,6 +780,38 @@ class UserEgoContextBuilder:
         except (ValueError, TypeError):
             return None
 
+    @staticmethod
+    def _parse_ts(iso_timestamp: str | None) -> datetime | None:
+        """Parse a stored timestamp, assuming UTC when it carries no zone."""
+        if not iso_timestamp:
+            return None
+        try:
+            dt = datetime.fromisoformat(iso_timestamp)
+        except (ValueError, TypeError):
+            return None
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+
+    @classmethod
+    def _escalation_age(
+        cls, iso_timestamp: str | None, *, now: datetime | None = None
+    ) -> str:
+        """Hour-granular age for an escalation ('16h ago').
+
+        The escalation window is 48h, so a day-granular label ('today') would
+        hide exactly the ordering this section has to expose: a claim from 16
+        hours ago against its correction from one hour ago.
+        """
+        dt = cls._parse_ts(iso_timestamp)
+        if dt is None:
+            return "?"
+        ref_now = now if now is not None else datetime.now(UTC)
+        hours = int((ref_now - dt).total_seconds() // 3600)
+        if hours < 1:
+            return "<1h ago"
+        if hours < 48:
+            return f"{hours}h ago"
+        return f"{hours // 24}d ago"
+
     # Pure-infrastructure keywords — escalations containing these are
     # filtered from the user ego's view.  The genesis ego handles infra;
     # the user ego only sees user-impacting escalations.
@@ -799,6 +831,12 @@ class UserEgoContextBuilder:
         }
     )
 
+    # Generic categories carry no topic distinction (for example, the ego
+    # session writer sets source="genesis_ego" and category="escalation" on
+    # every escalation). Rows with these categories are listed with their ages
+    # but never participate in supersession matching or peer retention.
+    _GENERIC_ESCALATION_CATEGORIES = frozenset({None, "", "escalation"})
+
     async def _genesis_escalations_section(
         self, *, depth: str = "deep", receipt_ids: list[str] | None = None,
     ) -> str:
@@ -808,16 +846,30 @@ class UserEgoContextBuilder:
         are filtered out — the genesis ego owns those.  The user ego only sees
         escalations with potential user impact (outreach failures, dispatch
         issues, etc.).
+
+        Escalations carry no supersession link, so an older, confidently-worded
+        one can outrank a newer, hedged one that corrects it purely by priority
+        ordering.  The fix here is the cheapest of the issue's options: surface
+        every escalation with its age and flag a newer one from the same source
+        and category as possibly superseding an older one, so the reader sees
+        the conflict instead of only the winner.
+
+        The ``LIMIT 10`` below is only the primary display selection.  Newer
+        same-source and category peers of displayed rows are fetched afterwards
+        and retained alongside them, so a lower-priority correction is not lost
+        merely because ten higher-priority rows filled the primary selection.
         """
         lines = ["## Genesis Ego Escalations\n"]
+        now = datetime.now(UTC)
+        cutoff = (now - timedelta(hours=48)).strftime("%Y-%m-%d %H:%M:%S")
 
         try:
             cursor = await self._db.execute(
-                "SELECT id, source, content, priority, created_at "
+                "SELECT id, source, content, priority, created_at, retrieved_count, category "
                 "FROM observations "
                 "WHERE resolved = 0 "
                 "AND type = 'escalation_to_user_ego' "
-                "AND created_at >= datetime('now', '-48 hours') "
+                "AND created_at >= ? "
                 "ORDER BY "
                 "  CASE priority "
                 "    WHEN 'critical' THEN 0 "
@@ -827,13 +879,41 @@ class UserEgoContextBuilder:
                 "  END, "
                 "  (retrieved_count > 0), "
                 "  created_at DESC "
-                "LIMIT 10"
+                "LIMIT 10",
+                (cutoff,),
             )
             rows = await cursor.fetchall()
         except Exception:
             logger.error("Failed to query escalations", exc_info=True)
             lines.append("*Could not query escalations.*\n")
             return "\n".join(lines)
+
+        # Read-receipt (non-fatal) for EVERY row the query pulled, recorded
+        # before the infra filter below. A filtered row used to keep
+        # retrieved_count at 0, so `(retrieved_count > 0)` sorted it
+        # unread-first forever: it was selected, hidden, and selected again,
+        # permanently holding one of the LIMIT slots against rows the user
+        # actually needs to see. The row was read this cycle even when its
+        # text is not shown; the receipt says so. r[0] is the observation id.
+        async def _record_receipts(fetched: list) -> None:
+            if not fetched:
+                return
+            if receipt_ids is not None:
+                receipt_ids.extend(row[0] for row in fetched)
+            else:
+                try:
+                    from genesis.db.crud import observations as _obs_crud
+
+                    await _obs_crud.increment_retrieved_batch(
+                        self._db, [r[0] for r in fetched],
+                    )
+                except Exception:
+                    logger.debug(
+                        "Failed to record escalation read-receipts", exc_info=True,
+                    )
+
+        await _record_receipts(rows)
+        primary_ids = [r[0] for r in rows]
 
         # Filter out pure infrastructure escalations — the genesis ego
         # handles those.  Keep escalations with user-facing impact.
@@ -842,22 +922,118 @@ class UserEgoContextBuilder:
             r for r in rows if not any(kw in r[2].lower() for kw in self._INFRA_ESCALATION_KEYWORDS)
         ]
 
-        # Read-receipt (non-fatal): these escalations were pulled into the user
-        # ego's context this cycle; already-seen ones demote below unread next
-        # cycle. r[0] is the observation id.
-        if receipt_ids is not None:
-            receipt_ids.extend(row[0] for row in rows)
-        else:
-            try:
-                from genesis.db.crud import observations as _obs_crud
+        if rows:
+            # Include newer same-source peers before supersession is judged.
+            # The LIMIT 10 above is only the primary display selection: a
+            # newer medium-priority correction to a displayed older claim
+            # sorts after ten high-priority rows, so it fell outside the
+            # LIMIT and the older claim was shown unflagged. Priority sorts
+            # before receipt state, so read receipts do not rescue the
+            # correction on later builds either. Fetching peers of the
+            # *displayed* (post-filter) rows and retaining them alongside
+            # those rows keeps conflicting entries together, even when that
+            # takes the section past ten rows.
+            oldest_by_key: dict[tuple[str, str | None], datetime] = {}
+            for _id, source, _content, _priority, created_at, _retrieved, category in rows:
+                if category in self._GENERIC_ESCALATION_CATEGORIES:
+                    continue
+                ts = self._parse_ts(created_at)
+                key = (source, category)
+                if ts is not None and (
+                    key not in oldest_by_key or ts < oldest_by_key[key]
+                ):
+                    oldest_by_key[key] = ts
 
-                await _obs_crud.increment_retrieved_batch(self._db, [r[0] for r in rows])
-            except Exception:
-                logger.debug("Failed to record escalation read-receipts", exc_info=True)
+            if oldest_by_key:
+                key_clauses = " OR ".join("(source = ? AND category IS ?)" for _ in oldest_by_key)
+                key_params = [val for pair in oldest_by_key for val in pair]
+                id_placeholders = ", ".join("?" for _ in primary_ids)
+                try:
+                    peer_cursor = await self._db.execute(
+                        "SELECT id, source, content, priority, created_at, "  # noqa: S608 -- fixed placeholder clauses
+                        "retrieved_count, category "
+                        "FROM observations "
+                        "WHERE resolved = 0 "
+                        "AND type = 'escalation_to_user_ego' "
+                        "AND created_at >= ? "
+                        f"AND ({key_clauses}) "
+                        f"AND id NOT IN ({id_placeholders}) "
+                        "ORDER BY created_at DESC",
+                        [cutoff, *key_params, *primary_ids],
+                    )
+                    peers = await peer_cursor.fetchall()
+                except Exception:
+                    logger.debug(
+                        "Failed to fetch newer same-source/category escalations",
+                        exc_info=True,
+                    )
+                    peers = []
+
+                # "Newer" is judged with the same parser as the supersession
+                # marks below, and only against the oldest displayed row of
+                # the same (source, category) — a peer from another category
+                # or older than every displayed row cannot supersede it.
+                peers = [
+                    p for p in peers
+                    if (peer_ts := self._parse_ts(p[4])) is not None
+                    and (p[1], p[6]) in oldest_by_key
+                    and peer_ts > oldest_by_key[(p[1], p[6])]
+                ]
+                if peers:
+                    await _record_receipts(peers)
+                    peers = [
+                        p for p in peers
+                        if not any(
+                            kw in p[2].lower()
+                            for kw in self._INFRA_ESCALATION_KEYWORDS
+                        )
+                    ]
+                if peers:
+                    priority_rank = {"critical": 0, "high": 1, "medium": 2}
+
+                    def _display_key(row: Any) -> tuple[int, bool, float]:
+                        ts = self._parse_ts(row[4])
+                        return (
+                            priority_rank.get(row[3], 3),
+                            bool(row[5] and row[5] > 0),
+                            -ts.timestamp() if ts is not None else float("inf"),
+                        )
+
+                    rows = sorted([*rows, *peers], key=_display_key)
 
         if not rows:
             lines.append("*No escalations from Genesis ego.*\n")
             return "\n".join(lines)
+
+        # Supersession marks. The rows are listed in priority-first order, so
+        # an older, higher-priority escalation can be shown above a newer one
+        # from the same source that corrects it. "Newer" is a fact about
+        # created_at, not about where priority sorting put a row: a row is
+        # flagged when a NEWER same-source escalation is listed anywhere,
+        # because the reader may otherwise read the older claim as current.
+        # This is a marker, not a resolution: without a contradiction signal
+        # (which the writer cannot currently set) both stay visible.
+        newest_by_key: dict[tuple[str, str | None], datetime] = {}
+        for _id, source, _content, _priority, created_at, _retrieved, category in rows:
+            if category in self._GENERIC_ESCALATION_CATEGORIES:
+                continue
+            ts = self._parse_ts(created_at)
+            if ts is None:
+                continue
+            key = (source, category)
+            if key not in newest_by_key or ts > newest_by_key[key]:
+                newest_by_key[key] = ts
+
+        def supersession_note(
+            source: str, category: str | None, created_at: str | None
+        ) -> str:
+            if category in self._GENERIC_ESCALATION_CATEGORIES:
+                return ""
+            ts = self._parse_ts(created_at)
+            newest = newest_by_key.get((source, category))
+            if ts is None or newest is None or ts >= newest:
+                return ""
+            return " · possibly superseded: a newer escalation from this source and category is listed"
 
         if depth == "light":
             crit = sum(1 for r in rows if r[3] == "critical")
@@ -870,11 +1046,14 @@ class UserEgoContextBuilder:
             return f"## Genesis Ego Escalations\n{', '.join(parts)}.\n"
 
         lines.append(f"**{len(rows)} escalations** needing your attention:\n")
-        for _id, _source, content, priority, created_at in rows:
-            age = self._days_ago(created_at) or "?"
+        for _id, source, content, priority, created_at, _retrieved, category in rows:
+            age = self._escalation_age(created_at, now=now)
             short = content[:300] + "..." if len(content) > 300 else content
             short = short.replace("\n", " ")
-            lines.append(f"- [{age}] [{priority}] {short}")
+            lines.append(
+                f"- [{age}] [{priority}] [{source}] {short}"
+                f"{supersession_note(source, category, created_at)}"
+            )
 
         lines.append(
             "\nThese are issues the Genesis ego couldn't resolve alone. "

@@ -1,0 +1,1 @@
+- Morning report escalations now show hour-granular ages, record read receipts before infrastructure filtering, retain newer same-source and same-category peers past the display limit, and mark older rows as possibly superseded when a newer escalation with the same source and category is listed.
