@@ -144,11 +144,14 @@ class OutreachRecoveryWorker:
                 context="",  # Original context not stored — delivery is pre-formatted
                 salience_score=0.9,
                 # Signals whose delivery depends on them survive the retry: the
-                # morning report's date dedup, and a skill proposal's Activity
-                # topic (#5287). Every other retry reads as deferred_retry.
+                # morning report's date dedup, a skill proposal's Activity
+                # topic (#5287), and the call-site outage's closing message,
+                # whose zero dedup window lets a second outage's message through
+                # within a day. Every other retry reads as deferred_retry.
                 signal_type=(
                     payload.get("signal_type")
-                    if payload.get("signal_type") in ("morning_report", "skill_proposal")
+                    if payload.get("signal_type")
+                    in ("morning_report", "skill_proposal", "callsite_outage_recovered")
                     else "deferred_retry"
                 ),
                 channel=payload.get("channel"),

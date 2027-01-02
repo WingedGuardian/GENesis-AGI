@@ -417,6 +417,7 @@ _EXTERNAL_OBS_SOURCES: frozenset[str] = frozenset({"recon", "email_recon"})
 #: the coverage guardrail fails CI.
 _FIRST_PARTY_OBS_SOURCES: frozenset[str] = frozenset(
     {
+        "callsite_outage_notify",
         "awareness_loop",
         "reflection",
         "deep_reflection",

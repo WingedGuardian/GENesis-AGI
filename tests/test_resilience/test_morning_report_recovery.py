@@ -165,3 +165,24 @@ async def test_a_retried_skill_proposal_keeps_its_signal_and_activity_topic(db, 
     tm.get_or_create_persistent.assert_awaited_once_with("activity")
     rows = await (await db.execute("SELECT signal_type FROM outreach_history")).fetchall()
     assert [row[0] for row in rows] == ["skill_proposal"]
+
+
+async def test_a_retried_outage_closing_message_keeps_its_signal(db, delivery):
+    """The call-site outage's closing message has a zero dedup window; rebuilt as
+    ``deferred_retry`` it would fall under the default window and a second
+    outage's message within a day would be dropped as a duplicate."""
+    pipeline, worker, adapter, _gate = delivery
+    closing = OutreachRequest(
+        category=OutreachCategory.BLOCKER, topic="Call sites recovered",
+        context="", salience_score=1.0, signal_type="callsite_outage_recovered", channel="telegram",
+    )
+    adapter.send_message.side_effect = OSError("synthetic outage")
+    failed = await pipeline.submit_raw("Call sites recovered.", closing)
+    assert failed.status == OutreachStatus.FAILED
+    (item,) = await deferred_work.query_pending(db, work_type="outreach_delivery")
+    adapter.send_message.side_effect = None
+
+    await worker._retry(item)
+
+    rows = await (await db.execute("SELECT signal_type FROM outreach_history")).fetchall()
+    assert [row[0] for row in rows] == ["callsite_outage_recovered"]

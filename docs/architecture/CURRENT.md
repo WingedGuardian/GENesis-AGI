@@ -5968,6 +5968,36 @@ verified: 9a95483a8e7f 2026-10-09
   `recent_provider_fallback_counts`, whose SQL filters `event_type =
   'provider.fallback'`; widening that filter would silently change what an
   existing metric counts.
+- **routing/exhaustion_notify.py** (#6115): one Telegram page per outage of
+  call sites whose providers keep failing, including outages made only of 429
+  answers, which never trip a breaker and so never reach the escalation page
+  below. Outcomes come from the router's `llm.call` spans in `otel_spans`
+  (attempted calls only: spans carrying `attempts`). A busy call site is
+  failing when, over the last hour, it made at least 3 attempted calls, at least
+  80% exhausted, the latest failure under 15 minutes old and the earliest at
+  least 45 minutes old; a rarely called site when its latest attempts within a
+  day are a run of at least 3 failures spanning 45 minutes or more (one quick
+  burst is not an outage; a site attempted fewer than 3 times a day never
+  counts; sites outside the routing config, or with no keyed provider in the
+  filtered chain, are skipped). There is no rule for "still out": the outage
+  stays open until no site has been failing for the cool-down
+  (`cooldown_hours`, 24), since providers that return for an hour and fail
+  again are one outage; after a restart the last failing moment is found in the
+  spans. A rarely called site that stops being called keeps counting as failing
+  until its run of failures ages out of the day, so the closing message can
+  come up to two days after its last attempt. Provider detail comes from the `all_exhausted` event of
+  each site's latest failed call. The awareness tick's sweep keeps ONE
+  `infrastructure_alert` row (source `callsite_outage_notify`) under the period
+  identity scheme in `db/crud/observations.py`, so it pages once and a
+  dismissed row stays quiet; one best-effort `submit_raw` reminder a day while
+  a site is failing; at the end of the cool-down the period ends with one
+  message saying no call site has met the failing rule for that long, only for
+  an outage
+  that paged. With spans off it changes nothing. Lever:
+  `callsite_outage_notify` domain (off/propose_only/live) +
+  `GENESIS_CALLSITE_OUTAGE_NOTIFY_DISABLED`. This is the one call-site signal
+  that pages; the `call_site:` and `callsite:down:` health alerts stay
+  dashboard-only.
 - **routing/escalation.py**: breaker trips → a high-priority `provider_failure`
   observation at 5 trips (~10 min), carrying `first_trip_at` — the only
   per-provider "failing since" timestamp. Once the outage passes

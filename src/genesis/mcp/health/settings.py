@@ -561,6 +561,29 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         readonly=False,
         needs_restart=False,  # re-read every hourly tick
     ),
+    "callsite_outage_notify": SettingsDomain(
+        name="callsite_outage_notify",
+        description=(
+            "Call-site outage page (awareness 5-min band) — `enabled` + `mode` "
+            "off/propose_only/live, plus `window_minutes`, `min_calls`, "
+            "`exhausted_share`, `recent_minutes` and `cooldown_hours`. A call site "
+            "is failing when most of its calls in the window exhausted every "
+            "provider (429-only outages included), or when a rarely called "
+            "site's latest attempts in a day are `min_calls` or more failures "
+            "in a row spanning `window_minutes - recent_minutes` (45 by "
+            "default). live (default) "
+            "writes ONE critical observation per outage (one Telegram), a "
+            "reminder a day while it lasts and one message once no site has been "
+            "failing for `cooldown_hours`; propose_only writes it at high and "
+            "sends nothing; off ends an open outage silently. Invalid mode, or "
+            "an unreadable config file, degrades to propose_only. Env kill "
+            "switch GENESIS_CALLSITE_OUTAGE_NOTIFY_DISABLED=1. "
+            "Read live each tick — no restart."
+        ),
+        config_filename="callsite_outage_notify.yaml",
+        readonly=False,
+        needs_restart=False,  # re-read every 5-min tick
+    ),
     "provider_outage_notify": SettingsDomain(
         name="provider_outage_notify",
         description=(
@@ -2499,6 +2522,59 @@ def _validate_context_injection_watch(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_callsite_outage_notify(changes: dict) -> list[str]:
+    """Validate call-site outage page lever changes (see
+    genesis.routing.exhaustion_notify)."""
+    from genesis.routing.exhaustion_notify import (
+        MAX_COOLDOWN_HOURS,
+        MAX_WINDOW_MINUTES,
+        MODES,
+    )
+
+    errors: list[str] = []
+    numeric = ("window_minutes", "min_calls", "exhausted_share", "recent_minutes", "cooldown_hours")
+    valid_keys = ("enabled", "mode", *numeric)
+    for key, value in changes.items():
+        if key not in valid_keys:
+            errors.append(f"Unknown key '{key}'. Valid: {', '.join(valid_keys)}")
+        elif key == "enabled":
+            if not isinstance(value, bool):
+                errors.append("'enabled' must be a boolean")
+        elif key == "mode":
+            if value not in MODES:
+                errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+        elif (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or value != value  # NaN
+            or value in (float("inf"), float("-inf"))
+            or value <= 0
+        ):
+            errors.append(f"'{key}' must be a positive, finite number")
+        elif key == "exhausted_share" and value > 1:
+            errors.append("'exhausted_share' must be at most 1")
+        elif key == "min_calls" and not isinstance(value, int):
+            errors.append("'min_calls' must be a whole number")
+        elif key == "window_minutes" and value > MAX_WINDOW_MINUTES:
+            errors.append(f"'window_minutes' must be at most {MAX_WINDOW_MINUTES} (a day)")
+        elif key == "cooldown_hours" and value > MAX_COOLDOWN_HOURS:
+            errors.append(f"'cooldown_hours' must be at most {MAX_COOLDOWN_HOURS} (a week)")
+    if not errors and ({"window_minutes", "recent_minutes"} & changes.keys()):
+        from genesis.routing.exhaustion_notify import load_config
+
+        merged = {**load_config(), **changes}
+        window, recent = merged.get("window_minutes"), merged.get("recent_minutes")
+        if (
+            isinstance(window, int | float)
+            and isinstance(recent, int | float)
+            and recent >= window
+        ):
+            errors.append(
+                f"'recent_minutes' ({recent}) must be below 'window_minutes' ({window})"
+            )
+    return errors
+
+
 def _validate_provider_outage_notify(changes: dict) -> list[str]:
     """Validate dead-provider notify lever changes (see
     genesis.awareness.provider_notify_config)."""
@@ -2584,6 +2660,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "follow_up_watchdog": _validate_follow_up_watchdog,
     "ledger_escalation": _validate_ledger_escalation,
     "context_injection_watch": _validate_context_injection_watch,
+    "callsite_outage_notify": _validate_callsite_outage_notify,
     "provider_outage_notify": _validate_provider_outage_notify,
     "egress_scrub": _validate_egress_scrub,
     "session_observer": _validate_session_observer,
