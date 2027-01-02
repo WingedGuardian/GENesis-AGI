@@ -209,6 +209,17 @@ hook only sends prompts to an HTTP endpoint on 127.0.0.1 with an explicit
 port. A different override falls back to local keyword search. The existing
 local and off modes still apply. Local searches use read-only SQLite.
 
+Codex and Antigravity request version 1 of external screening. The server
+checks complete memory text and live procedure suggestions before shortening
+them. It omits optional graph labels and keeps safe identifier hints. The
+hook checks shortened lines against its own known values. It marks shortened
+prose with an ellipsis after a word boundary and omits the line if a possible
+credential crosses that boundary. It also skips lines that cannot fit whole. A disabled server stays silent. With an older server
+or an invalid reply, the hook discards the reply and tries independently
+screened local keyword recall within the remaining time. No time or no safe
+results means no recalled text. The ordinary Claude hook uses its existing
+contract.
+
 The adapter reuses the skill catalog, so suggestions can repeat. Its recall
 path has no prompt buffering, trail, migration, working-set or background
 maintenance writes. It can publish a heartbeat for an eligible registered

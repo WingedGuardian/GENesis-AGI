@@ -36,6 +36,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from genesis.learning.procedural.lesson_shape import LIVE_LESSON_SQL
+from genesis.memory import external_recall as external
 from genesis.memory import graph_expansion
 from genesis.memory.intent import classify_intent, classify_stance
 from genesis.memory.query_embedding import _MAX_QUERY_CHARS, prepare_recall_query
@@ -464,15 +465,24 @@ def _format_age(iso_str: str | None) -> str:
         return "?"
 
 
-def _clean_content(content: str, max_len: int) -> str:
-    """Strip leaked injection-defense markers + extraction prefixes, then
-    sentence-truncate — the cc_hook one-line contract (matches the old fork)."""
+def _normalized_content(content: str, *, keep_prefix: bool = False) -> str:
+    """Remove injection markers and extraction prefixes before measuring the text."""
     from genesis.security.sanitizer import strip_boundary_markers
 
     content = strip_boundary_markers(content or "")
     # Drop extraction-pipeline prefixes ("[discovery] ", "[feature] ", ...)
-    if content.startswith("[") and "] " in content[:30]:
+    # A bracketed phrase may itself be the beginning of a value known
+    # only to the terminal. Preserve it through the external handoff.
+    if not keep_prefix and content.startswith("[") and "] " in content[:30]:
         content = content[content.index("] ") + 2 :]
+    return content
+
+
+def _clean_content(content: str, max_len: int) -> str:
+    return _shorten(_normalized_content(content), max_len)
+
+
+def _shorten(content: str, max_len: int) -> str:
     if len(content) > max_len:
         for i in range(max_len - 1, max(max_len - 60, 0), -1):
             if content[i] in ".!?":
@@ -481,7 +491,22 @@ def _clean_content(content: str, max_len: int) -> str:
     return content
 
 
-def render_cc_hook(enriched: list[dict]) -> list[str]:
+def _screen_results(rows: list[dict], screen: external.Screen) -> list[dict]:
+    """Keep trace, shadow and rendering on the same verified set."""
+    kept = []
+    for row in rows:
+        content = row.get("content")
+        if not external.safe(screen, content, row.get("_wing") or "", row.get("memory_id") or ""):
+            continue
+        if not external.safe(screen, _normalized_content(content, keep_prefix=True)):
+            continue
+        # Labels have already been shortened. Rebuild only screened ID hints.
+        ids = [mid for mid in row.get("_related_full") or () if external.safe(screen, mid)]
+        kept.append(dict(row, _related_full=ids, related_ids=[mid[:8] for mid in ids], related_labels={}))
+    return kept
+
+
+def render_cc_hook(enriched: list[dict], *, cuts: list[int] | None = None) -> list[str]:
     """Render delivered memories as the CC hook's ``[Memory | ...]`` lines.
 
     ``enriched`` dicts carry the recall fields plus ``_created_at``/``_wing``
@@ -498,7 +523,10 @@ def render_cc_hook(enriched: list[dict]) -> list[str]:
     for rank, r in enumerate(enriched):
         is_rule = r.get("memory_class") == "rule"
         max_len = 300 if (rank == 0 or is_rule) else 200
-        content = _clean_content(r.get("content", ""), max_len)
+        complete = _normalized_content(r.get("content", ""), keep_prefix=cuts is not None)
+        content = _shorten(complete, max_len)
+        if cuts is not None and len(content) < len(complete):
+            cuts.append(len(lines))
 
         mid = r.get("memory_id", "")
         age = _format_age(r.get("_created_at"))
@@ -692,7 +720,9 @@ async def _load_procedure_cache(db: Any) -> _ProcedureCache | None:
     return cache
 
 
-async def _surface_procedure(db: Any, vector: list[float]) -> dict | None:
+async def _surface_procedure(
+    db: Any, vector: list[float], *, screen: external.Screen | None = None
+) -> dict | None:
     """Return ``{"id", "task_type", "principle", "tier"}`` for the best
     procedure clearing its tier-dependent cosine bar, else None.
 
@@ -764,6 +794,9 @@ async def _surface_procedure(db: Any, vector: list[float]) -> dict | None:
     if live_vec is None:
         return None
     live_sim = cosine_similarity(live_vec, vector)
+    # The cached principle is already shortened. Never screen that fallback.
+    if screen and not external.safe(screen, live[0][0], task_type, proc_id):
+        return None
     live_principle = live[0][0] if live[0][0] is not None else principle
     live_tier = live[0][1] or "DORMANT"
     live_bar = (
@@ -776,6 +809,7 @@ async def _surface_procedure(db: Any, vector: list[float]) -> dict | None:
         "id": proc_id,
         "task_type": task_type,
         "principle": live_principle[:200],
+        **({"cut": len(live_principle) > 200} if screen else {}),
         "tier": live_tier,
     }
 
@@ -1023,6 +1057,7 @@ async def proactive_context(
     budget_s: float | None = None,
     started_at: float | None = None,
     trigger: str = "absent",
+    external_screening: bool = False,
 ) -> dict:
     """Build the proactive injection context for one prompt.
 
@@ -1067,12 +1102,16 @@ async def proactive_context(
     if profile not in _PROFILES:
         profile = DEFAULT_PROFILE
     prof = _PROFILES[profile]
+    screen = await asyncio.to_thread(external.request_screen) if external_screening else None
+    cuts: list[int] = []
+    proof = {"external_screening": external.VERSION, "cut_lines": cuts} if screen else {}
     suppress = frozenset(suppress_ids or ())
 
     stance = classify_stance(prompt)
     budget, cap = _budget_for(stance, profile)
 
     empty = {
+        **proof,
         "status": "ok",
         "lines": [],
         "results": [],
@@ -1211,6 +1250,7 @@ async def proactive_context(
             defer_side_effects=True,
             trace=trace,
             prepared=recall_query,
+            **({"screen": screen} if screen else {}),
             **({"deadlines": deadlines} if deadlines is not None else {}),
         )
         timings["recall"] = round((time.monotonic() - t_recall) * 1000, 1)
@@ -1247,7 +1287,7 @@ async def proactive_context(
                     logger.debug("post-recall enrichment/breadcrumbs failed", exc_info=True)
                 # Labels in their own try: a failure keeps the bare hint ids above.
                 qdrant = getattr(retriever, "_qdrant", None)
-                if qdrant is not None:
+                if qdrant is not None and not screen:
                     try:
                         # SQLite on the pool; the vector read after the slot is released.
                         plan = await retriever._ro_read(_breadcrumb_label_plan, dicts)
@@ -1260,7 +1300,17 @@ async def proactive_context(
             engine_stats["enrich_timed_out"] = True
         timings["enrich"] = round((time.monotonic() - t_enrich) * 1000, 1)
 
-        lines = prof.renderer(dicts)
+        if screen:
+            screened = await asyncio.to_thread(_screen_results, dicts, screen)
+            if trace is not None:
+                kept_ids = {row["memory_id"] for row in screened}
+                trace.setdefault("drops", {}).update(
+                    {row["memory_id"]: "screening" for row in dicts if row["memory_id"] not in kept_ids}
+                )
+            dicts = screened
+            lines = render_cc_hook(dicts, cuts=cuts)
+        else:
+            lines = prof.renderer(dicts)
 
         phase = "procedure"
         t_proc = time.monotonic()
@@ -1270,13 +1320,15 @@ async def proactive_context(
             bound = _bounded(deadlines.final if deadlines is not None else None)
             try:
                 async with bound:
-                    procedure = await _surface_procedure(db, vector)
+                    procedure = await _surface_procedure(db, vector, **({"screen": screen} if screen else {}))
             except TimeoutError:
                 if not _cut(bound):
                     raise
                 engine_stats["procedure_timed_out"] = True
                 procedure = None
             if procedure:
+                if screen and procedure.get("cut"):
+                    cuts.append(len(lines))
                 lines.append(_render_procedure_line(procedure))
                 # HONEST funnel signal: bump surfaced_count (NOT invocation_count
                 # — passive surfacing must never feed the promoter, which reads
@@ -1381,6 +1433,7 @@ async def proactive_context(
         notice = _partial_notice(reasons)
         if notice is not None:
             lines.insert(0, notice)
+            cuts[:] = [index + 1 for index in cuts]
             # The notice, not the reasons: a withheld reason code can say the
             # prompt matched a stored credential, which the journal need not.
             logger.info("proactive recall partial: %s", notice)
@@ -1407,6 +1460,7 @@ async def proactive_context(
         trace["degraded_reasons"] = reasons
         _schedule_trace_write(db, trace, session_id)
     return {
+        **proof,
         "status": "ok",
         "lines": lines,
         "results": results,

@@ -6,6 +6,11 @@ file_keywords, suppress_ids, trigger}`` in → formatted injection context out (
 
 The ``scripts/proactive_memory_hook.py`` thin client calls this over loopback
 every prompt and falls back to a degraded FTS5-only local path on any non-200.
+External terminal hooks also send integer ``external_screening=1`` with
+``profile=cc_hook`` and an empty session ID. Successful responses contain
+``status``, screened ``lines``, the same version and zero-based ``cut_lines``
+indices. Disabled responses remain silent and carry no recalled text.
+
 Open (no bearer token) — same posture as ``/api/genesis/memory/search`` and
 the guardian health probe (user decision 2026-07-19); loopback bind + the
 memory system already being reachable via ``/api/genesis/memory/search`` mean
@@ -79,6 +84,18 @@ async def proactive_recall():
             }
         )
 
+    from genesis.memory.external_recall import VERSION
+
+    external = "external_screening" in data
+    if external:
+        version = data["external_screening"]
+        if (type(version) is not int or version != VERSION
+                or data.get("profile") != "cc_hook" or data.get("session_id") != ""):
+            return jsonify({"error": "unsupported external recall contract"}), 400
+        budget_options = {"external_screening": True}
+    else:
+        budget_options = {}
+
     def _as_str_list(value: object) -> list[str]:
         return [str(v) for v in value if v] if isinstance(value, list) else []
 
@@ -103,6 +120,7 @@ async def proactive_recall():
             file_keywords=_as_str_list(data.get("file_keywords")),
             suppress_ids=_as_str_list(data.get("suppress_ids")),
             trigger=_turn_kind(),
+            **budget_options,
             **budget,
         )
     except RuntimeError:
@@ -114,4 +132,7 @@ async def proactive_recall():
         logger.exception("proactive recall failed")
         return jsonify({"error": "recall failed"}), 500
 
+    if external:
+        # Do not return ambient embeddings, rankings or other session metadata.
+        return jsonify({key: result[key] for key in ("status", "lines", "external_screening", "cut_lines")})
     return jsonify(result)

@@ -51,22 +51,12 @@ def bind_secrets():
 
 
 def checked(text, *, clipped=False):
-    """Withhold a whole part on credential matches or scanner failure."""
     try:
-        from secret_values import redact
+        from secret_values import checked_external
 
-        from genesis.security.output_scanner import (
-            LOCATION_FINDINGS,
-            redact_credentials,
-            scan_outbound_normalised,
-        )
-
-        if (redact(text, strict=True, partial=clipped) != text or redact_credentials(text)[1]
-                or scan_outbound_normalised(text) - LOCATION_FINDINGS):
-            raise ValueError("sensitive context")
+        return checked_external(text, clipped=clipped)
     except Exception as exc:
         raise ValueError("unverified context") from exc
-    return text
 
 
 def rules(data: bytes) -> tuple[str, str]:

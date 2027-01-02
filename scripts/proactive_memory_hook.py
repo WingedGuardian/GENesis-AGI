@@ -248,7 +248,7 @@ def _writer() -> BoundedStdout:
     return _OUT
 
 
-def _emit_tracked(out: BoundedStdout, text: str, block: str) -> bool:
+def _emit_tracked(out: BoundedStdout, text: str, block: str, *, cut: bool = False) -> bool:
     """Emit ``text`` and report whether the model will actually see it.
 
     Delivery bookkeeping must count what LANDED, not what was offered. Once the
@@ -272,7 +272,19 @@ def _emit_tracked(out: BoundedStdout, text: str, block: str) -> bool:
     # Every recalled line passes here, from the server engine and the local fallback alike. Claude Code keeps this
     # hook's output as its own record of the turn, where the secret-redaction plugin cannot reach it, so known
     # secrets.env values (a credential captured into memory, say) are replaced here, at the source.
-    out.emit(redact_secret_values(text, partial=True, strict=_RECALL_ONLY), block=block)
+    if _RECALL_ONLY:
+        from secret_values import checked_external, screen_recall_line
+
+        try:
+            text = screen_recall_line(text, cut=cut)
+            checked_external(text, clipped=True)
+            if not text or not out.fits(text, divider=""):
+                return False
+        except Exception:
+            return False
+        out.emit(text, block=block)
+    else:
+        out.emit(redact_secret_values(text, partial=True, strict=False), block=block)
     _RECALL_LANDED = True
     return True
 
@@ -1582,6 +1594,10 @@ async def _call_server(
         "hook_version": 2,
         "trigger": trigger,
     }
+    if _RECALL_ONLY:
+        from genesis.memory.external_recall import VERSION
+
+        payload["external_screening"] = VERSION
     try:
         timeout = httpx.Timeout(_SERVER_TIMEOUT_S, connect=_SERVER_CONNECT_TIMEOUT_S)
         # trust_env=False: this is a LOOPBACK POST to genesis-server. Honoring
@@ -1609,7 +1625,18 @@ async def _call_server(
                     detail = body["error"]
             except Exception:
                 pass
-            return None, _server_failure_reason(status=resp.status_code, detail=detail)
+            return None, _server_failure_reason(status=resp.status_code, detail="" if _RECALL_ONLY else detail)
+        if _RECALL_ONLY:
+            from genesis.eval.qualification.evidence import load_json
+            from genesis.memory.external_recall import verified
+
+            # A duplicated cut list must not silently override the first.
+            data = load_json(resp.content)
+            if isinstance(data, dict) and data.get("status") == "disabled":
+                return {"status": "disabled", "lines": []}, None
+            if not isinstance(data, dict) or not verified(data):
+                return None, "external screening unavailable"
+            return {key: data[key] for key in ("status", "lines", "cut_lines")}, None
         data = resp.json()
         if isinstance(data, dict):
             return data, None
@@ -1652,6 +1679,13 @@ def _format_degraded(
         # Strip extraction-pipeline prefixes ([discovery], [feature], …).
         if content.startswith("[") and "] " in content[:30]:
             content = content[content.index("] ") + 2 :]
+        if _RECALL_ONLY:
+            from secret_values import checked_external
+
+            from genesis.memory.external_recall import safe
+
+            if not safe(checked_external, r.get("content"), content, r.get("_wing") or "", r.get("memory_id") or ""):
+                continue
         if len(content) > max_len:
             content = content[:max_len]
         mid = r.get("memory_id", "")
@@ -1673,6 +1707,8 @@ def _format_degraded(
         if mid and not mid.startswith("code:"):
             parts.append(f"id:{mid[:8]}")
         lines.append(f"[{' | '.join(parts)}] {content}")
+    if _RECALL_ONLY and len(lines) == 1:
+        return ""
     lines.append(
         "Need more? Use `memory_recall` MCP (semantic search) "
         "or query `cc_sessions` in SQLite. Grep transcripts is last resort."
@@ -2474,6 +2510,13 @@ async def _recall(
         # which the server may add when it embedded the prompt): a reply whose
         # only line is the partial-results notice recalled nothing to label.
         recalled = server_data.get("results") or server_data.get("procedure")
+        if _RECALL_ONLY:
+            label = _peer_label(prompt) + "\n" if kind == "peer_message" else ""
+            for i, line in enumerate(server_lines):
+                if _emit_tracked(out, label + line, "server-recall", cut=i in server_data.get("cut_lines", ())):
+                    label = ""
+            _flush_deferred()
+            return
         if kind == "peer_message" and recalled and server_lines:
             # Joined to the first line so the label lands, or is cut, with it.
             server_lines[0] = _peer_label(prompt) + "\n" + server_lines[0]

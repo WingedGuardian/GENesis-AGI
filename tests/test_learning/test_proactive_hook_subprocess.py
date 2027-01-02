@@ -638,7 +638,7 @@ def test_recall_only_external(mode, fts_db, tmp_path):
     state.mkdir(parents=True)
     original = fts_db.read_bytes()
     requests = []
-    with _stub_server({"lines": ["fixture-recall"]}, status=503 if mode == "degraded" else 200,
+    with _stub_server({"status": "ok", "external_screening": 1, "cut_lines": [], "lines": ["fixture-recall"]}, status=503 if mode == "degraded" else 200,
                       requests=requests) as url:
         env = dict(os.environ, HOME=str(home), GENESIS_DB_PATH=str(fts_db), GENESIS_PROACTIVE_HOOK_URL=url,
                    GENESIS_PROACTIVE_HOOK_MODE=mode if mode != "degraded" else "server", GENESIS_CC_SESSION="0")
@@ -669,7 +669,8 @@ def test_external_recall_protects_bare_values(fts_db, tmp_path, broken):
         path.mkdir()
     else:
         path.write_text(f"TEST_PASSWORD={value}\n")
-    with _stub_server({"lines": [f"memory contains {value}"]}) as url:
+    with _stub_server({"status": "ok", "external_screening": 1, "cut_lines": [],
+                       "lines": [f"memory contains {value}"]}) as url:
         env = dict(os.environ, HOME=str(tmp_path), SECRETS_PATH=str(path), GENESIS_DB_PATH=str(fts_db),
                    GENESIS_PROACTIVE_HOOK_URL=url, GENESIS_PROACTIVE_HOOK_MODE="server", GENESIS_CC_SESSION="0")
         result = subprocess.run(

@@ -1335,6 +1335,13 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   two cannot drift) — a log line nothing polls: it makes a future batching CC
   diagnosable in one grep, it does not alert. If it ever fires, `invoker`'s
   `collected_text` recovery and every `event_type` consumer need revisiting.
+- **External terminal recall.** The Codex and Antigravity prompt hooks use
+  the existing loopback recall endpoint with versioned screening. The server
+  checks whole sources and reports the lines it shortened. The hook applies
+  local credential checks and only emits whole results within its budget.
+  Unverified responses fall back to screened, read-only keyword recall.
+  The server receives an empty session ID. Heartbeat eligibility remains
+  independent of recall.
 - **Terminal ownership.** External coding clients use a non-null
   `cc_sessions.client` and a null pid. Claude registration, activity repair
   and model switches only update rows whose client is NULL. External rows

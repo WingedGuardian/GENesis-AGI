@@ -53,6 +53,65 @@ def _load(*, strict: bool = False) -> list[tuple[str, str]]:
     return _pairs
 
 
+def checked_external(text, *, clipped=False):
+    """Withhold a whole part on credential matches or scanner failure."""
+    try:
+        from genesis.security.output_scanner import (
+            LOCATION_FINDINGS,
+            redact_credentials,
+            scan_outbound_normalised,
+        )
+
+        if (redact(text, strict=True, partial=clipped) != text or redact_credentials(text)[1]
+                or scan_outbound_normalised(text) - LOCATION_FINDINGS):
+            raise ValueError("sensitive context")
+    except Exception as exc:
+        raise ValueError("unverified context") from exc
+    return text
+
+
+def screen_recall_line(text: str, *, cut: bool) -> str:
+    """Remove a possible local credential prefix exactly at a server cut.
+
+    The server may have a different secrets.env. Even short or multiword
+    prefixes count here. Only the last 300 characters can be clipped prose.
+    """
+    from genesis.security.sanitizer import strip_boundary_markers
+
+    pairs = _load(strict=True)
+    # The server removes reserved markup and normalizes Unicode separators
+    # on wrapped content. A local-only value can contain those characters.
+    spellings = []
+    for value, _ in pairs:
+        plain = strip_boundary_markers(value)
+        for form in {plain, plain.replace("\u2028", "\n").replace("\u2029", "\n")}:
+            if form and form != value:
+                if form in text:
+                    raise ValueError("unverified normalized text")
+                spellings.append(form)
+    # Memory, procedure and breadcrumb identifiers are independently
+    # shortened to eight characters even when the prose fits.
+    if any(f"id:{value[:8]}" in text for value, _ in pairs):
+        raise ValueError("unverified identifier")
+    if not cut:
+        return redact(text, strict=True)
+    # Substituting a shorter credential first could mask the suffix of
+    # a longer one. Check the untouched spelling, before any replacement.
+    checked_external(text)
+    # Always back up at least PARTIAL_MIN characters to a word boundary.
+    # Never remove a secret-dependent number of characters (silently
+    # changing the end of a number would also change the advice).
+    boundary = next((i for i in range(len(text) - PARTIAL_MIN, 0, -1) if text[i].isspace()), 0)
+    if not boundary:
+        raise ValueError("no safe cut")
+    omitted = len(text) - boundary
+    for value in spellings + [v for v, _ in pairs]:
+        for size in range(omitted + 1, min(len(value), 300) + 1):
+            if text.endswith(value[:size]):
+                raise ValueError("unverified cut")
+    return text[:boundary].rstrip() + " …"
+
+
 def redact_deep(value):
     """``value`` (a JSON-shaped dict/list/str) with ``redact`` applied to every string in it."""
     if isinstance(value, str):

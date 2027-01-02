@@ -30,6 +30,7 @@ from ..memory import mcp
 from ._scoring import DEFAULT_KB_FLOOR_RATIO, relative_kb_floor
 
 if TYPE_CHECKING:
+    from genesis.memory.external_recall import Screen
     from genesis.memory.retrieval import RecallDeadlines
 
 
@@ -1411,6 +1412,7 @@ async def _proactive_impl(
     trace: dict | None = None,
     prepared: RecallQuery | None = None,
     deadlines: RecallDeadlines | None = None,
+    screen: Screen | None = None,
 ) -> list[dict]:
     """Cross-session context injection for prompts — shared engine.
 
@@ -1499,6 +1501,14 @@ async def _proactive_impl(
             or _is_noise(r)
         ),
     )
+    # External hooks need the original text before provenance wrapping.
+    async def safe_source(content: str) -> bool:
+        import asyncio
+
+        from genesis.memory.external_recall import safe
+
+        return screen is None or await asyncio.to_thread(safe, screen, content)
+
     # Keep the full candidate pool (recall fetched limit*2) UNSLICED — the
     # enforce drop below removes items, and slicing to `limit` first would
     # leave the result underfilled when the top slice is blockable-external
@@ -1568,6 +1578,9 @@ async def _proactive_impl(
             source_pipeline=r.source_pipeline,
             origin_class=r.origin_class,
         )
+        if screen is not None and not await safe_source(r.content):
+            _drops[r.memory_id] = "screening"
+            continue
         if _blockable or is_external(r.collection):
             d["content"] = wrap_external_recall(
                 d.get("content", ""),
@@ -1635,6 +1648,9 @@ async def _proactive_impl(
             source_pipeline=nr.source_pipeline,
             origin_class=nr.origin_class,
         )
+        if screen is not None and not await safe_source(nr.content):
+            _drops[nr.memory_id] = "screening"
+            continue
         if _nb or is_external(nr.collection):
             nd["content"] = wrap_external_recall(
                 nd.get("content", ""),
@@ -1646,6 +1662,9 @@ async def _proactive_impl(
         if nr.collection == "knowledge_base":
             kb_count += 1
 
+    # Count passage through the injection gate. A later presentation
+    # check can still suppress a row after metadata enrichment. Only
+    # the final delivery trace counts those screened results as shown.
     # WS-3 B1 gate 4 (injection): shadow-record external content reaching this
     # proactive-recall prompt (observe-only). db=memory_mod._db when set, else
     # the emit self-resolves a short-lived connection. `enforced_drops` in the

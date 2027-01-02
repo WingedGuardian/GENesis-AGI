@@ -16,6 +16,10 @@ optional prompt. Other flags, bare single words, shared servers, child agents,
 dispatched sessions and the ordinary unqualified voice installation are outside
 this qualification. Keep the existing tool permissions and guards in all cases.
 
+Prompt recall uses the [shared external screening rules](harness-parity.md#antigravity-user-turns).
+An older server can temporarily reduce recall to local keyword matches.
+Tool-result continuations do not start another recall.
+
 Every event checks the current direct foreground parent, executable digest,
 arguments, dispatch markers and user-thread identity. Only the first bounded
 metadata record of the owned rollout is inspected. The original source stays
