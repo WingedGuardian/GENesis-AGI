@@ -2196,3 +2196,76 @@ def test_a_non_boolean_master_switch_is_shown_off_and_enabling_it_is_an_enable(s
     assert client.put(_PUT, json=switch_on).status_code == 200
     assert yaml.safe_load(overlay.read_text()) == {"enabled": True, "mode": "on"}
     alert.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_runtime_reconcile_refuses_lock_when_gate_link_dangles_to_lock(db, root, tmp_path, monkeypatch):
+    """Issue #6100: a dormant gate link dangling to the absent lock path causes
+    reconcile_file_viewer_secrets_alert to skip acquiring the lock, leave the
+    lock file absent and the gate unchanged, and raise a critical health alert."""
+    import genesis.autonomy.cli_policy as cli_policy
+    import genesis.mcp.health.settings as settings_mod
+
+    user_home = tmp_path / "isolated_home" / ".genesis"
+    user_cfg = user_home / "config"
+    lock_path = user_home / ".config-write.lock"
+    monkeypatch.setattr(settings_mod, "_USER_CONFIG_DIR", user_cfg)
+
+    gate_policy = root / "config" / "autonomous_cli_policy.yaml"
+    gate_policy.parent.mkdir(parents=True, exist_ok=True)
+    gate_policy.write_text("manual_approval_required: true\n")
+    gate_overlay = root / "config" / "autonomous_cli_policy.local.yaml"
+    gate_overlay.symlink_to(lock_path)
+    monkeypatch.setattr(cli_policy, "_CONFIG_PATH", gate_policy)
+
+    _set_lever(root, 'mode: "on"\n')
+    assert not lock_path.exists()
+    assert not gate_overlay.exists()  # dangling link
+
+    await settings_mod.reconcile_file_viewer_secrets_alert(db)
+    await settings_mod.reconcile_file_viewer_secrets_alert(db)  # deduped on second tick
+
+    assert not lock_path.exists()
+    assert not user_home.exists()
+    assert not gate_overlay.exists()
+    assert await _open_lever_alerts(db) == []  # reconcile skipped
+
+    gate_alerts = await db.execute_fetchall(
+        "SELECT source, type, priority, content FROM observations "
+        "WHERE source = 'config_lock_gate_guard' AND resolved = 0"
+    )
+    assert len(gate_alerts) == 1
+    assert gate_alerts[0]["type"] == "infrastructure_alert"
+    assert gate_alerts[0]["priority"] == "critical"
+    assert "approval gate" in gate_alerts[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_runtime_reconcile_takes_lock_normally_without_gate_link(db, root, tmp_path, monkeypatch):
+    """Without a dormant gate link targeting the lock, reconcile acquires the
+    lock and reconciles alerts as before."""
+    import genesis.autonomy.cli_policy as cli_policy
+    import genesis.mcp.health.settings as settings_mod
+
+    user_home = tmp_path / "clean_home" / ".genesis"
+    user_cfg = user_home / "config"
+    lock_path = user_home / ".config-write.lock"
+    monkeypatch.setattr(settings_mod, "_USER_CONFIG_DIR", user_cfg)
+
+    gate_policy = root / "config" / "autonomous_cli_policy.yaml"
+    gate_policy.parent.mkdir(parents=True, exist_ok=True)
+    gate_policy.write_text("manual_approval_required: true\n")
+    monkeypatch.setattr(cli_policy, "_CONFIG_PATH", gate_policy)
+
+    _set_lever(root, 'mode: "on"\n')
+    assert not lock_path.exists()
+
+    await settings_mod.reconcile_file_viewer_secrets_alert(db)
+
+    assert lock_path.exists()
+    assert len(await _open_lever_alerts(db)) == 1
+    gate_alerts = await db.execute_fetchall(
+        "SELECT id FROM observations WHERE source = 'config_lock_gate_guard' AND resolved = 0"
+    )
+    assert gate_alerts == []
+

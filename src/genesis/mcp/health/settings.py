@@ -3177,6 +3177,47 @@ async def resolve_file_viewer_secrets_alert(actor: str, db=None) -> None:
         logger.warning("file_viewer_secrets alert resolve failed", exc_info=True)
 
 
+_CONFIG_LOCK_GATE_ALERT_SOURCE = "config_lock_gate_guard"
+_CONFIG_LOCK_GATE_ALERT_HASH = "alert:config-lock-wakes-gate"
+
+
+async def _raise_lock_wakes_gate_alert(db) -> None:
+    """Best-effort critical alert when taking the config lock would wake a gate link."""
+    try:
+        import uuid as _uuid
+        from datetime import UTC as _UTC
+        from datetime import datetime as _datetime
+
+        from genesis.dashboard._gate_paths import LOCK_WAKES_GATE_ERROR
+        from genesis.db.crud import observations as _observations
+
+        refreshed = await _observations.refresh_open_expiry(
+            db,
+            source=_CONFIG_LOCK_GATE_ALERT_SOURCE,
+            type="infrastructure_alert",
+            content_hash=_CONFIG_LOCK_GATE_ALERT_HASH,
+        )
+        if refreshed:
+            return
+        await _observations.create(
+            db,
+            id=str(_uuid.uuid4()),
+            source=_CONFIG_LOCK_GATE_ALERT_SOURCE,
+            type="infrastructure_alert",
+            content=(
+                "Runtime secrets-alert reconcile refused to acquire the managed "
+                f"config lock: {LOCK_WAKES_GATE_ERROR}."
+            ),
+            priority="critical",
+            created_at=_datetime.now(_UTC).isoformat(),
+            content_hash=_CONFIG_LOCK_GATE_ALERT_HASH,
+            skip_if_duplicate=True,
+            origin_class="first_party",
+        )
+    except Exception:
+        logger.warning("config lock gate-wake alert write failed", exc_info=True)
+
+
 async def reconcile_file_viewer_secrets_alert(db) -> None:
     """Make the open alert match the lever's EFFECTIVE state.
 
@@ -3208,6 +3249,18 @@ async def reconcile_file_viewer_secrets_alert(db) -> None:
     period, so it neither pages again nor undoes a close.
     """
     if db is None:
+        return
+    # Creating the install home or .config-write.lock on the first tick can wake
+    # a dormant approval-gate lookup link; judge before acquiring the lock, the
+    # same way dashboard routes do (#6094, #6100).
+    from genesis.dashboard._gate_paths import LOCK_WAKES_GATE_ERROR, lock_wakes_gate
+
+    if lock_wakes_gate(_USER_CONFIG_DIR):
+        logger.warning(
+            "file_viewer_secrets reconcile skipped: %s",
+            LOCK_WAKES_GATE_ERROR,
+        )
+        await _raise_lock_wakes_gate_alert(db)
         return
     # Under the settings writers' lock: the tick's read of the state and its
     # alert writes cannot interleave with a writer's (end the old period,
