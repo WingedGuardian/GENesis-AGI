@@ -781,6 +781,21 @@ def _isolate_trash_root(tmp_path):
     mp.undo()
 
 
+# ── Hermetic: no test inherits another's shared-connection discard counts ──
+@pytest.fixture(autouse=True)
+def _fresh_discard_counts(monkeypatch):
+    """The discard counter (``genesis.db.write_counts``) is process-wide, so a
+    discard one test makes would otherwise be flushed by a later test's
+    process-exit or shutdown flush, into that test's database. The kill switch
+    is cleared too: a runner that exports it would turn every counting test off."""
+    from genesis.db import write_counts
+
+    monkeypatch.delenv("GENESIS_DB_WRITE_COUNTS_DISABLED", raising=False)
+    write_counts._reset()
+    yield
+    write_counts._reset()
+
+
 # ── Safety: prevent tests from creating the REAL content-boundary key ───────
 @pytest.fixture(autouse=True)
 def _isolate_boundary_key(tmp_path):

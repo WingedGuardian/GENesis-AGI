@@ -131,6 +131,19 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             expires_at    TEXT NOT NULL          -- a crashed holder's slots free themselves here
         )
     """,
+    "shared_db_write_counts": """
+        CREATE TABLE IF NOT EXISTS shared_db_write_counts (
+            day              TEXT NOT NULL,     -- UTC day of the flush, YYYY-MM-DD
+            process          TEXT NOT NULL,     -- server, or the MCP server's name
+            event            TEXT NOT NULL,     -- discarded | unknown (#4511)
+            closer           TEXT NOT NULL,     -- rollback | close | reconnect | engine
+            origin           TEXT NOT NULL,     -- the discarded writer's origin, or others
+            events           INTEGER NOT NULL,
+            rows             INTEGER NOT NULL,
+            rows_upper_bound INTEGER NOT NULL DEFAULT 0,  -- 1: a row count was an upper bound
+            PRIMARY KEY (day, process, event, closer, origin)
+        )
+    """,
     "attention_events": """
         CREATE TABLE IF NOT EXISTS attention_events (
             id                TEXT PRIMARY KEY,

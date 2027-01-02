@@ -890,6 +890,8 @@ async def get_db(
 @asynccontextmanager
 async def get_raw_db(
     path: str | Path = DEFAULT_DB_PATH,
+    *,
+    existing_only: bool = False,
 ) -> AsyncIterator[aiosqlite.Connection]:
     """Open a plain aiosqlite connection with Genesis's standard pragmas.
 
@@ -903,14 +905,21 @@ async def get_raw_db(
     Unlike :func:`get_db` this is **not** a :class:`SerializedConnection` — it
     has no cross-coroutine lock, so use it only for connections that are not
     shared across coroutines. Yields the connection and closes it on exit.
+
+    ``existing_only`` refuses a missing database instead of creating it (and
+    its directory), through :func:`connect_aiosqlite_rw`'s ``mode=rw`` open.
     """
     path = Path(path)
     from genesis.db.admission import assert_admitted
 
     assert_admitted(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = await aiosqlite.connect(str(path))
-    lock_holders.register(db, db_path=path, kind="aiosqlite")
+    if existing_only:
+        # Registers the lock holder itself, with the same admission checks.
+        db = await connect_aiosqlite_rw(path, existing_only=True)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = await aiosqlite.connect(str(path))
+        lock_holders.register(db, db_path=path, kind="aiosqlite")
     try:
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA journal_mode=WAL")

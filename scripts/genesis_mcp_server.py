@@ -111,6 +111,8 @@ def _external_file_keys(server: str) -> frozenset[str]:
     common = frozenset({
         "GENESIS_DB_PATH", "GENESIS_DB_BUSY_TIMEOUT_MS", "GENESIS_MCP_HTTP_TOKEN",
         "GENESIS_MCP_ENV_RECORDER",
+        # Both external readers count shared-connection discards (#4511).
+        "GENESIS_DB_WRITE_COUNTS_DISABLED",
     })
     if server == "health":
         return common
@@ -306,6 +308,25 @@ async def _init_standalone_health_actions(db) -> None:
         )
 
 
+def _counting(lifespan, process: str):
+    """``lifespan`` with this process's shared-connection discard counts saved
+    (#4511): every 30 seconds from a background task, and once, bounded, after
+    the lifespan has closed its connection (so a discard by that close is
+    counted). Claude Code's close of a stdio server kills the process before
+    that exit flush (``write_counts.MCP_FLUSH_INTERVAL_S``), so the period is
+    what saves a session's counts. Tool calls never wait on it; it writes on a
+    connection of its own."""
+
+    @asynccontextmanager
+    async def _with_counts(server) -> AsyncIterator[None]:
+        from genesis.db.write_counts import flushing
+
+        async with flushing(_DEFAULT_DB, process=process), lifespan(server) as state:
+            yield state
+
+    return _with_counts
+
+
 def _prepare_health(*, external_profile: str | None = None) -> FastMCP:
     """Prepare the existing health server without starting its transport.
 
@@ -366,7 +387,7 @@ def _prepare_health(*, external_profile: str | None = None) -> FastMCP:
             await _browser_cleanup()
             await db.close()
 
-    mcp._lifespan = _lifespan
+    mcp._lifespan = _counting(_lifespan, "health")
     return mcp
 
 
@@ -499,7 +520,7 @@ def _prepare_memory(
         logger.error("DB not found at %s — memory MCP cannot start", _DEFAULT_DB)
         return
 
-    mcp._lifespan = _lifespan
+    mcp._lifespan = _counting(_lifespan, "memory")
     return mcp
 
 
@@ -552,7 +573,7 @@ def _bootstrap_recon(transport_kwargs: dict) -> None:
         logger.error("DB not found at %s — recon MCP cannot start", _DEFAULT_DB)
         return
 
-    mcp._lifespan = _lifespan
+    mcp._lifespan = _counting(_lifespan, "recon")
     _run_mcp(mcp, transport_kwargs)
 
 
@@ -602,7 +623,7 @@ def _bootstrap_outreach(transport_kwargs: dict) -> None:
         logger.error("DB not found at %s — outreach MCP cannot start", _DEFAULT_DB)
         return
 
-    mcp._lifespan = _lifespan
+    mcp._lifespan = _counting(_lifespan, "outreach")
     _run_mcp(mcp, transport_kwargs)
 
 
@@ -647,7 +668,7 @@ def _bootstrap_discord_bot(transport_kwargs: dict) -> None:
             if db is not None:
                 await db.close()
 
-    mcp._lifespan = _lifespan
+    mcp._lifespan = _counting(_lifespan, "discord-bot")
     _run_mcp(mcp, transport_kwargs)
 
 
@@ -849,6 +870,9 @@ def main(argv: list[str] | None = None) -> None:
         # the settings tool decides whether an enable pages from it, so one set
         # in secrets.env must reach this process as it reaches the server.
         "GENESIS_FILE_VIEWER_SECRETS_DISABLED",
+        # Discard-count kill switch (db/write_counts_config.py, #4511): every MCP
+        # process counts and saves, so one set in secrets.env must reach them all.
+        "GENESIS_DB_WRITE_COUNTS_DISABLED",
         "GENESIS_MCP_ENV_RECORDER",  # File-only opt-out must precede installation.
     }
     import os

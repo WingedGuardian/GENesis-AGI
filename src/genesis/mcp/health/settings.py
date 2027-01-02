@@ -453,6 +453,25 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         readonly=False,
         needs_restart=False,  # read fresh by every run of the script
     ),
+    "db_write_counts": SettingsDomain(
+        name="db_write_counts",
+        description=(
+            "Shared-connection discard counter — `mode` on/off (default on). on: "
+            "the server and each session's MCP tool process count every rollback, "
+            "close or reconnect of the shared database connection that discards "
+            "another task's unsaved writes, and save the counts to "
+            "shared_db_write_counts (the server every 10 minutes and at stop, each "
+            "MCP tool process every 30 seconds); health_status "
+            "shows the last 7 days. off: nothing is counted or saved (the log "
+            "line naming each discard is unchanged). An invalid mode reads as "
+            "off. Re-read at every save (within 10 minutes), no restart. Env kill "
+            "switch GENESIS_DB_WRITE_COUNTS_DISABLED=1 forces off in the process "
+            "whose environment sets it."
+        ),
+        config_filename="db_write_counts.yaml",
+        readonly=False,
+        needs_restart=False,  # re-read at every save, every 10 minutes
+    ),
     "main_checkout_guard": SettingsDomain(
         name="main_checkout_guard",
         description=(
@@ -1708,6 +1727,20 @@ def _validate_tz_align(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_db_write_counts(changes: dict) -> list[str]:
+    """Validate discard-counter lever changes (see genesis.db.write_counts_config).
+    One key, `mode`, with the string values on and off."""
+    from genesis.db.write_counts_config import MODES
+
+    errors: list[str] = []
+    for key, value in changes.items():
+        if key != "mode":
+            errors.append(f"Unknown key '{key}'. Valid: mode")
+        elif not isinstance(value, str) or value not in MODES:
+            errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+    return errors
+
+
 def _validate_main_checkout_guard(changes: dict) -> list[str]:
     """Validate main-checkout guard lever changes (read by
     scripts/hooks/main_checkout_guard.py, which keeps the guard ON for any value
@@ -2597,6 +2630,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "headless_background": _validate_headless_background,
     "worktree_ownership": _validate_worktree_ownership,
     "tz_align": _validate_tz_align,
+    "db_write_counts": _validate_db_write_counts,
     "main_checkout_guard": _validate_main_checkout_guard,
     "voice_act": _validate_voice_act,
     "voice_recency_resume": _validate_voice_recency_resume,

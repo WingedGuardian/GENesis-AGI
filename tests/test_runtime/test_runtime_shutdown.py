@@ -363,3 +363,117 @@ async def test_a_failed_db_close_is_not_a_clean_stop(monkeypatch) -> None:
         assert rt._db_closed_ok is False
     finally:
         GenesisRuntime.reset()
+# ── The final discard-count flush (#4511) ─────────────────────────────────
+
+
+class _ClosingDb:
+    """Stands in for the shared connection: has a file path, records close."""
+
+    def __init__(self, path, order, *, fail=False):
+        self._db_path = path
+        self._order = order
+        self._fail = fail
+
+    async def close(self):
+        self._order.append("close")
+        if self._fail:
+            raise OSError("disk gone")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_shutdown_flushes_the_discard_counts_after_closing_the_db(
+    monkeypatch, tmp_path, close_fails
+) -> None:
+    from genesis.db import write_counts
+
+    monkeypatch.setattr("genesis.db.integrity.database_is_quarantined", lambda path: False)
+    order: list = []
+
+    async def fake_flush(path, *, process, reraise=False, lock_wait_ms=None):
+        order.append(("flush", path, process))
+        return 0
+
+    monkeypatch.setattr(write_counts, "flush", fake_flush)
+    GenesisRuntime.reset()
+    rt = GenesisRuntime.instance()
+    rt._db = _ClosingDb(tmp_path / "genesis.db", order, fail=close_fails)
+    rt._bootstrapped = True
+    try:
+        await rt.shutdown()
+    finally:
+        GenesisRuntime.reset()
+    assert order == ["close", ("flush", tmp_path / "genesis.db", "server")]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_shutdown_flush_never_raises_out_of_shutdown(monkeypatch, tmp_path) -> None:
+    from genesis.db import write_counts
+
+    monkeypatch.setattr("genesis.db.integrity.database_is_quarantined", lambda path: False)
+
+    async def broken_flush(path, *, process, reraise=False, lock_wait_ms=None):
+        raise RuntimeError("flush broke")
+
+    monkeypatch.setattr(write_counts, "flush", broken_flush)
+    GenesisRuntime.reset()
+    rt = GenesisRuntime.instance()
+    rt._db = _ClosingDb(tmp_path / "genesis.db", [])
+    rt._bootstrapped = True
+    try:
+        await rt.shutdown()
+        assert rt._db_closed_ok is True
+        assert rt._bootstrapped is False
+    finally:
+        GenesisRuntime.reset()
+
+
+@pytest.mark.asyncio
+async def test_the_shutdown_flush_is_bounded(monkeypatch, tmp_path, caplog) -> None:
+    import logging
+
+    from genesis.db import write_counts
+
+    monkeypatch.setattr("genesis.db.integrity.database_is_quarantined", lambda path: False)
+    monkeypatch.setattr(write_counts, "FLUSH_LIMIT_S", 0.2)
+    monkeypatch.setattr(write_counts, "enabled", lambda: True)
+    write_counts.record("discarded", "close", "a:f", rows=1)
+
+    async def stalled_flush(path, *, process, reraise=False, lock_wait_ms=None):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(write_counts, "flush", stalled_flush)
+    GenesisRuntime.reset()
+    rt = GenesisRuntime.instance()
+    rt._db = _ClosingDb(tmp_path / "genesis.db", [])
+    rt._bootstrapped = True
+    try:
+        with caplog.at_level(logging.WARNING, logger="genesis.db.write_counts"):
+            await asyncio.wait_for(rt.shutdown(), 10)
+    finally:
+        GenesisRuntime.reset()
+        write_counts._reset()
+    assert "1 event(s) left in memory and lost at exit" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_in_memory_db_is_not_flushed(monkeypatch) -> None:
+    from genesis.db import write_counts
+
+    monkeypatch.setattr("genesis.db.integrity.database_is_quarantined", lambda path: False)
+    calls = []
+
+    async def fake_flush(path, *, process, reraise=False, lock_wait_ms=None):
+        calls.append(path)
+        return 0
+
+    monkeypatch.setattr(write_counts, "flush", fake_flush)
+    GenesisRuntime.reset()
+    rt = GenesisRuntime.instance()
+    rt._db = await aiosqlite.connect(":memory:")
+    rt._bootstrapped = True
+    try:
+        await rt.shutdown()
+    finally:
+        GenesisRuntime.reset()
+    assert calls == []
