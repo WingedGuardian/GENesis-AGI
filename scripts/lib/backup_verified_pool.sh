@@ -199,7 +199,7 @@ _backup_tier2_put() {
     case "$relative" in
         # Failed vault runs intentionally carry their last-good copy as a gap.
         "creds/$PAYMENT_VAULT_LAST_GOOD") ;;
-        memory/*.gpg|eval/*.gpg|creds/*.gpg|secrets/*.gpg|identity/*.gpg|user_config/*.gpg)
+        memory/*.gpg|eval/*.gpg|creds/*.gpg|secrets/*.gpg|identity/*.gpg|user_config/*.gpg|claude_history/*.gpg)
             # Use restore's authenticated decoder. A successful bare gpg
             # exit alone does not prove the input was encrypted.
             printf '%s' "$_BACKUP_PASSPHRASE" | python3 \
@@ -208,6 +208,41 @@ _backup_tier2_put() {
                 log "WARNING: snapshot core ciphertext cannot be read with the current passphrase"
                 return 1
             }
+            ;;
+        claude_backup/claude_backup.tar)
+            local _cb_verify_dir _cb_prev_umask _cb_member _cb_ok=true _cb_count=0
+            _cb_prev_umask="$(umask)"
+            umask 077
+            _cb_verify_dir="$(mktemp -d -p "$_T2_VERIFY_DIR" claude-verify.XXXXXXXX)" || {
+                umask "$_cb_prev_umask"
+                log "WARNING: cannot create private staging dir to verify snapshot claude_backup archive"
+                return 1
+            }
+            if ! tar -xf "$source" -C "$_cb_verify_dir" >/dev/null 2>&1; then
+                rm -rf -- "$_cb_verify_dir"
+                umask "$_cb_prev_umask"
+                log "WARNING: snapshot claude_backup archive is not a readable tar"
+                return 1
+            fi
+            while IFS= read -r -d '' _cb_member; do
+                if [ "$_cb_member" = "//find-failed" ] || [ ! -f "$_cb_member" ] || [ -L "$_cb_member" ]; then
+                    _cb_ok=false
+                    break
+                fi
+                _cb_count=$(( _cb_count + 1 ))
+                if ! printf '%s' "$_BACKUP_PASSPHRASE" | python3 \
+                    "$_SCRIPT_DIR/../src/genesis/guardian/cred_integrity.py" \
+                    decrypt-backup-stream "$_cb_member" >/dev/null 2>&1; then
+                    _cb_ok=false
+                    break
+                fi
+            done < <(_backup_find_checked "$_cb_verify_dir" -name '*.gpg')
+            rm -rf -- "$_cb_verify_dir"
+            umask "$_cb_prev_umask"
+            if ! $_cb_ok || [ "$_cb_count" -eq 0 ]; then
+                log "WARNING: snapshot claude_backup archive member cannot be read with the current passphrase"
+                return 1
+            fi
             ;;
     esac
     backend_put_atomic_new "$source" "$target" "$_T2_VERIFY_DIR" || true
@@ -252,7 +287,7 @@ _backup_restore_can_select() {
         # Restore excludes these basenames at every depth and handles only
         # the top-level vault archives through its dedicated checks.
         "creds/ssh/$PAYMENT_VAULT_ARCHIVE"|"creds/ssh/$PAYMENT_VAULT_LAST_GOOD") return 1 ;;
-        COMPLETE|TRANSCRIPT_POOL|transcripts/manifest-v2.json.gpg|data/genesis.sql.gpg|secrets/secrets.env.gpg)
+        COMPLETE|TRANSCRIPT_POOL|transcripts/manifest-v2.json.gpg|data/genesis.sql.gpg|secrets/secrets.env.gpg|claude_backup/claude_backup.tar|claude_history/history.jsonl.gpg)
             return 0 ;;
         qdrant/*) [[ "$path" =~ ^qdrant/[A-Za-z0-9._-]+\.snapshot\.gpg$ ]] ;;
         config_overrides/*) [[ "$path" =~ ^config_overrides/[A-Za-z0-9._-]+\.local\.yaml$ ]] ;;
