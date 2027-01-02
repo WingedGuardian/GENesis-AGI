@@ -33,8 +33,10 @@ async def _notify_owner_relay(
 ) -> bool:
     """Queue one owner alert for a relayed peer session that acted or may have.
 
-    ``tool_names`` is the full, uncapped tool record when the caller has it; the
-    stored ``tools_summary`` is capped, so it is only the fallback. ``uncertain``
+    ``tool_names`` is the full, uncapped tool record when the caller has it, as
+    names or ``(name, action)`` pairs (``relay.acting``); the stored
+    ``tools_summary`` is capped and holds names only, so it is only the fallback,
+    and a tool that reads for some actions counts as acting there. ``uncertain``
     marks a record that may be missing calls (a partial stream, a restart): the
     owner is then told the session may have acted even if no acting tool is seen.
     ``ended`` and ``reason`` are the outcome about to be committed; callers queue
@@ -409,8 +411,14 @@ async def _execute(runner, request, sid, capture):
     telemetry = []
 
     async def on_event(event):
-        for name, _input in event.tool_uses():
-            telemetry.append({"name": name})
+        for name, args in event.tool_uses():
+            call = {"name": name}
+            # Kept for the owner-relay alert, where one tool can read or act by
+            # its action (relay._READ_ACTIONS); only a string is kept.
+            action = args.get("action") if isinstance(args, dict) else None
+            if isinstance(action, str):
+                call["action"] = action
+            telemetry.append(call)
         # Never raises and never awaits: an exception here kills the child, and a
         # slow callback stalls the stream. The one database write goes to a task.
         if capture.observe(event):
@@ -551,7 +559,11 @@ async def _finalize(runner, request, result, state, capture):
             await _notify_owner_relay(
                 runner._session_manager.db,
                 result.session_id,
-                [t.get("name") for t in result.tools_called or () if isinstance(t, dict)],
+                [
+                    (t.get("name"), t.get("action"))
+                    for t in result.tools_called or ()
+                    if isinstance(t, dict)
+                ],
                 # A launched run that did not succeed may have stopped before its
                 # stream was read to the end, so its tool record may be missing calls.
                 uncertain=bool(

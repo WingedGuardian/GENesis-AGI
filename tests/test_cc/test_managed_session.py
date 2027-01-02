@@ -1429,13 +1429,16 @@ async def test_usage_and_totals_land_in_one_statement(db, native, monkeypatch):
 
 
 async def _relay_run(db, native, tool_names, *, report=None, **changes):
+    """Each entry is a tool name, or a (name, input) pair for a call whose input
+    matters."""
     from genesis.cc.types import StreamEvent
 
     runner, _, invoker = native
+    calls = [(entry, {}) if isinstance(entry, str) else entry for entry in tool_names]
     raw = {
         "type": "assistant",
         "message": {
-            "content": [{"type": "tool_use", "name": name, "input": {}} for name in tool_names]
+            "content": [{"type": "tool_use", "name": name, "input": args} for name, args in calls]
         },
     }
 
@@ -1485,6 +1488,56 @@ async def test_relayed_session_that_acted_sends_one_owner_alert(db, native):
 async def test_no_owner_alert_without_relay_or_outbound_tool(db, native, tools, changes):
     _, rows = await _relay_run(db, native, tools, **changes)
     assert rows == []
+
+
+_QUESTION_ONLY_TOOLS = [
+    "mcp__genesis-health__direct_session_list",
+    "mcp__genesis-health__follow_up_list",
+    "mcp__genesis-health__settings_list",
+    "mcp__genesis-health__update_history_recent",
+    "ListAgents",
+    "mcp__genesis-memory__observation_write",
+    ("mcp__genesis-health__ego_decision", {"action": "list"}),
+]
+
+
+async def test_a_relayed_session_that_only_read_sends_no_owner_alert(db, native):
+    """Reads, lookups and Genesis's own notes are not acting (#5197)."""
+    _, rows = await _relay_run(db, native, _QUESTION_ONLY_TOOLS, owner_relay=True)
+    assert rows == []
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        ("mcp__genesis-health__ego_decision", {"action": "record", "content": "x"}),
+        "mcp__genesis-memory__reference_store",
+        "mcp__genesis-health__follow_up_create",
+        "mcp__genesis-memory__procedure_store",
+        "mcp__genesis-outreach__outreach_send",
+    ],
+)
+async def test_reads_plus_one_act_still_send_exactly_one_alert(db, native, call):
+    sid, rows = await _relay_run(db, native, [*_QUESTION_ONLY_TOOLS, call], owner_relay=True)
+    name = (call if isinstance(call, str) else call[0]).rsplit("__", 1)[-1]
+    assert len(rows) == 1
+    assert rows[0]["message"].startswith(
+        f"[{sid[:8]}] Acted on your behalf via alpha: used {name}; ended "
+    )
+
+
+async def test_the_stored_summary_counts_a_ruling_lookup_as_acting(db, native):
+    """The capped stored summary keeps tool names, not inputs, so a path that has
+    only the summary (boot reconciliation, the idle reaper) counts ego_decision
+    as acting even when the call only listed rulings (#5197)."""
+    from genesis.cc.managed_session import _notify_owner_relay
+
+    ego_list = ("mcp__genesis-health__ego_decision", {"action": "list"})
+    sid, rows = await _relay_run(db, native, [ego_list], owner_relay=True)
+    assert rows == []
+    assert await _notify_owner_relay(db, sid) is True
+    (message,) = await (await db.execute("SELECT message FROM pending_outreach")).fetchone()
+    assert "used ego_decision" in message
 
 
 async def test_a_failed_owner_alert_is_retried_not_dropped(db, native, monkeypatch):

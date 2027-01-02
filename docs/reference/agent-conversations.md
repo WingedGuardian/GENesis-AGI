@@ -115,13 +115,20 @@ session that receives a relayed request needing action replies that it must be
 resent with `profile: "interact"`, or, when the autonomy level does not allow
 `interact`, that it cannot be done at this level. Neither is a refusal.
 
-When a relayed session used any tool outside a short read-only set, finalization
-queues one alert to the owner, on the install's alert channel:
+When a relayed session used a tool that counts as acting, finalization queues one
+alert to the owner, on the install's alert channel:
 `[<session>] Acted on your behalf via <peer>: used <tools>; ended <outcome>.`
-followed by the session's own summary, quoted and cut to 200 characters. A tool
-not on the read-only set counts as acting, so a newly added tool alerts by
-default. The alert reads the full tool record, not the stored summary (which
-keeps only the first 100 calls). A session whose record may be incomplete (a
+followed by the session's own summary, quoted and cut to 200 characters. Reads
+and lookups do not count, and neither does Genesis noting an observation
+(`observation_write`). Recording a ruling, storing a reference, creating a task,
+storing a learned procedure (`procedure_store` can overwrite one) or a memory
+(`memory_store` can retire one), writing a file, running a shell (`Monitor`
+included), a skill or a sub-agent, and anything that reaches outside all count. `ego_decision` counts unless the call only lists rulings. A tool not
+on the read-only list (`_GENESIS_READ_ONLY` in `src/genesis/peers/relay.py`)
+counts as acting, so a newly added tool alerts by default, and a test fails
+until every Genesis MCP tool is classified. The alert reads the full tool record,
+not the stored summary (which keeps only the first 100 calls and no call inputs,
+so there `ego_decision` always counts). A session whose record may be incomplete (a
 partial stream, or one cut off by a restart and finished by boot reconciliation)
 alerts that it may have acted. Alerts are exempt from the daily notification
 budget and quiet hours but not from duplicate suppression, so the session id
