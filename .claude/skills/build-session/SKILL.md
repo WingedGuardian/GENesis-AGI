@@ -342,6 +342,16 @@ OpenSpec; the notices are in `.claude/skills/spec-session/references/`.)
   `<spec stem>.approved.analysis.md`, checks every premise in the spec's
   `Premise checks` and `Decided` sections that a read or a probe changing
   nothing can settle, and writes its own plan in plan mode.
+- The plan settles how the change is made, completely, including what already
+  exists that the change plugs into.
+- A plan is written only in the plans folder (`~/.claude/plans` unless
+  `GENESIS_PLANS_DIR` says otherwise). A plan that carries out a spec names it
+  in its header as `spec: <spec file name>`; any other plan says `spec: none`
+  and the reason (the skip-list entry, or the owner's words).
+- When the plan changes what a spec's public issue describes, update the
+  issue, after the privacy scrub every public text gets.
+- Before answering what is waiting to be built, call the `spec_list` tool and
+  answer from it.
 - Each plan part names the spec ids it delivers (ids only, never their text)
   and one line saying what will be observably true when it is done. Each part
   ends in a commit whose required review names the spec and the plan in its

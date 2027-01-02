@@ -150,7 +150,7 @@ def _pr_pipeline(*, now: datetime) -> dict:
     age_s = int((now - computed).total_seconds())
 
     cfg = pulse_cfg.load_config()
-    ttl_s = max(86400, pulse_cfg.knob_int(cfg, "min_interval_minutes") * 60 * 2)
+    ttl_s = pulse_cfg.pulse_cache_ttl_s(cfg)
     # A FUTURE `computed_at` is the same defect the detector already fixed on
     # its own record, arriving one module out: a negative age is never greater
     # than the TTL, so the freshness gate passes and this part reports a live
