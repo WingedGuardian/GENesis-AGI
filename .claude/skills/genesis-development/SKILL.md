@@ -233,6 +233,14 @@ build-session's Generalizability Gate allows a documented operator step for a
 one-time privileged host action no session can run (packages, sudoers,
 firmware). It never covers a setting or a config file.
 
+### Where specs, plans and handoffs go
+
+A multi-purpose session follows the spec and build rules for the work in
+hand. Specs go only in the specs folder (`~/.genesis/output/specs`, created
+with `python3 scripts/spec_header.py new`), plans only in the plans folder
+(`~/.claude/plans`), and handoffs only in the handoffs folder
+(`~/.genesis/output/handoffs`).
+
 ### PR readiness and mode
 
 **Finish the work and clear blockers to entering review BEFORE opening a PR.**
