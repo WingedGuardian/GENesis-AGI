@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 # Confidence-vs-reality gap on ok cells that flags a domain as miscalibrated.
 _GAP_FLOOR = 0.15
 _TOP_N = 5
+_STATED_WINDOW_DAYS = 28
 
 
 def _readable(cell: dict) -> str:
@@ -56,6 +57,19 @@ async def _impl_calibration_status(domain: str = "", include_history: bool = Fal
 
     db = _service._db
     from genesis.db.crud import calibration_cells as cc_crud
+    from genesis.db.crud import ledger_predictions as lp_crud
+
+    window = await lp_crud.stated_share_window(db, window_days=_STATED_WINDOW_DAYS)
+    total_pred = window["total"]
+    stated_pred = window["stated"]
+    stated_fields = {
+        "stated_share": (stated_pred / total_pred) if total_pred else None,
+        "stated_numerator": stated_pred,
+        "stated_denominator": total_pred,
+        "stated_window_days": window["window_days"],
+        "stated_window_mature": window["mature"],
+        "stated_scope": window["scope"],
+    }
 
     cells = await cc_crud.list_cells(db, domain=domain or None)
     if not cells:
@@ -69,6 +83,7 @@ async def _impl_calibration_status(domain: str = "", include_history: bool = Fal
                 "tool_call_outcomes — expected until predictions cross their "
                 "deadlines and get graded."
             ),
+            **stated_fields,
         }
 
     # Miscalibration ranking: ok cells only (thin/unknown are never ranked —
@@ -119,6 +134,7 @@ async def _impl_calibration_status(domain: str = "", include_history: bool = Fal
         "overconfident_domains": overconfident,
         "underconfident_domains": underconfident,
         "earnback": await _earnback_evidence(db),
+        **stated_fields,
         "note": (
             "Read-only. thin/unknown cells carry escalation phrasing by design "
             "— never treat them as a usable percentage. Rankings use the "
