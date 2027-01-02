@@ -2920,6 +2920,11 @@
             "default": 50000,
             "type": "integer",
             "description": "Maximum characters per URL (default 50000 ≈ 12k tokens)."
+          },
+          "offset": {
+            "default": 0,
+            "description": "Character offset to start reading from (default 0). When a\nfetch is truncated, ``total_chars`` reports the full length and\n``offset`` returns the remainder.",
+            "type": "integer"
           }
         }
       },
@@ -5600,7 +5605,7 @@
     {
       "name": "recon_github_read",
       "title": "Recon Github Read",
-      "description": "Inspect GitHub repository metadata, a recursive tree, or one file.\n\nRead-only operations: ``repository``, ``tree``, and ``file``. File content\nis decoded as UTF-8 and capped at max_chars (1..100000); the response says\nwhen it was truncated and provides the exact total plus GitHub URLs.",
+      "description": "Inspect GitHub repository metadata, a recursive tree, or one file.\n\nRead-only operations: ``repository``, ``tree``, and ``file``. File content\nis decoded as UTF-8 and sliced from offset (default 0) up to max_chars\n(1..100000); the response says when more content remains and provides the\nexact total plus GitHub URLs.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -5622,6 +5627,10 @@
           },
           "max_chars": {
             "default": 50000,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
             "type": "integer"
           }
         },

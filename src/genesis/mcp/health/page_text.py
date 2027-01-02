@@ -33,12 +33,15 @@ _NOT_PAGE_TEXT = frozenset(
         "links",
         "provenance",
         "results",
+        "soft_block",
         "status_code",
         "tls_verified",
+        "total_chars",
         "truncated",
         "url",
         "video_caption",
         "video_tls_verified",
+        "video_transcript_total_chars",
         "video_transcript_truncated",
     }
 )

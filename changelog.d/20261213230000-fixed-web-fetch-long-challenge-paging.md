@@ -1,0 +1,1 @@
+- web_fetch offset paging no longer returns a long anti-bot challenge page as content: challenge phrases a long page merely quotes need a second signal, the tool description keeps its prefer-web_fetch guidance within the description cap, and every fetch rung classifies its full text before windowing.

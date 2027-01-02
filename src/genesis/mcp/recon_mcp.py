@@ -725,12 +725,14 @@ async def recon_github_read(
     path: str = "",
     ref: str = "",
     max_chars: int = 50000,
+    offset: int = 0,
 ) -> dict:
     """Inspect GitHub repository metadata, a recursive tree, or one file.
 
     Read-only operations: ``repository``, ``tree``, and ``file``. File content
-    is decoded as UTF-8 and capped at max_chars (1..100000); the response says
-    when it was truncated and provides the exact total plus GitHub URLs.
+    is decoded as UTF-8 and sliced from offset (default 0) up to max_chars
+    (1..100000); the response says when more content remains and provides the
+    exact total plus GitHub URLs.
     """
     if not _GITHUB_REPO_RE.fullmatch(repository):
         return {"ok": False, "error": "repository must be owner/name"}
@@ -738,6 +740,8 @@ async def recon_github_read(
         return {"ok": False, "error": "operation must be repository, tree, or file"}
     if not 1 <= max_chars <= 100000:
         return {"ok": False, "error": "max_chars must be 1..100000"}
+    if isinstance(offset, bool) or offset < 0:
+        return {"ok": False, "error": "offset must be >= 0"}
     if operation == "file" and not path.strip("/"):
         return {"ok": False, "error": "path is required for file reads"}
     if "\x00" in ref or "\x00" in path:
@@ -898,8 +902,8 @@ async def recon_github_read(
         "size": payload.get("size"),
         "html_url": payload.get("html_url"),
         "download_url": payload.get("download_url"),
-        "content": decoded[:max_chars],
-        "truncated": len(decoded) > max_chars,
+        "content": (window := decoded[offset : offset + max_chars]),
+        "truncated": offset + len(window) < len(decoded),
         "total_chars": len(decoded),
     }
 
