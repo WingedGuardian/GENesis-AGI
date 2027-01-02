@@ -84,6 +84,8 @@ EXPECTED_TABLES = [
     "ego_proposal_revisions",  # ego lifecycle PR-4: prior-value audit trail for versioned revision (dark)
     "ego_continuous_windows",
     "ego_continuous_turns",
+    "ego_window_digests",
+    "ego_window_digest_deliveries",
     "marketing_prospects",  # marketing cold-send substrate: owner-curated cold-outreach target inventory
     "topics",  # topic store: one row per thing a name can mean
     "topic_names",  # topic store: normalised name -> topic, one row per sense
