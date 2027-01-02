@@ -47,6 +47,8 @@ OTHER_HEAD = "2" * 40
 CREATED = "2026-01-10T00:00:00Z"  # this PR (#20) was opened then
 BEFORE = "2026-01-09T00:00:00Z"
 AFTER = "2026-01-11T00:00:00Z"
+#: The login that opened the rebuild (#20). No other row in the default seed uses it.
+BUILDER = "builder"
 
 _SECTION = (
     "## Rework\n"
@@ -76,9 +78,15 @@ def _ack(
     updated: str | None = None,
     body: str = "## Rework acknowledgement\nI read the spec and will rebuild it.",
 ) -> dict:
-    row = {"login": login, "association": association, "body": body, "created": created}
-    if updated is not None:
-        row["updated"] = updated  # never read: the gate judges by creation time
+    # The last edit. The gate judges by creation time; only an acknowledgement
+    # credited because its author opened the rebuild must also be unedited since.
+    row = {
+        "login": login,
+        "association": association,
+        "body": body,
+        "created": created,
+        "updated": created if updated is None else updated,
+    }
     return row
 
 
@@ -95,9 +103,11 @@ def rebuild(monkeypatch):
         timeline: dict | None = None,
         commits: tuple[str, ...] = (HEAD,),
         spec: bool = True,
+        author: str = BUILDER,
     ):
         monkeypatch.setenv("_TEST_GH_PR_BODY", body)
         monkeypatch.setenv("_TEST_GH_PR_CREATED_AT", CREATED)
+        monkeypatch.setenv("_TEST_GH_PR_AUTHOR", author)
         monkeypatch.setenv(
             "_TEST_GH_REWORK_SENT_BACK",
             _sent_back((10, OLD_HEAD, "CLOSED")) if sent_back is None else sent_back,
@@ -487,6 +497,7 @@ def test_18h_crlf_body_parses(rebuild):
 
 
 def _seed_merge(monkeypatch, *, acks):
+    monkeypatch.setenv("_TEST_GH_PR_AUTHOR", BUILDER)
     monkeypatch.setenv("_TEST_GH_REWORK_SENT_BACK", _sent_back((10, OLD_HEAD, "CLOSED")))
     monkeypatch.setenv("_TEST_GH_REWORK_ACK", json.dumps({"10": [_spec(), *acks]}))
     monkeypatch.setenv("_TEST_GH_REWORK_TIMELINE", "{}")
@@ -1092,7 +1103,8 @@ def test_54_a_devin_aside_line_before_the_heading_is_accepted(rebuild):
     state, msg = _check()
     assert state == G.REWORK_OK, msg
     assert G._rework_is_ack("(aside)\n## Rework acknowledgement\nok")
-    assert not G._rework_is_ack("(aside) note\n\n## Rework acknowledgement\nok")
+    # Any leading plain paragraph is skipped now, not only `(aside)` (#6074).
+    assert G._rework_is_ack("(aside) note\n\n## Rework acknowledgement\nok")
 
 
 def test_55_a_label_led_bullet_under_a_field_is_its_value():
@@ -1229,3 +1241,467 @@ def test_62b_the_qualifier_is_form_only_its_meaning_is_not_judged(heading, kind)
 )
 def test_63_qualified_ack_under_aside_setext_or_another_dash_counts(body):
     assert G._rework_heading_comment(body, "rework acknowledgement")
+
+
+# ── 64+: #6074, a greeting-first spec and the builder's own acknowledgement ──
+
+_GREETING_SPEC = (
+    "Thanks for the work on this, and sorry for the long wait.\n\n"
+    "## Rework spec\nKeep the core; delete the rest."
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Hi, thanks for this.\n\n## Rework spec\nx",
+        "Hi.\n\nA second paragraph.\n\n## Rework spec\nx",
+        "(aside)\n\nThanks.\n\n## Rework spec\nx",
+        "Thanks.\n\nRework spec\n-----------\nx",
+        "<!-- note -->\nHi.\n\n## Rework spec\nx",
+        "| a | b |\n|---|---|\n\n## Rework spec\nx",
+    ],
+    ids=["one-para", "two-paras", "aside-then-para", "setext", "comment-then-para", "table"],
+)
+def test_64_plain_paragraphs_before_the_heading_are_skipped(body):
+    assert G._rework_heading_comment(body, "rework spec")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "- item\n\n## Rework spec\nx",
+        "> quoted\n\n## Rework spec\nx",
+        "```\ncode\n```\n\n## Rework spec\nx",
+        "    indented code\n\n## Rework spec\nx",
+        "<div>raw</div>\n\n## Rework spec\nx",
+        "Hi.\n\n***\n\n## Rework spec\nx",
+        "# Title\n\n## Rework spec\nx",
+        "### Notes\n\n## Rework spec\nx",
+        "Hi.\n\n- ## Rework spec\nx",
+        "- ## Rework spec\nx",
+        "- Hi\n\n  ## Rework spec\n  x",
+        "Hi.\n\n# Rework spec\nx",
+    ],
+    ids=[
+        "list", "quote", "fence", "indented-code", "raw-html", "rule", "h1-first",
+        "h3-first", "heading-in-list-after-para", "heading-in-list", "heading-in-item",
+        "level-one",
+    ],
+)
+def test_65_anything_but_a_plain_paragraph_before_the_heading_is_not_read(body):
+    assert not G._rework_heading_comment(body, "rework spec")
+
+
+@pytest.mark.parametrize("association", ["CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR"])
+def test_66_a1_the_6042_shape_passes_with_no_override(rebuild, association):
+    """A-1: #5941/#6042's structure and timeline, synthetic logins. A maintainer's
+    send-back opens with a greeting, the contributor who will build acknowledges it,
+    then opens the rebuild. The login's case differs, as GitHub logins may."""
+    spec = _spec(_GREETING_SPEC)
+    ack = _ack(
+        "2026-01-09T12:00:00Z", login="Example-Contributor", association=association
+    )
+    rebuild(acks=[spec, ack], spec=False, author="example-contributor")
+    state, msg = _check()
+    assert state == G.REWORK_OK, msg
+
+
+def test_67_another_non_maintainers_acknowledgement_still_blocks(rebuild):
+    rebuild(acks=[_ack(login="drive-by", association="CONTRIBUTOR")], author="builder")
+    state, msg = _check()
+    assert state == G.REWORK_BLOCK
+    assert "or this PR's author" in msg
+
+
+def test_68_an_unreadable_author_with_only_a_non_maintainer_ack_cannot_verify(rebuild):
+    rebuild(acks=[_ack(login="builder", association="CONTRIBUTOR")], author="")
+    state, msg = _check()
+    assert state == G.REWORK_BLOCK
+    assert (
+        "could not verify — this PR's author could not be read, so PR #10's "
+        "acknowledgement from builder cannot be credited"
+    ) in msg
+
+
+def test_69_an_in_time_maintainer_ack_needs_no_author_read(rebuild):
+    """The author is read only when a maintainer's or bot's acknowledgement does not
+    already satisfy the rules, so an unreadable author changes nothing here."""
+    rebuild(
+        acks=[_ack(), _ack(login="builder", association="CONTRIBUTOR")],
+        author="__error__",
+    )
+    state, msg = _check()
+    assert state == G.REWORK_OK, msg
+
+
+def test_70_a_late_maintainer_ack_and_the_builders_with_the_author_unreadable(rebuild):
+    """SF-4: the maintainer's acknowledgement is too late and the builder's cannot be
+    credited, so the answer is could-not-verify, never "open a fresh PR"."""
+    rebuild(
+        acks=[_ack(AFTER), _ack(login="builder", association="CONTRIBUTOR")],
+        author="",
+    )
+    state, msg = _check()
+    assert state == G.REWORK_BLOCK
+    assert "this PR's author could not be read" in msg
+    assert "open a fresh PR after posting it" not in msg.split("Remedy:")[0]
+
+
+@pytest.mark.parametrize(
+    "created, expected",
+    [
+        ("2026-01-08T00:00:00Z", "predates its `## Rework spec`"),
+        (AFTER, "was created after this PR was opened"),
+    ],
+    ids=["before-the-spec", "after-the-rebuild"],
+)
+def test_71_the_builders_ack_keeps_the_time_rules(rebuild, created, expected):
+    rebuild(acks=[_ack(created, login="builder", association="CONTRIBUTOR")])
+    state, msg = _check()
+    assert state == G.REWORK_BLOCK
+    assert expected in msg
+
+
+def test_72_a_takeover_credits_the_rebuilds_author_not_the_old_prs(rebuild):
+    old_author = _ack(login="original-author", association="CONTRIBUTOR")
+    rebuild(acks=[old_author], author="taker")
+    assert _check()[0] == G.REWORK_BLOCK
+    rebuild(acks=[old_author, _ack(login="taker", association="CONTRIBUTOR")], author="taker")
+    state, msg = _check()
+    assert state == G.REWORK_OK, msg
+
+
+def test_73_the_builders_ack_after_a_greeting_counts_too(rebuild):
+    ack = _ack(
+        login="builder",
+        association="CONTRIBUTOR",
+        body="Thanks for the spec.\n\n## Rework acknowledgement\nI read it.",
+    )
+    rebuild(acks=[ack])
+    state, msg = _check()
+    assert state == G.REWORK_OK, msg
+
+
+def test_74_format_gap_a_paragraph_then_a_real_heading_reads_as_a_spec():
+    """Stated residual (owner-accepted): a maintainer comment that explains the
+    format in a paragraph and then shows a real heading is read. Examples belong
+    in a fenced code section, which is never read."""
+    explaining = "The spec uses this heading:\n\n## Rework spec\nthen the body."
+    assert G._rework_heading_comment(explaining, "rework spec")
+    fenced = "The spec uses this heading:\n\n```\n## Rework spec\n```\n"
+    assert not G._rework_heading_comment(fenced, "rework spec")
+
+
+# ── 75+: the advisory `rework-spec` row on the sent-back PR itself ────
+
+
+def _row_report(monkeypatch, capsys, *, sent_back, comments, pr="10"):
+    monkeypatch.setattr(G.subprocess, "run", ch._router())
+    ch._report_env(monkeypatch, scheduled=ch._scheduled_marker(HEAD))
+    monkeypatch.setenv("_TEST_GH_PR_BODY", "The original change.\n")
+    monkeypatch.setenv("_TEST_GH_PR_CREATED_AT", BEFORE)
+    monkeypatch.setenv("_TEST_GH_REWORK_SENT_BACK", sent_back)
+    monkeypatch.setenv("_TEST_GH_REWORK_ACK", json.dumps({pr: comments}))
+    monkeypatch.setenv("_TEST_GH_REWORK_TIMELINE", "{}")
+    monkeypatch.setenv("_TEST_GH_PR_COMMITS", json.dumps({"sha": HEAD, "parents": 1}))
+    rc = G.check_pr_report(pr, repo=REPO)
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    names = [ln.split(":", 1)[0].strip() for ln in lines if not ln.startswith(" ")]
+    row = next(ln for ln in lines if ln.startswith("rework-spec"))
+    i = lines.index(row)
+    detail = []
+    for ln in lines[i + 1 :]:
+        if not ln.startswith("  "):
+            break
+        detail.append(ln)
+    return rc, row, detail, names, out
+
+
+def _labelled(label: str | None = "needs-rework", num: int = 10) -> str:
+    row = {"number": num, "head": OLD_HEAD, "state": "OPEN"}
+    if label:
+        row["label"] = label
+    return json.dumps(row)
+
+
+def test_75_the_row_is_n_a_on_a_pr_that_was_not_sent_back(monkeypatch, capsys):
+    rc, row, detail, names, _ = _row_report(monkeypatch, capsys, sent_back="", comments=[])
+    assert row == "rework-spec    : n/a (not sent back)"
+    assert detail == []
+    assert names.index("rework-spec") == names.index("rework") + 1
+
+
+def test_76_a_greeting_first_spec_is_read_and_no_ack_yet(monkeypatch, capsys):
+    _, row, detail, _, _ = _row_report(
+        monkeypatch, capsys, sent_back=_labelled(), comments=[_spec(_GREETING_SPEC)]
+    )
+    assert row == (
+        "rework-spec    : ok (spec read, posted 2026-01-09; acknowledgement: none yet)"
+    )
+    joined = " ".join(d.strip() for d in detail)
+    assert "the rebuild's own author" in joined, detail
+    # The report bounds each detail line and cuts a long one in the middle.
+    assert not any("omitted" in d for d in detail), detail
+
+
+def test_77_the_row_names_the_acknowledgement_it_sees(monkeypatch, capsys):
+    ack = _ack("2026-01-09T12:00:00Z", login="builder", association="CONTRIBUTOR")
+    _, row, _, _, _ = _row_report(
+        monkeypatch, capsys, sent_back=_labelled(), comments=[_spec(), ack]
+    )
+    assert row == (
+        "rework-spec    : ok (spec read, posted 2026-01-09; "
+        "acknowledgement: builder (CONTRIBUTOR))"
+    )
+
+
+def test_78_an_ack_before_the_spec_is_named_as_such(monkeypatch, capsys):
+    ack = _ack("2026-01-08T00:00:00Z", login="builder", association="CONTRIBUTOR")
+    _, row, _, _, _ = _row_report(
+        monkeypatch, capsys, sent_back=_labelled(), comments=[_spec(), ack]
+    )
+    assert "acknowledgement: builder (CONTRIBUTOR) predates the spec" in row, row
+
+
+def test_79_an_unread_spec_is_advisory_and_counted(monkeypatch, capsys):
+    unread = _spec("- see below\n\n## Rework spec\nKeep the core.")
+    rc_unread, row, detail, _, out = _row_report(
+        monkeypatch, capsys, sent_back=_labelled(), comments=[unread]
+    )
+    assert row == (
+        "rework-spec    : advisory — no maintainer `## Rework spec` comment the gate reads"
+    )
+    joined = " ".join(d.strip() for d in detail)
+    assert "1 maintainer comment(s) carry a `## Rework spec` heading" in joined, detail
+    assert "first posted 2026-01-09" in joined, detail
+    rc_clean, _, _, _, _ = _row_report(monkeypatch, capsys, sent_back="", comments=[])
+    assert rc_unread == rc_clean, out
+
+
+def test_80_a_fenced_example_is_not_counted_as_an_unread_spec(monkeypatch, capsys):
+    example = _spec("Format:\n\n```\n## Rework spec\n```\n")
+    _, row, detail, _, _ = _row_report(
+        monkeypatch, capsys, sent_back=_labelled(), comments=[example]
+    )
+    assert row.startswith("rework-spec    : advisory"), row
+    assert not any("not read" in d for d in detail), detail
+
+
+def test_81_an_architecture_pending_pr_is_ok_with_no_spec(monkeypatch, capsys):
+    _, row, _, _, _ = _row_report(
+        monkeypatch, capsys, sent_back=_labelled("needs-architecture-session"), comments=[]
+    )
+    assert row == "rework-spec    : ok (architecture decision pending; no spec yet)"
+
+
+def test_82_both_labels_and_no_spec_is_still_advisory(monkeypatch, capsys):
+    both = _labelled("needs-architecture-session") + "\n" + _labelled("needs-rework")
+    _, row, _, _, _ = _row_report(monkeypatch, capsys, sent_back=both, comments=[])
+    assert row.startswith("rework-spec    : advisory"), row
+
+
+@pytest.mark.parametrize(
+    "sent_back, comments, expected",
+    [
+        ("__error__", [], "could not check — "),
+        (None, "__error__", "could not check — "),
+    ],
+    ids=["list-unreadable", "comments-unreadable"],
+)
+def test_83_unreadable_reads_say_could_not_check(monkeypatch, capsys, sent_back, comments, expected):
+    _, row, _, _, _ = _row_report(
+        monkeypatch,
+        capsys,
+        sent_back=_labelled() if sent_back is None else sent_back,
+        comments=comments,
+    )
+    assert row.startswith("rework-spec    : " + expected), row
+
+
+def test_84_a_crash_in_the_row_is_reported_and_never_changes_the_exit_code(
+    monkeypatch, capsys
+):
+    def boom(*_a, **_k):
+        raise RuntimeError("synthetic")
+
+    rc_ok, _, _, _, _ = _row_report(
+        monkeypatch, capsys, sent_back=_labelled(), comments=[_spec()]
+    )
+    monkeypatch.setattr(G, "_rework_spec_times", boom)
+    rc, row, _, _, _ = _row_report(
+        monkeypatch, capsys, sent_back=_labelled(), comments=[_spec()]
+    )
+    assert row == "rework-spec    : could not check — the row raised RuntimeError"
+    assert rc == rc_ok
+
+
+@pytest.mark.parametrize(
+    "sent_back, comments",
+    [
+        ("", []),
+        (_labelled(), [_spec(_GREETING_SPEC)]),
+        (_labelled(), [_spec("- x\n\n## Rework spec\ny")]),
+        (_labelled("needs-architecture-session"), []),
+        ("__error__", []),
+    ],
+)
+def test_85_the_row_never_says_block(monkeypatch, capsys, sent_back, comments):
+    """The queue sweep counts a row value starting `BLOCK — ` as blocking, and a
+    reader skimming the report would too: this row never blocks, so it never says so."""
+    _, row, detail, _, _ = _row_report(
+        monkeypatch, capsys, sent_back=sent_back, comments=comments
+    )
+    assert "block" not in (row + "\n".join(detail)).lower(), (row, detail)
+
+
+def test_86_a_spent_deadline_on_the_author_read_is_named(rebuild, monkeypatch):
+    """Review finding (SF-2): the author read must let an expired merge deadline
+    reach the wrapper, as the comment read does, so the row names the deadline
+    rather than an unreadable author."""
+    rebuild(acks=[_ack(login="builder", association="CONTRIBUTOR")])
+    monkeypatch.delenv("_TEST_GH_PR_AUTHOR")
+    calls = _no_subprocess(monkeypatch)
+    G._merge_deadline = time.monotonic() - 1
+    state, msg = _check()
+    assert state == G.REWORK_BLOCK
+    assert "the merge-gate deadline passed while reading this PR's author" in msg
+    assert calls == []
+
+
+def test_87_an_unread_architecture_decision_is_advisory(monkeypatch, capsys):
+    """Review finding (SF-1): on an architecture PR the owner's decision is the
+    spec, so one posted in a form the gate cannot read is not "no spec yet"."""
+    unread = _spec("Decision:\n\n- keep A\n\n## Rework spec\nKeep A.")
+    _, row, detail, _, _ = _row_report(
+        monkeypatch, capsys, sent_back=_labelled("needs-architecture-session"),
+        comments=[unread],
+    )
+    assert row.startswith("rework-spec    : advisory"), row
+    assert any("maintainer comment(s)" in d for d in detail), detail
+
+
+def test_88_the_row_names_a_maintainers_acknowledgement_first(monkeypatch, capsys):
+    """Review note: a drive-by acknowledgement posted first is not the one shown
+    when a maintainer's exists."""
+    drive_by = _ack("2026-01-09T06:00:00Z", login="drive-by", association="NONE")
+    owner = _ack("2026-01-09T12:00:00Z")
+    _, row, _, _, _ = _row_report(
+        monkeypatch, capsys, sent_back=_labelled(), comments=[_spec(), drive_by, owner]
+    )
+    assert "acknowledgement: maintainer (OWNER))" in row, row
+
+
+def test_89_a_deleted_author_identifies_nobody(rebuild):
+    """Security review: GitHub shows every deleted account as `ghost`, so a deleted
+    rebuild author would match any other deleted account's acknowledgement."""
+    rebuild(acks=[_ack(login="ghost", association="NONE")], author="ghost")
+    state, msg = _check()
+    assert state == G.REWORK_BLOCK
+    assert "this PR's author could not be read" in msg
+
+
+def test_90_a_comment_that_never_says_rework_is_not_parsed(monkeypatch):
+    """Security review: anyone can comment on a public PR and the parser is
+    super-linear on some hostile bodies, so a comment with no "rework" in it is
+    answered without a parse."""
+    calls = []
+    real = G._rework_markdown
+
+    def counting():
+        calls.append(1)
+        return real()
+
+    monkeypatch.setattr(G, "_rework_markdown", counting)
+    assert not G._rework_heading_comment("<!-- " * 2000, "rework spec")
+    assert not G._rework_has_spec_heading("<!-- " * 2000)
+    assert calls == []
+    assert G._rework_heading_comment("Hi.\n\n## REWORK spec\nx", "rework spec")
+    assert calls
+
+
+@pytest.mark.parametrize(
+    "updated",
+    [AFTER, "", None],
+    ids=["edited-after-the-rebuild-opened", "edit-time-empty", "edit-time-missing"],
+)
+def test_91_an_author_ack_edited_after_the_rebuild_opened_blocks(rebuild, updated):
+    """Owner ruling (2027-01-02): an acknowledgement credited only because its author
+    opened the rebuild counts as it stood when the rebuild opened. An edit time that
+    does not parse counts as an edit after."""
+    ack = _ack(login="builder", association="CONTRIBUTOR", updated=AFTER)
+    if updated is None:
+        del ack["updated"]
+    else:
+        ack["updated"] = updated
+    rebuild(acks=[ack])
+    state, msg = _check()
+    assert state == G.REWORK_BLOCK
+    assert "by this PR's author was edited after this PR was opened" in msg
+
+
+def test_92_an_author_ack_edited_before_the_rebuild_opened_counts(rebuild):
+    ack = _ack(BEFORE, login="builder", association="CONTRIBUTOR", updated=CREATED)
+    rebuild(acks=[ack])
+    state, msg = _check()
+    assert state == G.REWORK_OK, msg
+
+
+def test_93_a_maintainers_ack_edited_after_still_counts_by_creation(rebuild):
+    rebuild(acks=[_ack(updated=AFTER)])
+    state, msg = _check()
+    assert state == G.REWORK_OK, msg
+
+
+def test_94_a_late_unedited_author_ack_still_gets_the_time_message(rebuild):
+    rebuild(acks=[_ack(AFTER, login="builder", association="CONTRIBUTOR")])
+    state, msg = _check()
+    assert state == G.REWORK_BLOCK
+    assert "was created after this PR was opened" in msg
+
+
+@pytest.mark.parametrize("updated", ["garbage", "2026-01-09T12:00:00"], ids=["garbage", "naive"])
+def test_95_an_unreadable_edit_time_counts_as_an_edit_after(rebuild, updated):
+    rebuild(acks=[_ack(login="builder", association="CONTRIBUTOR", updated=updated)])
+    state, msg = _check()
+    assert state == G.REWORK_BLOCK
+    assert "or its edit time could not be read" in msg
+
+
+def test_96_one_unedited_author_ack_is_enough(rebuild):
+    edited = _ack(login="builder", association="CONTRIBUTOR", updated=AFTER)
+    clean = _ack(login="builder", association="CONTRIBUTOR")
+    rebuild(acks=[edited, clean])
+    state, msg = _check()
+    assert state == G.REWORK_OK, msg
+
+
+def test_97_the_comment_read_asks_github_for_the_edit_time(monkeypatch):
+    """The seam bypasses the command, so pin the field the edit rule reads: without
+    it every real author acknowledgement would read as edited."""
+    seen = []
+
+    def fake_run(argv, **_kw):
+        seen.append(argv)
+        raise RuntimeError("stop after recording the command")
+
+    monkeypatch.delenv("_TEST_GH_REWORK_ACK")
+    monkeypatch.setattr(G.subprocess, "run", fake_run)
+    rows, _why = G._rework_ack_comments(10, REPO)
+    assert rows is None
+    jq = seen[0][seen[0].index("--jq") + 1]
+    assert "updated: .updated_at" in jq
+    assert "created: .created_at" in jq
+
+
+def test_98_a_read_spec_with_no_readable_time_is_not_ok(monkeypatch, capsys):
+    """Second-model review: the rework row refuses every rebuild against a spec
+    whose posting time does not parse, so the row must not call it ok."""
+    spec = _spec(_GREETING_SPEC)
+    spec["created"] = "not a time"
+    _, row, _, _, _ = _row_report(monkeypatch, capsys, sent_back=_labelled(), comments=[spec])
+    assert row == (
+        "rework-spec    : could not check — a spec is read, but its posting time "
+        "could not be read"
+    )

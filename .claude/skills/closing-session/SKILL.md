@@ -755,8 +755,8 @@ GitHub failure by retargeting a PR that was fine.
 | `scheduled-claude` | `n/a (scoped to the public repo only)` | Neither pass nor block — the gate does not apply to this repo. |
 | `scheduled-claude` | `ok (<kind> carried from <anc>, <check> green at head)` | A pass on a CARRIED-FORWARD review. It is not a review made at head; do not describe it as one. |
 | `review-body` / `inline-findings` | `BLOCK` | Unresolved findings → step 3. |
-| `rework` | `BLOCK — rebuild of sent-back PR(s) … rework contract unmet` | The PR rebuilds a PR sent back for rework (a `Replaces: #N` or `Supersedes: #N` field line in its body names one, or its commits contain one's head; prose such as "this replaces #N" is never read as a declaration, and a referenced issue never counts). Every reader works on the body as it renders, parsed as CommonMark (markdown-it-py): code blocks, raw HTML, HTML comments and blockquotes never declare, never fill a field, and never count as a heading. Any later heading, `###` or setext included, ends the `## Rework` section. Prose in a later paragraph is never a field's value. A body declaring more than five replaced PRs blocks without reading them; the owner's override covers that case. The detail lines name each missing item: a maintainer's `## Rework spec` comment on the old PR (a `needs-architecture-session` PR without one has an undecided design and is not rebuilt); a comment on the old PR that opens with `## Rework acknowledgement` (US spelling too), optionally followed by a qualifier set off by punctuation such as `(builder, 2026-10-06)`; the same holds for the spec heading (a heading continued by a bare word, such as "acknowledgement needed", does not count, and a qualifier's meaning is not judged, so read it; an `(aside)` first line, required on a Devin-built PR, is allowed), created before this PR opened; or a line of this PR's `## Rework` section (`Replaces:`, `Split:`, `Kept / deleted / reshaped as the spec asked:`, `Deviations:`, `Questions answered:`). The gate counts an acknowledgement only from an OWNER, MEMBER or COLLABORATOR, or from the Devin bot; it does not check that the author is the builder. So an outside contributor's acknowledgement does not count: a maintainer posts it for them, quoting theirs. Ask the builder for the missing acknowledgement or section. An acknowledgement posted AFTER the rebuild opened can never satisfy the check, so a late one means a fresh PR or the override. The gate checks form only; you judge the substance. `# rework-override` passes it and is logged, but only with the owner's yes. |
-| `rework` | `BLOCK — could not verify — …`, or a detail line beginning `could not verify` | A declared rebuild whose PR body, timeline, acknowledgement, creation-time or commit read failed, or whose declared PR URL could not be checked against this repository. Re-run before acting, and do not override a transient read failure. One failure is permanent: GitHub returns at most 250 commits, so a rebuild with more cannot be verified by containment; that case takes the owner's `# rework-override`. |
+| `rework` | `BLOCK — rebuild of sent-back PR(s) … rework contract unmet` | The PR rebuilds a PR sent back for rework (a `Replaces: #N` or `Supersedes: #N` field line in its body names one, or its commits contain one's head; prose such as "this replaces #N" is never read as a declaration, and a referenced issue never counts). Every reader works on the body as it renders, parsed as CommonMark (markdown-it-py): code blocks, raw HTML, HTML comments and blockquotes never declare, never fill a field, and never count as a heading. Any later heading, `###` or setext included, ends the `## Rework` section. Prose in a later paragraph is never a field's value. A body declaring more than five replaced PRs blocks without reading them; the owner's override covers that case. The detail lines name each missing item: a maintainer's `## Rework spec` comment on the old PR (a `needs-architecture-session` PR without one has an undecided design and is not rebuilt); a comment on the old PR whose first heading is `## Rework acknowledgement` (US spelling too), optionally followed by a qualifier set off by punctuation such as `(builder, 2026-10-06)`; the same holds for the spec heading (a heading continued by a bare word, such as "acknowledgement needed", does not count, and a qualifier's meaning is not judged, so read it; plain paragraphs before the heading, such as a greeting or the `(aside)` line a Devin-built PR needs, are allowed, but a list, quote, code or rule before it, or a heading inside a list item, is not read), created before this PR opened; or a line of this PR's `## Rework` section (`Replaces:`, `Split:`, `Kept / deleted / reshaped as the spec asked:`, `Deviations:`, `Questions answered:`). The gate counts an acknowledgement from an OWNER, MEMBER or COLLABORATOR, from the Devin bot, or from the rebuild's own author (read from GitHub; when it cannot be read, a non-maintainer's acknowledgement gives "could not verify"), whose acknowledgement counts only as it stood when the rebuild opened: one edited afterwards does not count. Anyone else's does not count. Ask the builder for the missing acknowledgement or section. An acknowledgement posted AFTER the rebuild opened can never satisfy the check, so a late one means a fresh PR or the override. The gate checks form only; you judge the substance. `# rework-override` passes it and is logged, but only with the owner's yes. |
+| `rework` | `BLOCK — could not verify — …`, or a detail line beginning `could not verify` | A declared rebuild whose PR body, timeline, acknowledgement, creation-time, author or commit read failed, or whose declared PR URL could not be checked against this repository. Re-run before acting, and do not override a transient read failure. One failure is permanent: GitHub returns at most 250 commits, so a rebuild with more cannot be verified by containment; that case takes the owner's `# rework-override`. |
 | `rework` | `could not check — …` | Advisory, never a block: nothing is declared and a read that decides rebuild-ness failed. Re-run if the PR might be a rebuild. |
 | `rework` | `n/a (…)` / `ok (…)` | Not a rebuild, or a rebuild whose contract is present. A `NOTE` under `ok` names a replaced PR still open: its builder closes it when the last replacement opens. |
 | `verdict` | `N gate(s) would block` | Not ready. The count tells you how many lines above to act on. |
@@ -1190,7 +1190,11 @@ Named states:
        instruction.
 
      The comment is public, so scrub it as you would an issue (CLAUDE.md,
-     "Where deferred work goes").
+     "Where deferred work goes"). Then run `--check-pr <N>` on this PR and
+     read its `rework-spec` row: `ok (spec read ...)` means the gate reads the
+     spec, and `advisory` means it does not, so edit the comment until it does
+     (an edited comment keeps its creation time). Put format examples in
+     fenced code, which is never read.
   2. Apply `needs-rework`, creating it first if the repo lacks it
      (`gh label create needs-rework --description "Sent back for rework"`).
   3. Move the PR to draft (`gh pr ready <N> --undo`). If that fails, keep the
@@ -1544,7 +1548,9 @@ contributor's credit kept. It never promises commits on the contributor's branch
      fresh.
    - After that spec, and before the rebuild opens, a `## Rework acknowledgement` goes
      on the old PR through `scripts/contributor_comment.py`. A maintainer's
-     acknowledgement counts. It states the reading, the split and any change of order.
+     acknowledgement counts, and so does one by the rebuild's own author if it
+     is not edited after the rebuild opens. It
+     states the reading, the split and any change of order.
    - The rebuild's body carries `## Rework` with `Replaces:`, `Split:`,
      `Kept / deleted / reshaped as the spec asked:`, `Deviations:` and
      `Questions answered:`.
@@ -2833,12 +2839,12 @@ BEFORE proposing a merge. It runs the SAME check functions the enforcement gate 
 (mergeable → CI → main-settled → base-invariant → pin-receipts → e2e-plan *(advisory)* →
 known-gaps *(advisory)* → Codex-freshness → rounds *(advisory)* → delivery →
 scheduled-Claude-review → review-body → inline findings → main-reverts *(advisory)* →
-rework),
+rework → rework-spec *(advisory)*),
 so the two use the same checks. The merge arm checks review-body and inline
 findings before scheduled review, runs `rework` and then `delivery` last (waived
 only by the logged `# rework-override` and `# delivery-override`, each needing the
-owner's yes), blocks on none of the four advisory rows (it does not read
-`known-gaps` at all), and additionally applies the
+owner's yes), blocks on none of the five advisory rows (it does not read
+`known-gaps` or `rework-spec` at all), and additionally applies the
 `--match-head-commit` binding, which has no report row. The `known-gaps` row is the
 gate's reading of whether the body states its known gaps (a heading with only a
 comment under it counts as no section); when your own reading of the body differs, say so and go
