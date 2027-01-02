@@ -1440,7 +1440,10 @@ def test_76_a_greeting_first_spec_is_read_and_no_ack_yet(monkeypatch, capsys):
     assert row == (
         "rework-spec    : ok (spec read, posted 2026-01-09; acknowledgement: none yet)"
     )
-    assert any("the rebuild's own author" in d for d in detail), detail
+    joined = " ".join(d.strip() for d in detail)
+    assert "the rebuild's own author" in joined, detail
+    # The report bounds each detail line and cuts a long one in the middle.
+    assert not any("omitted" in d for d in detail), detail
 
 
 def test_77_the_row_names_the_acknowledgement_it_sees(monkeypatch, capsys):
@@ -1690,3 +1693,15 @@ def test_97_the_comment_read_asks_github_for_the_edit_time(monkeypatch):
     jq = seen[0][seen[0].index("--jq") + 1]
     assert "updated: .updated_at" in jq
     assert "created: .created_at" in jq
+
+
+def test_98_a_read_spec_with_no_readable_time_is_not_ok(monkeypatch, capsys):
+    """Second-model review: the rework row refuses every rebuild against a spec
+    whose posting time does not parse, so the row must not call it ok."""
+    spec = _spec(_GREETING_SPEC)
+    spec["created"] = "not a time"
+    _, row, _, _, _ = _row_report(monkeypatch, capsys, sent_back=_labelled(), comments=[spec])
+    assert row == (
+        "rework-spec    : could not check — a spec is read, but its posting time "
+        "could not be read"
+    )

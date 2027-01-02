@@ -17255,12 +17255,14 @@ def _check_rework_inner(
 
 
 #: Who may acknowledge a spec: printed under every labelled ``rework-spec`` row.
-_REWORK_ACK_WHO = (
-    "Who may acknowledge: a maintainer, an allowlisted bot, or the rebuild's own "
-    "author, in a comment headed `## Rework acknowledgement` posted after the spec "
-    "and before the rebuild opens (the rebuild author's must not be edited after the "
-    "rebuild opens)."
-)
+#: Short lines, because the report bounds each detail line and cuts the middle of
+#: a long one.
+_REWORK_ACK_WHO = "\n".join([
+    "Who may acknowledge: a maintainer, an allowlisted bot, or the rebuild's",
+    "own author, in a comment headed `## Rework acknowledgement` posted after",
+    "the spec and before the rebuild opens. The rebuild author's must not be",
+    "edited after the rebuild opens.",
+])
 
 
 def _rework_has_spec_heading(body: object) -> bool:
@@ -17341,7 +17343,11 @@ def _rework_spec_row(
             ]
         lines.append(_REWORK_ACK_WHO)
         return "advisory", "\n".join(lines)
-    posted = times[0].date().isoformat() if times else "at an unreadable time"
+    if not times:
+        # A spec is read but no posting time parses: the rework row refuses every
+        # rebuild against it, so this is no answer yet.
+        return "could not check", "a spec is read, but its posting time could not be read"
+    posted = times[0].date().isoformat()
     acks = sorted(
         (
             (stamp, r)
@@ -17354,7 +17360,7 @@ def _rework_spec_row(
     )
     bots = _rework_ack_bot_logins()
     after = sorted(
-        (pair for pair in acks if not times or pair[0] >= times[0]),
+        (pair for pair in acks if pair[0] >= times[0]),
         key=lambda pair: (
             not (
                 pair[1].get("association") in _MAINTAINER_ASSOCIATIONS
