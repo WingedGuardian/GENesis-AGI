@@ -9,10 +9,14 @@ the ``active`` mode that ``integrity_config`` reserved for Phase 1.
 
 Repairs (d0008 semantics, ported to the runtime's async plane):
 
-- **ghost point** (Qdrant point, no ``memory_metadata`` row): payload exported
-  to a date-stamped JSONL under ``~/.genesis/output/`` as a recovery net, then
-  the point is deleted from the collection it actually lives in, then any stray
-  SQLite rows keyed by the id are swept.
+- **ghost point** (Qdrant point, no ``memory_metadata`` row): deleted ONLY when
+  a completed delete of that id is on record (``delete_tombstones``) — a
+  confirmed leftover. Its payload is exported to a date-stamped JSONL under
+  ``~/.genesis/output/`` as a recovery net, then the point is deleted from the
+  collection it actually lives in, then any stray SQLite rows keyed by the id
+  are swept. A ghost with no delete on record may be a save whose metadata
+  write was lost: it is kept and listed (``lost_save_candidates``), and takes
+  none of the per-run repair budget. An open delete intent is left alone.
 - **lying mirror** (``embedding_status='embedded'``, no point): re-queued for
   re-embedding via ``pending_embeddings.requeue_for_reembed`` so the existing
   ``EmbeddingRecoveryWorker`` rebuilds the real vector on its normal cycle
@@ -136,6 +140,7 @@ def _export_ghosts(
                         "exported_at": now_iso,
                         "point_id": pid,
                         "collection": coll,
+                        "action": "confirmed_delete_leftover",
                         "payload": payload,
                     }
                 )
@@ -143,6 +148,60 @@ def _export_ghosts(
             )
             exported_ok.add(pid)
     return exported_ok
+
+
+async def _delete_record(db, pid: str) -> str:
+    """The delete record for *pid*: ``open``, ``completed`` or ``none``."""
+    if await delete_tombstones.has_open_tombstone(db, memory_id=pid):
+        return "open"
+    if await delete_tombstones.has_completed_tombstone(db, memory_id=pid):
+        return "completed"
+    return "none"
+
+
+async def _full_text_present(db, pid: str) -> bool:
+    cursor = await db.execute("SELECT 1 FROM memory_fts WHERE memory_id = ? LIMIT 1", (pid,))
+    return await cursor.fetchone() is not None
+
+
+async def _ids_with_full_text(db, ids: list[str]) -> set[str]:
+    """The subset of *ids* that still have a memory_fts row (one scan per chunk)."""
+    found: set[str] = set()
+    for i in range(0, len(ids), 500):
+        chunk = ids[i : i + 500]
+        cursor = await db.execute(
+            f"SELECT DISTINCT memory_id FROM memory_fts WHERE memory_id IN ({','.join('?' * len(chunk))})",  # noqa: S608 - placeholders only
+            chunk,
+        )
+        found.update(str(r[0]) for r in await cursor.fetchall())
+    return found
+
+
+async def _ids_with_metadata(db, ids: list[str]) -> set[str]:
+    """The subset of *ids* that have a memory_metadata row."""
+    found: set[str] = set()
+    for i in range(0, len(ids), 500):
+        chunk = ids[i : i + 500]
+        cursor = await db.execute(
+            f"SELECT memory_id FROM memory_metadata WHERE memory_id IN ({','.join('?' * len(chunk))})",  # noqa: S608 - placeholders only
+            chunk,
+        )
+        found.update(str(r[0]) for r in await cursor.fetchall())
+    return found
+
+
+async def _metadata_present(db, pid: str) -> bool:
+    cursor = await db.execute("SELECT 1 FROM memory_metadata WHERE memory_id = ?", (pid,))
+    return await cursor.fetchone() is not None
+
+
+async def _confirmed_leftover(db, pid: str) -> bool:
+    """Re-check, under the id lock, that *pid* is still a licensed delete: no
+    metadata, no full text (the memory may have been saved again), and a
+    completed record."""
+    if await _metadata_present(db, pid) or await _full_text_present(db, pid):
+        return False
+    return await _delete_record(db, pid) == "completed"
 
 
 async def run_reconcile(
@@ -316,7 +375,53 @@ async def run_reconcile(
             and str(created) < cutoff
         ]
 
-    # ── Per-run cap (ghosts first — pure cleanup; mirrors restore recall) ──
+    # ── Classify ghosts by the delete record: only a completed delete licenses
+    # removing a point. No record → a possible lost save, kept and listed.
+    # Each record set is read once, whatever the ghost count. ──
+    tombstone_lookup_failed = False
+    try:
+        open_ids = await delete_tombstones.open_tombstone_ids(db)
+        done_ids = await delete_tombstones.completed_tombstone_ids(db)
+        records = {
+            pid: "open" if pid in open_ids else "completed" if pid in done_ids else "none"
+            for pid, _ in ghosts
+        }
+    except Exception:
+        logger.warning("reconcile: delete-record lookup failed — no ghost deleted", exc_info=True)
+        tombstone_lookup_failed = True
+        records = {}
+    candidates = [pid for pid, _ in ghosts if records.get(pid) == "none"]
+    open_record_ghosts = sum(1 for r in records.values() if r == "open")
+    ghosts = [(pid, coll) for pid, coll in ghosts if records.get(pid) == "completed"]
+    # A licensed leftover whose full text is still there is kept and listed
+    # (it may have come back); sorting it out BEFORE the budget means kept
+    # leftovers can never take the slots mirror repair needs. The under-lock
+    # re-check below stays the final guard.
+    leftover_kept_fts: list[str] = []
+    full_text_lookup_failed = False
+    if ghosts:
+        try:
+            with_text = await _ids_with_full_text(db, [pid for pid, _ in ghosts])
+            # Metadata back as well means an ordinary memory, not a leftover:
+            # neither listed nor deleted (the snapshot above may be stale).
+            kept = [pid for pid, _ in ghosts if pid in with_text]
+            back = await _ids_with_metadata(db, kept) if kept else set()
+        except Exception:
+            logger.warning("reconcile: full-text lookup failed — no ghost deleted", exc_info=True)
+            full_text_lookup_failed = True
+            ghosts = []
+        else:
+            leftover_kept_fts = [pid for pid in kept if pid not in back]
+            ghosts = [(pid, coll) for pid, coll in ghosts if pid not in with_text]
+    if candidates:
+        logger.warning(
+            "reconcile: kept %d metadata-less point(s) with no delete on record "
+            "(possible lost saves)",
+            len(candidates),
+        )
+
+    # ── Per-run cap (leftovers first — pure cleanup; mirrors restore recall;
+    # listed candidates take none of it) ──
     capped = False
     work_budget = max(1, int(max_repairs_per_run))
     if len(ghosts) + len(mirrors) > work_budget:
@@ -336,6 +441,10 @@ async def run_reconcile(
     details: dict = {
         "ghost_sample": [pid for pid, _ in ghosts[:_SAMPLE_CAP]],
         "mirror_sample": [mid for mid, _ in mirrors[:_SAMPLE_CAP]],
+        # Full counts (the sample is capped); None = unknown, the lookup failed.
+        "lost_save_candidates": None if tombstone_lookup_failed else len(candidates),
+        "lost_save_sample": candidates[:_SAMPLE_CAP],
+        "open_record_ghosts": None if tombstone_lookup_failed else open_record_ghosts,
     }
     if truncated:
         details["mirrors_skipped_truncated"] = True
@@ -346,15 +455,7 @@ async def run_reconcile(
     deleted: list[str] = []
     if ghosts:
         now_iso = now_dt.isoformat()
-        # Export is a PRECONDITION for deletion: only ghosts whose payload we
-        # actually captured are eligible. A ghost whose export failed keeps its
-        # point (the only copy of its content) and is retried next run — never
-        # delete content the recovery net didn't preserve.
-        exported_ok = await asyncio.to_thread(
-            _export_ghosts, qdrant_client, ghosts, _export_path(export_dir, now_dt), now_iso
-        )
-        deletable = [(pid, coll) for pid, coll in ghosts if pid in exported_ok]
-        ghost_export_skipped = len(ghosts) - len(deletable)
+        export_path = _export_path(export_dir, now_dt)
 
         # Each ghost's point delete + stray-row sweep runs UNDER the per-id lock,
         # so the recovery worker (which may hold a 'pending' queue row for this id
@@ -363,8 +464,33 @@ async def run_reconcile(
         # metadata row by definition, so the sweep is a completeness no-op in the
         # normal case. Shared serialized connection, periodic commit, never rollback.
         try:
-            for i, (pid, coll) in enumerate(deletable, 1):
+            for i, (pid, coll) in enumerate(ghosts, 1):
                 async with memory_id_lock(pid):
+                    try:
+                        if not await _confirmed_leftover(db, pid):
+                            # metadata or full text came back, or the record changed.
+                            # A licensed leftover kept only because its full text is
+                            # still there is listed: it may be a deleted memory or one
+                            # that came back, and someone has to decide.
+                            if not await _metadata_present(db, pid) and await _full_text_present(
+                                db, pid
+                            ):
+                                leftover_kept_fts.append(pid)
+                            continue
+                    except Exception:
+                        logger.warning(
+                            "reconcile: delete-record re-check failed for %s", pid, exc_info=True
+                        )
+                        tombstone_lookup_failed = True
+                        continue
+                    # Export is a PRECONDITION for deletion, written only for a
+                    # point about to go: one whose payload could not be captured
+                    # keeps its point (the only copy) and is retried next run.
+                    if pid not in await asyncio.to_thread(
+                        _export_ghosts, qdrant_client, [(pid, coll)], export_path, now_iso
+                    ):
+                        ghost_export_skipped += 1
+                        continue
                     try:
                         await asyncio.to_thread(
                             qdrant_ops.delete_point, qdrant_client, collection=coll, point_id=pid
@@ -469,6 +595,12 @@ async def run_reconcile(
         details["tombstones_skipped_no_deleter"] = tombstones_skipped_no_deleter
     if tombstone_query_failed:
         details["tombstone_query_failed"] = True
+    details["leftover_kept_fts_present"] = None if full_text_lookup_failed else len(leftover_kept_fts)
+    details["leftover_kept_sample"] = leftover_kept_fts[:_SAMPLE_CAP]
+    if tombstone_lookup_failed:
+        details["tombstone_lookup_failed"] = True
+    if full_text_lookup_failed:
+        details["full_text_lookup_failed"] = True
     status = (
         "partial"
         if (
@@ -479,6 +611,8 @@ async def run_reconcile(
             or tombstones_failed
             or tombstones_skipped_no_deleter
             or tombstone_query_failed
+            or tombstone_lookup_failed
+            or full_text_lookup_failed
         )
         else "ok"
     )

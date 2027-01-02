@@ -86,6 +86,29 @@ class TestStoreDeleteTombstones:
         assert await dt.has_open_tombstone(db, memory_id="mem-ok") is False
 
 
+    @pytest.mark.asyncio
+    async def test_delete_refuses_when_its_intent_cannot_be_recorded(self, db, monkeypatch):
+        """No delete record → no delete: the reconcile could later mistake the
+        leftovers of an unrecorded delete for a lost save, or the reverse."""
+        await memory_crud.create(db, memory_id="mem-ni", content="keep me")
+        await memory_crud.create_metadata(db, memory_id="mem-ni", created_at="2026-03-11T12:00:00")
+
+        async def _boom(*a, **k):
+            raise RuntimeError("queue write failed")
+
+        monkeypatch.setattr(deferred_crud, "count_open_by_identity", _boom)
+        store = _store(db)
+        result = await store.delete("mem-ni")
+        assert result["deferred"] is True
+        assert result["tombstoned"] is False
+        assert result["intent_failed"] is True
+        store._qdrant.retrieve.assert_not_called()
+        store._qdrant.delete.assert_not_called()
+        assert await memory_crud.get_metadata(db, "mem-ni") is not None
+        rows = await db.execute_fetchall("SELECT 1 FROM memory_fts WHERE memory_id = 'mem-ni'")
+        assert len(rows) == 1
+
+
 class TestAtomicRequeueGuard:
     """requeue_for_reembed carries the metadata-exists + no-open-tombstone guard
     INSIDE each write statement — the cross-process close of the Codex R4 race."""

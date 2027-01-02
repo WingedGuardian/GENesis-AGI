@@ -199,3 +199,51 @@ async def test_prune_dry_run_reports_without_deleting(phase_kwargs):
     assert report["deprecated_edges_removed"] == 0
     cursor = await db.execute("SELECT COUNT(*) FROM memory_links")
     assert (await cursor.fetchone())[0] == 1  # not deleted
+
+
+
+# ── Pass 1 shares purge_orphans' orphan rule and grace ───────────────────────
+
+
+async def test_pass1_keeps_links_of_a_memory_with_full_text(phase_kwargs):
+    db = phase_kwargs["db"]
+    await _meta(db, "m1")
+    await db.execute(
+        "INSERT INTO memory_fts (memory_id, content, source_type, tags, collection) "
+        "VALUES ('lost', 'body', 'test', '', 'episodic_memory')"
+    )
+    await _link(db, "m1", "lost")
+    report = await run_link_repair(**phase_kwargs)
+    assert report["orphaned_removed"] == 0
+    rows = await db.execute_fetchall("SELECT COUNT(*) FROM memory_links")
+    assert rows[0][0] == 1
+
+
+async def test_pass1_spares_a_link_younger_than_an_hour(phase_kwargs):
+    from datetime import UTC, datetime
+
+    from genesis.db.crud import memory_links
+
+    db = phase_kwargs["db"]
+    await _meta(db, "m1")
+    await memory_links.create(
+        db, source_id="m1", target_id="in-flight", link_type="supports",
+        created_at=datetime.now(UTC).isoformat(),
+    )
+    report = await run_link_repair(**phase_kwargs)
+    assert report["orphaned_removed"] == 0
+    rows = await db.execute_fetchall("SELECT COUNT(*) FROM memory_links")
+    assert rows[0][0] == 1
+
+
+async def test_pass1_dry_run_counts_what_the_real_run_deletes(phase_kwargs):
+    db = phase_kwargs["db"]
+    await _meta(db, "m1")
+    await _link(db, "m1", "gone")
+    await _link(db, "gone", "m1")
+    phase_kwargs["dry_run"] = True
+    dry = await run_link_repair(**phase_kwargs)
+    phase_kwargs["dry_run"] = False
+    with patch("genesis.memory.graph.invalidate_graph_cache"):
+        real = await run_link_repair(**phase_kwargs)
+    assert dry["would_remove"] == real["orphaned_removed"] == 2

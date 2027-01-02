@@ -190,3 +190,37 @@ async def test_ingest_unit_surplus_pipeline_is_first_party():
 
     assert store.store.call_args.kwargs["origin_class"] == "first_party"
     assert upsert_mock.call_args.kwargs["origin_class"] == "first_party"
+
+
+
+async def test_replace_with_unrecorded_delete_names_the_failed_record(caplog):
+    """A delete that could not write its record touched nothing and nothing
+    drains it: the log says so instead of blaming the vector store."""
+    with caplog.at_level(logging.ERROR):
+        await _run_replace({"deferred": True, "tombstoned": False, "intent_failed": True})
+    messages = [r.getMessage() for r in caplog.records if "Stale-point cleanup" in r.getMessage()]
+    assert len(messages) == 1
+    assert "could not be written; the delete was not applied" in messages[0]
+    assert "vector store unavailable" not in messages[0]
+
+
+@pytest.mark.parametrize(
+    "result,wording",
+    [
+        ({"deferred": True}, "vector store unavailable"),
+        ({"deferred": True, "intent_failed": True}, "could not be written; the delete was not applied"),
+    ],
+)
+async def test_unnamed_point_cleanup_logs_a_deferred_delete(caplog, result, wording):
+    from genesis.memory.knowledge_ingest import _drop_unnamed_point
+
+    store = _mock_store()
+    store.delete = AsyncMock(return_value=result)
+    with patch(
+        "genesis.memory.knowledge_ingest.knowledge_crud.qdrant_point_named_elsewhere",
+        new_callable=AsyncMock, return_value=False,
+    ), caplog.at_level(logging.ERROR):
+        await _drop_unnamed_point(store, _mock_db(), "qid-x")
+    store.delete.assert_awaited_once_with("qid-x")
+    messages = [r.getMessage() for r in caplog.records if "qid-x" in r.getMessage()]
+    assert len(messages) == 1 and wording in messages[0], messages

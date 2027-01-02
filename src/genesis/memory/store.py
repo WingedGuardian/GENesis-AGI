@@ -1186,9 +1186,11 @@ class MemoryStore:
         # re-embed from resurrecting the vector even when THIS delete succeeds
         # — the process-local id-lock cannot serialize the MCP process. Also
         # crash-safe: a process dying mid-cascade leaves the intent for the
-        # nightly drain to complete. Best-effort — a failed write never blocks
-        # the delete itself. Step 7 closes it on success; a defer leaves it
-        # open as the durable retry record.
+        # nightly drain to complete. A delete that cannot record its intent
+        # touches nothing and reports deferred: without the record the
+        # reconcile cannot tell this delete's leftovers from a lost save.
+        # Step 7 closes it on success; a defer leaves it open as the durable
+        # retry record.
         from genesis.memory.delete_tombstones import (
             complete_open_tombstones,
             enqueue_tombstone,
@@ -1197,6 +1199,9 @@ class MemoryStore:
         tombstoned = await enqueue_tombstone(
             self._db, memory_id=memory_id, reason="delete_in_progress"
         )
+        if not tombstoned:
+            return {"deferred": True, "tombstoned": False, "intent_failed": True,
+                    "metadata": False, "fts5": False}
 
         # 1. Locate the point (unreliable collection column → check both) and
         # delete only where it lives. retrieve/delete raise on a real Qdrant error

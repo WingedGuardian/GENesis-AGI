@@ -3016,6 +3016,7 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_deferred_work_status ON deferred_work_queue(status)",
     "CREATE INDEX IF NOT EXISTS idx_deferred_work_priority ON deferred_work_queue(priority)",
     "CREATE INDEX IF NOT EXISTS idx_deferred_work_type ON deferred_work_queue(work_type)",
+    "CREATE INDEX IF NOT EXISTS idx_deferred_work_type_status ON deferred_work_queue(work_type, status, completed_at)",
     "CREATE INDEX IF NOT EXISTS idx_entities_norm ON entities(norm_name)",
     "CREATE INDEX IF NOT EXISTS idx_entity_mentions_entity ON entity_mentions(entity_id)",
     "CREATE INDEX IF NOT EXISTS idx_entity_links_target ON entity_links(target_id)",

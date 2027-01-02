@@ -58,6 +58,32 @@ async def test_wire_drip_retention_jobs_registers_all():
 # tests/test_awareness/test_git_health_check.py.
 
 
+async def test_deferred_work_prune_keeps_delete_records_a_year(db):
+    """A completed delete is the reconcile's only licence to remove a leftover
+    point, so a 100-day-old one survives while other types go at 45 days."""
+    from datetime import UTC, datetime, timedelta
+
+    from genesis.db.crud import deferred_work as dw
+
+    done = (datetime.now(UTC) - timedelta(days=100)).isoformat()
+    for wt in ("memory_deferred_delete", "reflection"):
+        await dw.create(
+            db, id=wt, work_type=wt, priority=50, payload_json="{}", deferred_at=done,
+            deferred_reason="test", created_at=done, status="completed", completed_at=done,
+        )
+    rt = _StubRT()
+    rt._db = db
+    sched = AsyncIOScheduler()
+    _wire_drip_retention_jobs(sched, rt)
+    sched.start(paused=True)
+    try:
+        await sched.get_job("deferred_work_prune").func()
+    finally:
+        sched.shutdown(wait=False)
+    rows = await db.execute_fetchall("SELECT id FROM deferred_work_queue")
+    assert [r[0] for r in rows] == ["memory_deferred_delete"]
+
+
 async def test_graph_traverse_prune_removes_only_old_telemetry(db, tmp_path, monkeypatch):
     """The job prunes graph_traverse and census rows past retention and nothing
     else, and trims old lines from the local lost-writes file."""

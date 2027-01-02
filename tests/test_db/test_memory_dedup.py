@@ -18,6 +18,12 @@ except Exception:
 pytestmark = pytest.mark.skipif(not _fts5_available, reason="FTS5 not available")
 
 
+async def _saved(db, memory_id: str, content: str, **create) -> None:
+    """A fully saved memory: full-text row plus metadata row."""
+    await memory.create(db, memory_id=memory_id, content=content, **create)
+    await memory.create_metadata(db, memory_id=memory_id, created_at="2020-01-01T00:00:00+00:00")
+
+
 async def test_find_exact_duplicate_no_match(db):
     """Returns None when content doesn't exist."""
     result = await memory.find_exact_duplicate(db, content="nonexistent content")
@@ -26,7 +32,7 @@ async def test_find_exact_duplicate_no_match(db):
 
 async def test_find_exact_duplicate_finds_match(db):
     """Returns memory_id when exact content exists."""
-    await memory.create(db, memory_id="dup-m1", content="hello world duplicate test")
+    await _saved(db, "dup-m1", "hello world duplicate test")
     result = await memory.find_exact_duplicate(
         db, content="hello world duplicate test",
     )
@@ -39,10 +45,7 @@ async def test_find_exact_duplicate_cross_collection(db):
     This is critical: the FTS collection column is unreliable (uniformly
     episodic_memory), so dedup must be collection-agnostic.
     """
-    await memory.create(
-        db, memory_id="kb-m1", content="knowledge content",
-        collection="knowledge_base",
-    )
+    await _saved(db, "kb-m1", "knowledge content", collection="knowledge_base")
     # Search without specifying collection — should still find it
     result = await memory.find_exact_duplicate(db, content="knowledge content")
     assert result == "kb-m1"
@@ -80,10 +83,10 @@ async def test_find_exact_duplicate_same_length_different_content(db):
 
 async def test_find_exact_duplicate_returns_first_match(db):
     """When multiple duplicates exist, returns the first one found."""
-    await memory.create(db, memory_id="first-m1", content="duplicate content here")
+    await _saved(db, "first-m1", "duplicate content here")
     # Create a second entry with same content but different ID
     # (simulating the bug this fixes)
-    await memory.create(db, memory_id="second-m2", content="duplicate content here")
+    await _saved(db, "second-m2", "duplicate content here")
 
     result = await memory.find_exact_duplicate(
         db, content="duplicate content here",
@@ -93,7 +96,7 @@ async def test_find_exact_duplicate_returns_first_match(db):
 
 
 @pytest.mark.parametrize("scope,stored,metadata,expected", [
-    (None, None, True, True), (None, None, False, True),
+    (None, None, True, True), (None, None, False, False),
     (None, "worker", True, False), ("worker", "worker", True, True),
     ("worker", "other", True, False), ("worker", None, True, False),
     ("worker", None, False, False), ("", "", True, True), ("", None, True, False),
@@ -122,7 +125,7 @@ async def test_duplicate_recall_lifecycle(db, field, value, expected):
 async def test_duplicate_uses_canonical_delete_intent(db, status, exclude):
     from genesis.memory.delete_tombstones import enqueue_tombstone
 
-    await memory.create(db, memory_id="deleting", content="delete fixture")
+    await _saved(db, "deleting", "delete fixture")
     assert await enqueue_tombstone(db, memory_id="deleting", reason="synthetic")
     await db.execute("UPDATE deferred_work_queue SET status = ?", (status,))
     assert await memory.find_exact_duplicate(db, content="delete fixture") == (None if exclude else "deleting")
@@ -138,7 +141,7 @@ async def test_duplicate_uses_canonical_delete_intent(db, status, exclude):
 async def test_duplicate_delete_identity_and_corrupt_payload(db, payload, exclude):
     from genesis.memory.delete_tombstones import enqueue_tombstone, has_open_tombstone
 
-    await memory.create(db, memory_id="candidate", content="identity fixture")
+    await _saved(db, "candidate", "identity fixture")
     assert await enqueue_tombstone(db, memory_id="candidate", reason="synthetic")
     await db.execute("UPDATE deferred_work_queue SET payload_json = ?", (payload,))
     assert await has_open_tombstone(db, memory_id="candidate") is exclude
@@ -150,7 +153,7 @@ async def test_duplicate_filters_before_candidate_limit(db):
         mid = f"hidden-{i}"
         await memory.create(db, memory_id=mid, content="repeated content")
         await memory.create_metadata(db, memory_id=mid, created_at="2020-01-01T00:00:00+00:00", source_subsystem="worker")
-    await memory.create(db, memory_id="visible", content="repeated content")
+    await _saved(db, "visible", "repeated content")
     assert await memory.find_exact_duplicate(db, content="repeated content") == "visible"
 
 
@@ -158,11 +161,18 @@ async def test_duplicate_exact_identity_before_candidate_limit(db):
     for i in range(205):
         await memory.create(db, memory_id=f"collision-{i}", content="x" * 200 + f"{i:03}")
     target = "x" * 200 + "end"
-    await memory.create(db, memory_id="exact", content=target)
+    await _saved(db, "exact", target)
     assert await memory.find_exact_duplicate(db, content=target) == "exact"
 
 
 @pytest.mark.parametrize("text", ["élan 東京", "a\x00b", "a\nb"])
 async def test_duplicate_full_text_identity(db, text):
-    await memory.create(db, memory_id="exact", content=text)
+    await _saved(db, "exact", text)
     assert await memory.find_exact_duplicate(db, content=text) == "exact"
+
+
+async def test_duplicate_ignores_a_full_text_row_without_metadata(db):
+    """A full-text row with no metadata is a half-written or half-deleted save:
+    reusing its id would make the new memory share that broken state."""
+    await memory.create(db, memory_id="half", content="half saved")
+    assert await memory.find_exact_duplicate(db, content="half saved") is None

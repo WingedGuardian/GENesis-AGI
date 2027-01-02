@@ -12,6 +12,15 @@ _INSERT = """INSERT INTO deferred_work_queue
      deferred_reason, staleness_policy, staleness_ttl_s, status, created_at, completed_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
 _DELETE_EXCEPT_STATUS = "DELETE FROM deferred_work_queue WHERE work_type = ? AND status != ?"
+# The payload identity (topic, category, signal_type) of a row. _KIND_MATCH binds
+# category, signal_type; _IDENTITY_MATCH binds work_type, topic, category,
+# signal_type. See count_open_by_identity for the guards.
+_TOPIC = "(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.topic') END)"
+_KIND_MATCH = """AND COALESCE(CASE WHEN json_valid(payload_json)
+                 THEN json_extract(payload_json, '$.category') END, '') = ?
+    AND COALESCE(CASE WHEN json_valid(payload_json)
+                 THEN json_extract(payload_json, '$.signal_type') END, '') = COALESCE(?, '')"""
+_IDENTITY_MATCH = f"AND work_type = ? AND {_TOPIC} = ? " + _KIND_MATCH
 
 
 async def create(
@@ -304,20 +313,48 @@ async def count_open_by_identity(
     partial-unique-index pattern (``cc_rate_limit_parks``) is the upgrade path.
     """
     cursor = await db.execute(
-        """SELECT COUNT(*) FROM deferred_work_queue
-           WHERE work_type = ?
-             AND status IN ('pending', 'processing')
-             AND (CASE WHEN json_valid(payload_json)
-                       THEN json_extract(payload_json, '$.topic') END) = ?
-             AND COALESCE(CASE WHEN json_valid(payload_json)
-                       THEN json_extract(payload_json, '$.category') END, '') = ?
-             AND COALESCE(CASE WHEN json_valid(payload_json)
-                       THEN json_extract(payload_json, '$.signal_type') END, '')
-                 = COALESCE(?, '')""",
+        "SELECT COUNT(*) FROM deferred_work_queue WHERE status IN ('pending', 'processing') "
+        + _IDENTITY_MATCH,
         (work_type, topic, category, signal_type),
     )
     row = await cursor.fetchone()
     return int(row[0])
+
+
+async def count_completed_by_identity(
+    db: aiosqlite.Connection,
+    *,
+    work_type: str,
+    topic: str,
+    category: str,
+    signal_type: str | None,
+) -> int:
+    """Count COMPLETED rows with the identity :func:`count_open_by_identity` matches."""
+    cursor = await db.execute(
+        "SELECT COUNT(*) FROM deferred_work_queue WHERE status = 'completed' " + _IDENTITY_MATCH,
+        (work_type, topic, category, signal_type),
+    )
+    row = await cursor.fetchone()
+    return int(row[0])
+
+
+async def topics_by_identity(
+    db: aiosqlite.Connection,
+    *,
+    work_type: str,
+    statuses: tuple[str, ...],
+    category: str,
+    signal_type: str | None,
+) -> set[str]:
+    """Topics of every row in *statuses* with the identity :func:`count_open_by_identity`
+    matches, in one read (for a caller that would otherwise ask once per topic)."""
+    marks = ",".join("?" * len(statuses))
+    rows = await db.execute_fetchall(
+        f"SELECT DISTINCT {_TOPIC} FROM deferred_work_queue "  # noqa: S608 - static fragments
+        f"WHERE work_type = ? AND status IN ({marks}) " + _KIND_MATCH,
+        (work_type, *statuses, category, signal_type),
+    )
+    return {str(r[0]) for r in rows if r[0] is not None}
 
 
 async def complete_open_by_identity(
@@ -338,17 +375,8 @@ async def complete_open_by_identity(
     Same ``json_valid`` guards: a corrupt row is skipped, never raises.
     """
     cursor = await db.execute(
-        """UPDATE deferred_work_queue
-           SET status = 'completed', completed_at = ?
-           WHERE work_type = ?
-             AND status IN ('pending', 'processing')
-             AND (CASE WHEN json_valid(payload_json)
-                       THEN json_extract(payload_json, '$.topic') END) = ?
-             AND COALESCE(CASE WHEN json_valid(payload_json)
-                       THEN json_extract(payload_json, '$.category') END, '') = ?
-             AND COALESCE(CASE WHEN json_valid(payload_json)
-                       THEN json_extract(payload_json, '$.signal_type') END, '')
-                 = COALESCE(?, '')""",
+        "UPDATE deferred_work_queue SET status = 'completed', completed_at = ? "
+        "WHERE status IN ('pending', 'processing') " + _IDENTITY_MATCH,
         (completed_at, work_type, topic, category, signal_type),
     )
     await db.commit()
@@ -508,8 +536,11 @@ async def query_failed(
     return [dict(r) for r in await cursor.fetchall()]
 
 
-async def prune_terminal(db: aiosqlite.Connection, *, cutoff_iso: str) -> int:
-    """Delete terminal rows (completed/discarded/expired) finished before *cutoff_iso*.
+async def prune_terminal(
+    db: aiosqlite.Connection, *, cutoff_iso: str, cutoff_by_type: dict[str, str] | None = None
+) -> int:
+    """Delete terminal rows (completed/discarded/expired) finished before *cutoff_iso*,
+    or before ``cutoff_by_type[work_type]`` for a work type named there.
 
     Terminal-row retention across ALL work types — the queue had no prune, so
     finished rows accumulated forever (the leak class the entity_adjudication
@@ -519,12 +550,14 @@ async def prune_terminal(db: aiosqlite.Connection, *, cutoff_iso: str) -> int:
     are never pruned here (they are not truly terminal from a timing standpoint).
     Returns the number of rows deleted.
     """
+    by_type = cutoff_by_type or {}
+    cutoff = "CASE work_type" + " WHEN ? THEN ?" * len(by_type) + " ELSE ? END" if by_type else "?"
     cursor = await db.execute(
-        """DELETE FROM deferred_work_queue
+        f"""DELETE FROM deferred_work_queue
            WHERE status IN ('completed', 'discarded', 'expired')
              AND completed_at IS NOT NULL
-             AND completed_at < ?""",
-        (cutoff_iso,),
+             AND completed_at < {cutoff}""",  # noqa: S608 - placeholders only
+        [*(v for item in by_type.items() for v in item), cutoff_iso],
     )
     await db.commit()
     return cursor.rowcount

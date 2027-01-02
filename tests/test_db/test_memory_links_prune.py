@@ -124,3 +124,45 @@ async def test_purge_orphans_spares_a_link_younger_than_an_hour(db):
 @pytest.mark.asyncio
 async def test_purge_orphans_on_an_empty_table(db):
     assert await memory_links.purge_orphans(db) == 0
+
+
+
+@pytest.mark.asyncio
+async def test_purge_orphans_keeps_links_of_a_memory_with_full_text(db):
+    """A save that lost only its metadata row keeps its full text, and its links:
+    an end is an orphan only when neither row remains."""
+    await _memory(db, "m1")
+    await db.execute(
+        "INSERT INTO memory_fts (memory_id, content, source_type, tags, collection) "
+        "VALUES ('lost', 'body', 'test', '', 'episodic_memory')"
+    )
+    await memory_links.create(db, source_id="m1", target_id="lost", link_type="supports", created_at=_old_date(1))
+    assert await memory_links.purge_orphans(db) == 0
+
+
+@pytest.mark.asyncio
+async def test_purge_orphans_is_not_stopped_by_a_null_full_text_id(db):
+    """A NULL id in the full-text table must not stop every purge (the NOT IN trap)."""
+    await _memory(db, "m1")
+    await db.execute(
+        "INSERT INTO memory_fts (memory_id, content, source_type, tags, collection) "
+        "VALUES (NULL, 'body', 'test', '', 'episodic_memory')"
+    )
+    await memory_links.create(db, source_id="m1", target_id="gone", link_type="supports", created_at=_old_date(1))
+    assert await memory_links.purge_orphans(db) == 1
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_purge_orphans_scans_the_full_text_once(db, dry_run):
+    """The orphan-end set is computed once per run: the full-text table is read
+    in one scan, never by a subquery run for every link row."""
+    seen: list[str] = []
+    await db.set_trace_callback(seen.append)
+    await memory_links.purge_orphans(db, dry_run=dry_run)
+    await db.set_trace_callback(None)
+    sql = next(s for s in seen if "memory_links" in s and "memory_fts" in s)
+    plan = [r[3] for r in await db.execute_fetchall("EXPLAIN QUERY PLAN " + sql)]
+    assert len([ln for ln in plan if "VIRTUAL TABLE" in ln]) == 1, plan  # memory_fts
+    assert not any("CORRELATED" in ln for ln in plan), plan

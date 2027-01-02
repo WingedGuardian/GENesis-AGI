@@ -164,8 +164,32 @@ async def memory_delete(memory_id: str):
                     ),
                     503,
                 )
-            deleted = await memory_crud.delete(rt.db, memory_id=memory_id)
-            await memory_crud.delete_metadata(rt.db, memory_id=memory_id)
+            if meta is None and not await rt.db.execute_fetchall(
+                "SELECT 1 FROM memory_fts WHERE memory_id = ? LIMIT 1", (memory_id,)
+            ):
+                # Nothing to delete: a record here would license the reconcile
+                # to remove a later point with this id.
+                return jsonify({"error": "Memory not found"}), 404
+            # One commit: the completed delete record and every row keyed by
+            # the id. The record is written first, so a failed record write
+            # leaves nothing half-done; a later statement failing leaves
+            # uncommitted work on the shared connection, which is never rolled
+            # back here. A queued embedding left behind would be published later.
+            from genesis.memory.delete_tombstones import record_completed_delete
+
+            await record_completed_delete(rt.db, memory_id=memory_id, reason="dashboard_degraded_delete")
+            cursor = await rt.db.execute("DELETE FROM memory_fts WHERE memory_id = ?", (memory_id,))
+            deleted = cursor.rowcount > 0
+            for table in ("memory_metadata", "pending_embeddings", "entity_mentions"):
+                await rt.db.execute(f"DELETE FROM {table} WHERE memory_id = ?", (memory_id,))  # noqa: S608 - fixed table names
+            links = await rt.db.execute(
+                "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?", (memory_id, memory_id)
+            )
+            await rt.db.commit()
+            if links.rowcount:
+                from genesis.memory.graph import invalidate_graph_cache
+
+                invalidate_graph_cache()
             return jsonify({"status": "partial", "fts5": deleted})
 
         results = await rt.memory_store.delete(memory_id)
@@ -176,7 +200,10 @@ async def memory_delete(memory_id: str):
                 jsonify(
                     {
                         "status": "deferred",
-                        "detail": "vector store unavailable; delete not applied, retry later",
+                        "detail": (
+                            "the delete record could not be written"
+                            if results.get("intent_failed") else "vector store unavailable"
+                        ) + "; delete not applied, retry later",
                         "details": results,
                     }
                 ),

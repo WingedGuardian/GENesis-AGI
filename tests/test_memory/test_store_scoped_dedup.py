@@ -39,9 +39,11 @@ async def test_raw_match_precedes_the_legacy_normalised_form(db, owned_store):
     store, legacy = owned_store
     # a row stored by the old rule is still found
     await memory.create(db, memory_id="legacy", content="Claude Code helps")
+    await memory.create_metadata(db, memory_id="legacy", created_at="2020-01-01T00:00:00+00:00")
     assert await store.store_reporting_creation("CC helps", "synthetic") == ("legacy", False)
     # an exact row wins over it
     await memory.create(db, memory_id="raw", content="CC helps")
+    await memory.create_metadata(db, memory_id="raw", created_at="2020-01-01T00:00:00+00:00")
     assert await store.store_reporting_creation("CC helps", "synthetic") == ("raw", False)
     assert legacy.call_count == 2
 
@@ -50,6 +52,7 @@ async def test_failed_legacy_normalisation_preserves_raw_dedup(db, owned_store):
     store, legacy = owned_store
     legacy.side_effect = RuntimeError("owned alias failure")
     await memory.create(db, memory_id="raw", content="CC helps")
+    await memory.create_metadata(db, memory_id="raw", created_at="2020-01-01T00:00:00+00:00")
     assert await store.store_reporting_creation("CC helps", "synthetic") == ("raw", False)
     legacy.assert_called_once_with("CC helps")
 
