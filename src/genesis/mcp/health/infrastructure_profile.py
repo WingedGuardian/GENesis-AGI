@@ -7,6 +7,11 @@ SEPARATE process from genesis-server, so a refresh here runs WITHOUT the
 router (no annotation regeneration — annotations catch up at the server's
 next refresh) and relies on the service's flock for write safety. The MCP
 server's DB handle is passed through so drift observations still land.
+
+It has no GenesisRuntime either, so the guardian link comes from the same
+~/.genesis/guardian_remote.yaml the server reads at boot. Without it the host
+collector reports "no guardian configured" and the refresh would persist that
+over the server's host-plane profile and CLAUDE.md block (#5844).
 """
 
 from __future__ import annotations
@@ -39,11 +44,17 @@ async def _impl_infrastructure_profile(
     profile = None
     if refresh:
         from genesis.infra_profile.service import refresh as service_refresh
+        from genesis.observability.health import _load_guardian_remote_from_config
 
         try:
             # Use the returned profile — a re-load could race the daily job
             # and desync `headline` from `sections` (review 2026-07-12).
-            profile = await service_refresh("mcp", db=_get_db(), router=None)
+            profile = await service_refresh(
+                "mcp",
+                db=_get_db(),
+                router=None,
+                guardian_remote=_load_guardian_remote_from_config(),
+            )
         except Exception:
             logger.warning("infrastructure_profile: refresh failed", exc_info=True)
 
