@@ -586,6 +586,38 @@ def test_http_decline_does_not_claim_an_entry_is_live_it_could_not_read(tmp_path
     assert "claude mcp list" in res.stdout, "say how to find out instead"
 
 
+@pytest.mark.parametrize("scope", ["project", "local"])
+def test_http_decline_at_non_user_scope_survives_set_u(tmp_path, scope):
+    """A declined URL at project or local scope is a plain skip under `set -u`.
+
+    Only user scope looks up an existing entry, so the variable it fills must
+    still be set for the other scopes (#4218).
+    """
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir(exist_ok=True)
+    clog = tmp_path / "claude.log"
+    _write_exec(fakebin / "claude", f'#!/usr/bin/env bash\necho "$*" >> "{clog}"\nexit 0\n')
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    harness = tmp_path / "harness_decline_strict.sh"
+    harness.write_text(
+        f'#!/usr/bin/env bash\nset -eu\n. "{_REGISTER_LIB}"\n'
+        f"_register_mcp_http 'grep-app' '{scope}' ''\necho reached\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        ["bash", str(harness)],
+        env={"PATH": f"{fakebin}:{_SYSTEM_PATH}", "HOME": str(home)},
+        capture_output=True, text=True, timeout=30,
+    )
+
+    assert res.returncode == 0, res.stderr
+    assert "unbound variable" not in res.stderr
+    assert "skipped (URL empty" in res.stdout
+    assert "reached" in res.stdout
+    assert not clog.exists(), "a decline must not call the Claude CLI"
+
+
 def test_http_decline_still_reports_a_confirmed_entry_as_active(tmp_path):
     """Negative control: a READABLE config with an entry must still say ACTIVE.
 

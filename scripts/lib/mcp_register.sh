@@ -291,7 +291,9 @@ _register_mcp_http() {
     # _warn_local_scope_shadow) is never to delete an operator's config
     # silently; surface it and give them the command.
     if [ -z "$url" ]; then
-        local declined_present
+        # Empty unless user scope looks it up, so project and local scope read
+        # a set value under `set -u` too.
+        local declined_present=""
         [ "$scope" = "user" ] && declined_present="$(_mcp_entry_present "$name")"
         # THREE-VALUED, and the third value is why this is not `[ -n … ]`.
         # _mcp_entry_present answers "1" (present), "" (absent) or "unknown"
