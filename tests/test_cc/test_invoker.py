@@ -4271,6 +4271,27 @@ async def test_an_error_result_after_cut_background_output_is_not_complete(
 
 
 @pytest.mark.asyncio
+async def test_an_error_result_after_a_skipped_line_is_not_complete(invoker, monkeypatch):
+    """A non-JSON line is skipped, and a tool call could have been in it (#5197)."""
+    from genesis.cc.exceptions import CCQuotaExhaustedError
+
+    _no_host_syscalls(monkeypatch)
+    data = b"not json at all\n" + _make_stream_lines(
+        {"type": "system", "subtype": "init", "session_id": "s1"},
+        _error_result_event("You've hit your usage limit"),
+    )
+    proc = _streaming_proc(data)
+    proc.pid = 424229  # explicit + distinct; never a mock default
+
+    with (
+        patch("asyncio.create_subprocess_exec", return_value=proc),
+        pytest.raises(CCQuotaExhaustedError) as caught,
+    ):
+        await invoker.run_streaming(CCInvocation(prompt="x"))
+    assert caught.value.stream_complete is False
+
+
+@pytest.mark.asyncio
 async def test_a_drop_before_an_empty_rate_limited_result_is_not_retryable(invoker, monkeypatch):
     """The second retryable branch, and the more expensive one.
 

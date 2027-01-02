@@ -19,9 +19,9 @@ class CCError(Exception):
     # Populated by structured-result classification, not inferred from prose.
     cc_session_id: str | None = None
     # True only when this error is the CLI's own error result, raised after the
-    # stream was read through that result event with no line counted as dropped
-    # and no background output cut: the same completeness a successful result
-    # has (#5197).
+    # stream was read through that result event with no line dropped or skipped
+    # and no background output cut, so every tool call the run streamed was
+    # seen (#5197).
     stream_complete: bool = False
 
 
