@@ -85,10 +85,11 @@ including the standing GET and session DELETE. Start a fresh relay for a new
 handshake. Unsupported handshake versions close the connection.
 An open GET suspends this server's 30-minute idle timer. The SDK also
 correlates a session-lost HTTP error with the pending request, forwards
-cancellation alongside pending requests and requests cleanup on EOF.
-The two-second cleanup budget starts when the pipe reports EOF or forwarding
-ends, whichever occurs first. A blocked notification can exhaust that budget
-before the relay can send DELETE. An input frame over 128 MiB
+cancellation alongside pending requests and requests cleanup on EOF, a
+broken output pipe or SIGTERM. The relay stops forwarding even if stdin stays open.
+The two-second cleanup budget starts at the first disconnect, SIGTERM or end of
+forwarding. Further termination signals do not reset it. A blocked notification
+can exhaust that budget before the relay can send DELETE. An input frame over 128 MiB
 closes the relay connection without forwarding a partial message.
 Cancellation delivery does not establish that a running language-server
 operation stopped. On a service restart, reconnect the client and verify
@@ -97,7 +98,7 @@ An incompatible SDK fails startup. Do not install a second provider as fallback.
 
 Use Serena's Python to run `scripts/ci/serena_expiry_smoke.py` for a disposable
 loopback test of version negotiation, cancellation, expiry, request IDs,
-backpressure and cleanup. Run
+backpressure and cleanup, including repeated termination during DELETE. Run
 `scripts/ci/serena_native_smoke.py --root "$PWD" --provider "$(readlink -f "$(command -v serena)")" --proxy "$(command -v terse)"`
 with the same interpreter for the disposable two-profile provider test.
 

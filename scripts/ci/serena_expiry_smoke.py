@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -43,12 +44,18 @@ def refused_connection():
                     raise AssertionError("refused connection reported success")
             finally:
                 if child.poll() is None:
-                    child.terminate()
+                    # SIGTERM is under test and a stuck relay may never handle it.
+                    child.kill()
+                    child.wait(timeout=5)
 
 
-def exercise(negotiated="2025-06-18", *, stall_delete=True, drain=False, stall_post=False):
+def exercise(
+    negotiated="2025-06-18", *, stall_delete=True, drain=False, stall_post=False,
+    terminate=False, close_output=False,
+):
     stream = threading.Event()
     deleted = threading.Event()
+    delete_closed = threading.Event()
     release_delete = threading.Event()
     waiting = threading.Event()
     cancelled = threading.Event()
@@ -85,7 +92,13 @@ def exercise(negotiated="2025-06-18", *, stall_delete=True, drain=False, stall_p
             if self.headers.get("Mcp-Session-Id") == "fixture":
                 deleted.set()
             # The proxy must release the checkout lock even if DELETE stalls.
-            if stall_delete:
+            if terminate and stall_delete:
+                # Observe the connection deadline separately from interpreter
+                # finalization, which can be slow under a CPU quota.
+                self.connection.settimeout(6)
+                if not self.connection.recv(1):
+                    delete_closed.set()
+            elif stall_delete:
                 release_delete.wait(15)
             else:
                 self.reply(204)
@@ -119,6 +132,9 @@ def exercise(negotiated="2025-06-18", *, stall_delete=True, drain=False, stall_p
                 calls.append(request["id"])
                 if request["id"] == "pending":
                     waiting.set()
+                    if terminate:
+                        release_delete.wait(15)
+                        return
                     cancelled.wait(5)
                 # Match MCP 2.2's pre-dispatch rejection, including the null id.
                 self.reply(
@@ -142,7 +158,7 @@ def exercise(negotiated="2025-06-18", *, stall_delete=True, drain=False, stall_p
         responses = queue.Queue()
 
         def read():
-            frames = 1 if stall_post else 3 + int(drain)
+            frames = 1 if stall_post or terminate else 3 + int(drain)
             for _ in range(frames):
                 responses.put(json.loads(child.stdout.readline()))
 
@@ -173,13 +189,33 @@ def exercise(negotiated="2025-06-18", *, stall_delete=True, drain=False, stall_p
                 if not post_started.wait(5):
                     raise AssertionError("initialization notification never arrived")
                 send("tools/list", id="queued")
-                child.stdin.close()
+                if terminate:
+                    child.terminate()
+                else:
+                    child.stdin.close()
                 if child.wait(timeout=8) or calls:
                     raise AssertionError("stalled POST blocked EOF or replayed queued request")
                 return
             send("tools/list", id="pending")
             if not waiting.wait(5):
                 raise AssertionError("request never arrived")
+            if terminate:
+                # Keep stdin open. Codex sends SIGTERM while the worker can still be busy.
+                start = time.monotonic()
+                child.terminate()
+                if not deleted.wait(2) or ("DELETE", negotiated) not in versions:
+                    raise AssertionError("SIGTERM did not close the negotiated session")
+                if stall_delete:
+                    if delete_closed.wait(1) or child.poll() is not None:
+                        raise AssertionError("relay abandoned stalled DELETE before second SIGTERM")
+                    child.terminate()
+                    if delete_closed.wait(max(0, 1.8 - (time.monotonic() - start))):
+                        raise AssertionError("second SIGTERM interrupted cleanup")
+                    if not delete_closed.wait(max(0, 2.8 - (time.monotonic() - start))):
+                        raise AssertionError("SIGTERM extended the cleanup deadline")
+                if child.wait(timeout=5) or calls != ["pending"]:
+                    raise AssertionError("abnormal shutdown or request replay")
+                return
             send("notifications/cancelled", params={"requestId": "pending"})
             if not cancelled.wait(3):
                 raise AssertionError("cancellation queued behind request")
@@ -195,7 +231,10 @@ def exercise(negotiated="2025-06-18", *, stall_delete=True, drain=False, stall_p
                     raise AssertionError("large response lost")
             elif not select.select([child.stdout], [], [], 5)[0]:
                 raise AssertionError("large reply never reached the pipe")
-            child.stdin.close()
+            if close_output:
+                child.stdout.close()
+            else:
+                child.stdin.close()
             if child.wait(timeout=8) or not deleted.is_set() or calls != ["pending", 0]:
                 raise AssertionError("request replay or leaked session")
             if versions[0] != ("initialize", None) or any(
@@ -205,12 +244,16 @@ def exercise(negotiated="2025-06-18", *, stall_delete=True, drain=False, stall_p
         finally:
             release_delete.set()
             if child.poll() is None:
-                child.terminate()
+                child.kill()
                 child.wait(timeout=5)
             server.shutdown()
 
 
 if __name__ == "__main__":
+    exercise(close_output=True, stall_delete=False)
+    exercise(terminate=True, stall_delete=False)
+    exercise(terminate=True)
+    exercise(terminate=True, stall_post=True)
     exercise(stall_post=True)
     exercise()
     exercise("2025-11-25", stall_delete=False)
