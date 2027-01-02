@@ -731,7 +731,10 @@ _pick_green() {
             die "main's CI could not be read (wait_main_ci.py exit $_pg_rc, see above), so the commit to install cannot be chosen — nothing changed. The operator may install the tip without the check: GENESIS_DEPLOY_UNGREEN=1 scripts/deploy_code_only.sh $MODE" ;;
     esac
     read -r _pg_sha _pg_behind _pg_extra <<< "$_pg_out" || true
-    if ! [[ "$_pg_sha" =~ ^[0-9a-f]{40}$ ]] || ! [[ "$_pg_behind" =~ ^[0-9]+$ ]] || [ -n "$_pg_extra" ]; then
+    # Exactly one line: $(...) drops trailing newlines, so a newline left means more
+    # output, which read would have left unchecked.
+    if [[ "$_pg_out" == *$'\n'* ]] || ! [[ "$_pg_sha" =~ ^[0-9a-f]{40}$ ]] \
+        || ! [[ "$_pg_behind" =~ ^[0-9]+$ ]] || [ -n "$_pg_extra" ]; then
         die "wait_main_ci.py answered '$_pg_out', not a commit and a count — nothing changed."
     fi
     _pin_out="$(python3 -I -S -c "$_PIN_TARGET_PY" "$GENESIS_ROOT" "$_tip" "$_pg_sha" "$_head" {_UPDATE_LOCK_FD}>&-)" \

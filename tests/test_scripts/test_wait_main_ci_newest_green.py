@@ -95,7 +95,9 @@ def test_a_head_still_testing_picks_the_newest_passing_commit_behind_it(line, ca
     code, _ = _cli(line, monkeypatch, rows, "--remote", "origin")
     assert code == 0
     out = capsys.readouterr()
-    assert out.out.split() == [c2, "2"]
+    # Exactly one stdout line, even when the pick is behind the head and a
+    # diagnostic is printed: both deploy scripts refuse any other shape.
+    assert out.out == f"{c2} 2\n"
     # A pick behind the head names what the listing began with.
     assert f"the newest run listed is push in_progress/- on {c4[:12]}" in out.err
 

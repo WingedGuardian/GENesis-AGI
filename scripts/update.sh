@@ -930,8 +930,10 @@ if [[ "$POST_MERGE" == "false" ]] && [ "${ON_LIVE:-0}" != 1 ]; then
             0)
                 _pg_sha="" _pg_behind="" _pg_extra=""
                 read -r _pg_sha _pg_behind _pg_extra <<< "$_pg_out" || true
-                if ! [[ "$_pg_sha" =~ ^[0-9a-f]{40}$ ]] || ! [[ "$_pg_behind" =~ ^[0-9]+$ ]] \
-                    || [ -n "$_pg_extra" ]; then
+                # Exactly one line: $(...) drops trailing newlines, so a newline left
+                # means more output, which read would have left unchecked.
+                if [[ "$_pg_out" == *$'\n'* ]] || ! [[ "$_pg_sha" =~ ^[0-9a-f]{40}$ ]] \
+                    || ! [[ "$_pg_behind" =~ ^[0-9]+$ ]] || [ -n "$_pg_extra" ]; then
                     echo "ERROR: wait_main_ci.py answered '$_pg_out', not a commit and a count."
                     echo "       Nothing was changed."
                     exit 1

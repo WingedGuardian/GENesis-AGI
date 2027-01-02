@@ -150,7 +150,8 @@ def test_a_found_answer_that_is_not_a_commit_and_a_count_refuses(station, out):
     _assert_untouched(station, head, r)
 
 
-@pytest.mark.parametrize("tail", ["x", "1 extra", "-1"])
+# "1\nunexpected output": a valid first line followed by more output (review 5118289099).
+@pytest.mark.parametrize("tail", ["x", "1 extra", "-1", "1\nunexpected output"])
 def test_a_real_commit_with_a_malformed_count_refuses(station, tail):
     """The pin rule accepts the commit itself, so only the shape check stands
     between a garbled answer and the install."""
