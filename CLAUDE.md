@@ -771,7 +771,14 @@ gate works, its exemption categories, and the unit rules for size bounds:
   say what it costs is a label. Same obligation on any channel asking for a
   decision — a dispatched session's report, a PR comment.
 - **Plan mode by default** for any task with 3+ steps or architectural
-  decisions. If something goes sideways — STOP and re-plan. A plan-mode
+  decisions. If something goes sideways — STOP and re-plan. Before anything is
+  built from a plan, it was written in plan mode, presented through
+  `ExitPlanMode`, and had its one architect review; the owner's go-ahead after
+  that counts in any form, and a plan that skipped any of the three cannot be
+  approved (owner, 2026-12-31, refined 2027-01-01). Exceptions (the skip list,
+  a client with no plan mode, a session with no owner present, `/task` and the
+  task executor): genesis-development, "Before building: plan mode, a formal
+  plan, the architect check". A plan-mode
   document under `~/.claude/plans/` that will outlive one session opens with
   the structured header (status, `pinned.main`, `binds`/`prevents`, and the
   trackers it executes) — format and rationale in the spec-session

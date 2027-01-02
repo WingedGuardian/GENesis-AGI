@@ -435,6 +435,32 @@ premise that slow lookups would make a guard block. Measured afterwards, slow
 lookups made the guard allow (a fail-open). The decision had to be asked again
 with the measured fact.
 
+### Before building: plan mode, a formal plan, the architect check (standing owner rule, 2026-12-31, refined 2027-01-01)
+
+**Before anything is built from a plan, the plan was written in Claude Code plan mode, presented formally through `ExitPlanMode`, and had its one architect review. The owner's go-ahead after that counts in any form; a plan that skipped any of the three cannot be approved.**
+
+- Enter plan mode before drafting. The free reads ("Due diligence before
+  building"), the architect review (below) and questions about intent and
+  trade-offs (`AskUserQuestion`) all happen inside it.
+- A go-ahead is any form of yes after the presentation: for example,
+  accepting the `ExitPlanMode` prompt, or declining it and then telling the
+  session to proceed. An "Approve the plan?" question outside plan mode, or an
+  answer to a plan never presented through `ExitPlanMode`, is not one; that
+  plan goes back into plan mode first.
+- A revision after approval (a `plan-change` or `contract-discovery`) goes
+  back through `ExitPlanMode` the same way (build-session, "Building from a
+  spec"). It owes no new architect review, unless it writes a design part the
+  plan had deferred (below).
+- A change on spec-session's skip list needs no plan. A client with no plan
+  mode (Codex), a session with no owner present (a dispatched session, a board
+  builder, the task executor), and a `/task` intake keep the approval route
+  their own contract names (the router above; `genesis-external-client`;
+  `.claude/commands/task.md`).
+
+Origin: after a compaction, a build session wrote a plan outside plan mode,
+asked "Approve the plan?" in a question prompt, and was about to build on the
+answer, although CLAUDE.md already said "Plan mode by default".
+
 ### Architecture Review
 
 Every FINALIZED plan gets exactly ONE `genesis-architect` review — premise
@@ -442,7 +468,8 @@ check, scope drift, architecture — before it is presented for approval.
 The agent's Step 0.5/0.6 take the plan file as input; hand it the path.
 Revisions made in answer to that review do not re-trigger it; the one
 exception is a part whose design the plan deferred (below), which gets its own
-review once that design is written. A plan too small to write down needs none. `/plan-ceo-review` and `/office-hours` are
+review once that design is written. A change on spec-session's skip list needs
+no plan and no review; anything presented as a plan has had its review. `/plan-ceo-review` and `/office-hours` are
 optional extras, if installed. Its findings are claims, handled under
 CLAUDE.md's "Verify agent output": re-derive them, then fold the confirmed ones
 into the plan BEFORE presenting it.
