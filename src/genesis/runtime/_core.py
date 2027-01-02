@@ -588,6 +588,14 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         if cleared:
             logger.info("Cleared stale failures from %d jobs on startup", cleared)
 
+        # How the server's previous run ended (#6291): after the clear above,
+        # so this boot's entry survives it; a read-only bootstrap leaves the
+        # record for the server's own boot.
+        if _full:
+            from genesis.runtime import stop_record
+
+            await stop_record.record_previous_run(self)
+
         # Expire stale cognitive state entries (TTL-based + legacy NULL cleanup)
         if self._db is not None:
             try:

@@ -78,7 +78,7 @@ class _Builder:
 
 
 def _fake_parse(monkeypatch, builder):
-    monkeypatch.setattr(sd, "build_spine_and_haystack", lambda p: ([{"turn": 1}], "hay"))
+    monkeypatch.setattr(sd, "build_spine_and_haystack", lambda p, **_: ([{"turn": 1}], "hay"))
     monkeypatch.setattr(sd, "score_struggle", lambda spine: 0.9)
     monkeypatch.setattr(jm, "judge_multi_procedure", builder)
 

@@ -92,7 +92,7 @@ class _Builder:
 
 def _setup(monkeypatch, *, spine, mode="live", segment="incremental", score=0.9, builder=None):
     monkeypatch.setattr(lbc, "load_config", lambda: {"mode": mode, "segment": segment})
-    monkeypatch.setattr(sd, "build_spine_and_haystack", lambda p: ([dict(e) for e in spine], "hay"))
+    monkeypatch.setattr(sd, "build_spine_and_haystack", lambda p, **_: ([dict(e) for e in spine], "hay"))
     monkeypatch.setattr(sd, "score_struggle", score if callable(score) else (lambda s: score))
     builder = builder or _Builder()
     monkeypatch.setattr(jm, "judge_multi_procedure", builder)

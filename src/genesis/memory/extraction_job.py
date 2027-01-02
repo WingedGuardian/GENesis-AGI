@@ -26,6 +26,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -61,6 +62,7 @@ from genesis.util.jsonl import (
     format_chunk_for_extraction,
     read_transcript_delta,
 )
+from genesis.util.tasks import ThreadStopped, to_thread_stoppable
 
 if TYPE_CHECKING:
     from genesis.memory.linker import MemoryLinker
@@ -349,7 +351,7 @@ async def _segment_shadow(
         would_trigger = score >= STRUGGLE_THRESHOLD or candidates
         if lever == "off":
             held = "off"
-        elif part.reset and await asyncio.to_thread(_file_mentions, transcript_path, marker):
+        elif part.reset and await to_thread_stoppable(_file_mentions, transcript_path, marker):
             held = "partial-parse"
         elif would_trigger and (
             cap_left if cap_left is not None
@@ -404,7 +406,9 @@ async def _read_lesson_marker(db: aiosqlite.Connection, session_id: str) -> str 
         return _MARKER_UNREAD
 
 
-def _file_mentions(path: Path, needle: object) -> bool:
+def _file_mentions(
+    path: Path, needle: object, *, stop: threading.Event | None = None,
+) -> bool:
     """Whether ``needle`` occurs in the file's bytes. A marker id that the
     parse did not find but the file still holds means the parse stopped short,
     not that the file was replaced. Unreadable counts as mentioned (hold)."""
@@ -415,6 +419,8 @@ def _file_mentions(path: Path, needle: object) -> bool:
         with open(path, "rb") as f:
             tail = b""
             while chunk := f.read(1 << 20):
+                if stop is not None and stop.is_set():
+                    raise ThreadStopped(path)
                 if target in tail + chunk:
                     return True
                 tail = chunk[-len(target):]
@@ -987,7 +993,7 @@ async def run_extraction_cycle(
                 # expects, so a cycle working from an older parse cannot move it
                 # backwards past a newer cycle's write.
                 marker_before = await _read_lesson_marker(db, session_id)
-                spine, haystack = await asyncio.to_thread(
+                spine, haystack = await to_thread_stoppable(
                     build_spine_and_haystack, transcript_path
                 )
                 await _record_tool_outcomes(db, spine, cc_session_id)
@@ -1205,7 +1211,7 @@ async def _record_tool_outcomes_from(
     try:
         from genesis.learning.procedural.struggle_detector import build_spine_and_haystack
 
-        spine, _ = await asyncio.to_thread(build_spine_and_haystack, transcript_path)
+        spine, _ = await to_thread_stoppable(build_spine_and_haystack, transcript_path)
     except Exception:
         logger.warning(
             "Tool-outcome parse failed for session %s — extraction unaffected",
@@ -1418,7 +1424,7 @@ async def _drain_procedure_rebuilds(
             # Offload the synchronous transcript read+parse off the event loop
             # (see the run_extraction_cycle call site) — a whole-file JSONL
             # parse must not wedge the loop from this background job.
-            spine, haystack = await asyncio.to_thread(
+            spine, haystack = await to_thread_stoppable(
                 build_spine_and_haystack, transcript_path
             )
             score = score_struggle(spine)
