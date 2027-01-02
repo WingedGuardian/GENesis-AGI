@@ -30,7 +30,8 @@ readers only ever see the refusal the workflow's token gets (it has no
 ``actions: read``), so ``_run_failed_jobs`` and ``_base_commits_to_path`` stay
 behind them; ``_derive_repo_from_cwd`` runs only without ``--repo``; and the
 ``main-reverts`` readers (``_commit_touched_files``, ``_path_in_base_history``),
-``_rework_is_issue`` and review_budget's renamed-file read need states no fixture
+``_rework_is_issue``, ``_pr_author_login`` (read only for a rebuild whose
+acknowledgement is not a maintainer's) and review_budget's renamed-file read need states no fixture
 here builds. The ``delivery`` row's reads live in ``delivery_marker``, reached through
 the guard's ``dm.`` calls (``DELIVERY_MARKER_GH``); its issue-basis GraphQL read selects
 an issue no fixture records, so only the claim-basis read is answered, and only at
@@ -127,6 +128,7 @@ GH_CALLERS = {
     "_rework_is_issue": "api issues/<n>",
     "_rework_timeline": "api pulls/<n> | issues/<n>/timeline",
     "_rework_ack_comments": "api issues/<n>/comments",
+    "_pr_author_login": "api pulls/<n> --jq .user.login (a rework acknowledgement by a non-maintainer)",
     "_delivery_own_patch": "api compare/<base>...<sha> (a delivery read at an older head)",
     "_graphql_reset_note": "api rate_limit (a delivery read refused on the rate limit)",
 }

@@ -643,6 +643,9 @@ async def test_parked_comment_with_aside_is_recognized(tmp_path, monkeypatch):
         ("(aside)\n\n## Rework spec\nDo it", "rework-specced"),
         ("## Rework spec: v2\nDo it", "rework-specced"),
         ("## Rework spec draft\nDo it", "rework-unspecced"),
+        # #6074: a greeting before the heading is read, the same as the gate reads it.
+        ("Thanks for this.\n\n## Rework spec\nDo it", "rework-specced"),
+        ("- see below\n\n## Rework spec\nDo it", "rework-unspecced"),
     ],
 )
 @pytest.mark.asyncio

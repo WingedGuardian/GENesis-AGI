@@ -423,6 +423,9 @@ def _hermetic_rework(monkeypatch):
     monkeypatch.setenv("_TEST_GH_REWORK_SENT_BACK", "")
     monkeypatch.setenv("_TEST_GH_REWORK_TIMELINE", "{}")
     monkeypatch.setenv("_TEST_GH_REWORK_ACK", "{}")
+    # The rebuild's author, read only for a non-maintainer acknowledgement: unreadable
+    # unless a test names one, so nothing reaches the network.
+    monkeypatch.setenv("_TEST_GH_PR_AUTHOR", "")
     yield
 
 

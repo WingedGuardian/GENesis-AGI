@@ -16265,6 +16265,11 @@ class _ReworkUnreadable(Exception):
     """The body could not be parsed (no Markdown parser installed)."""
 
 
+def _rework_comment_only_html(content: str) -> bool:
+    """True when an HTML block holds nothing but comments: it renders nothing."""
+    return not re.sub(r"<!--.*?-->", "", content, flags=re.DOTALL).strip()
+
+
 def _rework_inline_text(inline) -> str:
     """An inline token's rendered text: emphasis markers and inline HTML dropped,
     line breaks kept as newlines, link text kept, images dropped."""
@@ -16323,7 +16328,7 @@ def _rework_blocks(body: str) -> list[tuple[str, object, str]]:
             blocks.append(("para", tuple(items), _rework_inline_text(inline)))
             i += 2
         elif t in ("fence", "code_block", "hr") or (
-            t == "html_block" and re.sub(r"<!--.*?-->", "", tok.content, flags=re.DOTALL).strip()
+            t == "html_block" and not _rework_comment_only_html(tok.content)
         ):
             blocks.append(("other", tuple(items), ""))
         i += 1
@@ -16515,7 +16520,9 @@ def _rework_section_problems(body: str) -> list[str]:
     return problems
 
 
-def _rework_sent_back(repo: str | None) -> tuple[dict[int, tuple[str, str]] | None, set[int], str]:
+def _rework_sent_back(
+    repo: str | None, labels_out: dict[int, set[str]] | None = None
+) -> tuple[dict[int, tuple[str, str]] | None, set[int], str]:
     """``({number: (head, state)}, merged_numbers, "")`` for every sent-back PR.
 
     One ``gh pr list --state all --label <l>`` per label in ``_REWORK_LABELS``,
@@ -16523,9 +16530,14 @@ def _rework_sent_back(repo: str | None) -> tuple[dict[int, tuple[str, str]] | No
     merged PR is never sent back. ``(None, set(), reason)`` when either read fails
     or saturates ``_REWORK_LIST_LIMIT`` (a truncated list cannot prove absence).
 
+    ``labels_out``, when given, receives the labels each number was listed under
+    (the ``rework-spec`` report row tells an undecided architecture PR from one
+    awaiting its spec).
+
     Test seam ``_TEST_GH_REWORK_SENT_BACK``: one JSON object per line,
     ``{"number": N, "head": sha, "state": "OPEN"|"CLOSED"|"MERGED"}``, covering both
-    labels; the literal ``__error__`` is an unreadable read.
+    labels, with an optional ``"label"``; the literal ``__error__`` is an
+    unreadable read.
     """
     raw = os.environ.get("_TEST_GH_REWORK_SENT_BACK")
     rows: list[dict] = []
@@ -16570,7 +16582,7 @@ def _rework_sent_back(repo: str | None) -> tuple[dict[int, tuple[str, str]] | No
                     f"the `{label}` PR list reached its {_REWORK_LIST_LIMIT}-row limit, "
                     f"so it may be truncated"
                 )
-            rows.extend(got)
+            rows.extend({**g, "label": label} if isinstance(g, dict) else g for g in got)
     out: dict[int, tuple[str, str]] = {}
     merged: set[int] = set()
     for row in rows:
@@ -16579,6 +16591,8 @@ def _rework_sent_back(repo: str | None) -> tuple[dict[int, tuple[str, str]] | No
         state = str(row.get("state") or "").upper() if isinstance(row, dict) else ""
         if not isinstance(num, int) or not isinstance(head, str) or not state:
             return None, set(), "the sent-back PR list was malformed"
+        if labels_out is not None and isinstance(row.get("label"), str):
+            labels_out.setdefault(num, set()).add(row["label"])
         if state == "MERGED":
             merged.add(num)
         else:
@@ -16768,33 +16782,60 @@ def _rework_ts(value: object) -> _dt.datetime | None:
     return got if got.tzinfo is not None else None
 
 
-def _rework_heading_comment(body: str, heading: str) -> bool:
-    """True when the comment's first rendered block is the level-2 heading
-    ``heading`` (ATX or setext, whitespace-normalized, case-insensitive),
-    optionally followed by a punctuation-led qualifier whose meaning is not
-    judged (``_REWORK_HEADING_QUALIFIER``) but never by a bare word, and optionally
-    preceded by a paragraph that is only ``(aside)``. "acknowledgement" also
-    matches the US spelling "acknowledgment". AGENTS.md puts
-    ``(aside)`` on the first line of a comment on a Devin-built PR so the comment
-    does not start a paid Devin session. Raises ``_ReworkUnreadable`` when the
-    comment cannot be parsed.
-    """
-    blocks = _rework_blocks(body)
-    if blocks and blocks[0][0] == "para" and blocks[0][2].strip().lower() == "(aside)":
-        blocks = blocks[1:]
-    if not blocks:
-        return False
-    kind, where, text = blocks[0]
-    if kind != "heading" or where != 2:
-        return False
+def _rework_heading_matches(text: str, heading: str) -> bool:
+    """True when a level-2 heading's rendered ``text`` is ``heading``
+    (whitespace-normalized, case-insensitive), optionally followed by a
+    punctuation-led qualifier whose meaning is not judged
+    (``_REWORK_HEADING_QUALIFIER``) but never by a bare word. "acknowledgement"
+    also matches the US spelling "acknowledgment"."""
     pattern = re.escape(heading).replace("acknowledgement", "acknowledge?ment")
     normalized = " ".join(text.split()).lower()
     return re.fullmatch(pattern + _REWORK_HEADING_QUALIFIER, normalized) is not None
 
 
+def _rework_heading_comment(body: str, heading: str) -> bool:
+    """True when the comment's first heading is the level-2 heading ``heading``
+    (ATX or setext; see ``_rework_heading_matches``) and nothing but top-level
+    plain paragraphs come before it (#6074).
+
+    So a greeting, a thank-you or the ``(aside)`` line AGENTS.md puts first on a
+    Devin-built PR's comments may precede it. A list, a quote, code, raw HTML, a
+    rule or another heading before it means the comment is not read, and neither
+    is a heading inside a list item: the comment is then about the format, not
+    the thing itself. An HTML block that is only a comment renders nothing and is
+    skipped. Residual, stated: a paragraph explaining the format followed by a real
+    heading reads as one; examples belong in fenced code, which is never read.
+
+    Walks the parse tokens itself (sharing ``_commonmark_parse``'s memo) because
+    ``_rework_blocks`` records no list context on headings. A comment whose text
+    never contains "rework" is answered without parsing: anyone can comment on a
+    public PR, and the parser is super-linear on some hostile bodies. Raises
+    ``_ReworkUnreadable`` when the comment cannot be parsed.
+    """
+    if "rework" not in (body or "").lower():
+        return False
+    md = _rework_markdown()
+    if md is None:
+        raise _ReworkUnreadable("the Markdown parser (markdown-it-py) is not installed")
+    tokens = _commonmark_parse(md, (body or "").replace("\r\n", "\n").replace("\r", "\n"))
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.type == "paragraph_open":
+            i += 3  # paragraph_open, its inline, paragraph_close
+        elif tok.type == "html_block" and _rework_comment_only_html(tok.content):
+            i += 1
+        else:
+            break
+    if i + 1 >= len(tokens) or tokens[i].type != "heading_open" or tokens[i].tag != "h2":
+        return False
+    return _rework_heading_matches(_rework_inline_text(tokens[i + 1]), heading)
+
+
 def _rework_is_ack(body: str) -> bool:
-    """True when the comment opens with the "Rework acknowledgement" heading (see
-    ``_rework_heading_comment``). A qualifier set off by punctuation may follow;
+    """True when the comment's first heading is "Rework acknowledgement", with only
+    plain paragraphs before it (see ``_rework_heading_comment``). A qualifier set
+    off by punctuation may follow;
     a bare word may not: "## Rework acknowledgement needed" is an instruction,
     not an acknowledgement.
     """
@@ -16845,14 +16886,60 @@ def _rework_spec_problem(num: int, rows: list[dict], created: _dt.datetime) -> s
     return None
 
 
-def _rework_ack_problem(num: int, rows: list[dict], created: _dt.datetime) -> str | None:
+def _pr_author_login(pr_num: str, repo: str | None = None) -> str | None:
+    """The login that opened the PR, or None when it cannot be read.
+
+    Read over REST so a bot reads as ``<name>[bot]``, the same form the comment
+    rows carry (``gh pr view --json author`` gives ``app/<name>``). Read at most
+    once per check (``_check_rework_inner`` memoises it). An expired merge
+    deadline raises to the caller, as in ``_rework_ack_comments``, so the
+    ``rework`` row names the deadline rather than an unreadable author. Test
+    seam ``_TEST_GH_PR_AUTHOR``: the login; empty or ``__error__`` is an
+    unreadable read. GitHub shows every deleted account as ``ghost``, so a
+    ``ghost`` author identifies nobody and reads as unreadable too.
+    """
+    raw = os.environ.get("_TEST_GH_PR_AUTHOR")
+    if raw is not None:
+        got = raw.strip()
+        return None if got in ("", "__error__") or got.lower() == "ghost" else got
+    timeout = _gh_timeout(6)  # an expired deadline raises to the caller
+    try:
+        result = subprocess.run(
+            [
+                "gh", "api", f"repos/{repo or ':owner/:repo'}/pulls/{pr_num}",
+                "--jq", ".user.login",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+    got = result.stdout.strip() if result.returncode == 0 else ""
+    return None if not got or got.lower() == "ghost" else got
+
+
+def _rework_ack_problem(
+    num: int,
+    rows: list[dict],
+    created: _dt.datetime,
+    author_of: Callable[[], str | None] | None = None,
+) -> str | None:
     """Why PR ``num`` lacks a valid acknowledgement, or None when it has one.
 
-    Valid means from a maintainer or an allowlisted bot, created no later than
-    this PR, and no earlier than the first spec that predates this PR: an
-    acknowledgement acknowledges a spec, so one written before any spec existed
-    acknowledged nothing. With no such spec, ``_rework_spec_problem`` reports it
-    and the time order here is judged against this PR alone.
+    Valid means from a maintainer, an allowlisted bot, or this rebuild's own
+    author (#6074: the builder who read the spec acknowledges it, whoever they
+    are), created no later than this PR, and no earlier than the first spec that
+    predates this PR: an acknowledgement acknowledges a spec, so one written
+    before any spec existed acknowledged nothing. With no such spec,
+    ``_rework_spec_problem`` reports it and the time order here is judged against
+    this PR alone.
+
+    ``author_of`` reads the rebuild's author. It is called only when a candidate
+    is neither a maintainer's nor a bot's and no maintainer's or bot's
+    acknowledgement already passes, so most rebuilds make no extra read. An
+    unreadable author then fails closed with "could not verify", never with the
+    advice to open a fresh PR.
     """
     candidates = [
         r for r in rows
@@ -16861,19 +16948,37 @@ def _rework_ack_problem(num: int, rows: list[dict], created: _dt.datetime) -> st
     if not candidates:
         return f"PR #{num} has no `## Rework acknowledgement` comment"
     bots = _rework_ack_bot_logins()
-    authorised = [
-        r for r in candidates
-        if r.get("association") in _MAINTAINER_ASSOCIATIONS or r.get("login") in bots
-    ]
+
+    def vouched(r: dict) -> bool:
+        return r.get("association") in _MAINTAINER_ASSOCIATIONS or r.get("login") in bots
+
+    specs = [t for t in (_rework_spec_times(rows) or []) if t <= created]
+    not_before = specs[0] if specs else None
+
+    def in_time(acks: list[dict]) -> bool:
+        stamps = [t for t in (_rework_ts(r.get("created")) for r in acks) if t]
+        return any(t <= created and (not_before is None or t >= not_before) for t in stamps)
+
+    authorised = [r for r in candidates if vouched(r)]
+    others = [r for r in candidates if not vouched(r)]
+    if others and not in_time(authorised):
+        author = author_of() if author_of is not None else None
+        if author is None:
+            logins = ", ".join(dict.fromkeys(str(r.get("login")) for r in others))
+            return (
+                f"could not verify — this PR's author could not be read, so PR #{num}'s "
+                f"acknowledgement from {logins} cannot be credited"
+            )
+        authorised += [
+            r for r in others if str(r.get("login") or "").lower() == author.lower()
+        ]
     if not authorised:
         return (
             f"PR #{num}'s `## Rework acknowledgement` comment is not from a maintainer "
-            f"(OWNER, MEMBER or COLLABORATOR) or an allowlisted bot"
+            f"(OWNER, MEMBER or COLLABORATOR), an allowlisted bot, or this PR's author"
         )
-    specs = [t for t in (_rework_spec_times(rows) or []) if t <= created]
-    not_before = specs[0] if specs else None
     stamps = [t for t in (_rework_ts(r.get("created")) for r in authorised) if t]
-    if any(t <= created and (not_before is None or t >= not_before) for t in stamps):
+    if in_time(authorised):
         return None
     if not_before is not None and any(t < not_before for t in stamps):
         return (
@@ -16895,6 +17000,7 @@ def _check_rework(
     *,
     head: str | None = None,
     force: bool = False,
+    sent_back_out: dict[str, object] | None = None,
 ) -> tuple[str, str]:
     """Does a REBUILD of a sent-back PR carry its rework contract? (owner decision)
 
@@ -16908,9 +17014,15 @@ def _check_rework(
 
     A rebuild must carry (1) a ``## Rework`` section with non-empty ``Replaces:``,
     ``Split:``, ``Deviations:`` and ``Questions answered:`` lines, and (2) on EACH
-    replaced PR a ``## Rework acknowledgement`` comment from a maintainer (or an
-    allowlisted bot) CREATED no later than this PR. A replaced PR still OPEN gets a
-    NOTE: its builder closes it when the last replacement opens.
+    replaced PR a ``## Rework acknowledgement`` comment from a maintainer, an
+    allowlisted bot or this PR's own author, CREATED no later than this PR. A
+    replaced PR still OPEN gets a NOTE: its builder closes it when the last
+    replacement opens.
+
+    ``sent_back_out``, when given, receives the sent-back list this check read
+    (``map``, ``merged``, ``why``, ``labels``), so the report's advisory
+    ``rework-spec`` row reuses it rather than reading it again. It stays empty
+    when the check returned before reading the list.
 
     Signal (c) — a maintainer's closing comment on a CLOSED sent-back PR linking
     this one — is NOT implemented: discovering it costs a comment read for every
@@ -16938,6 +17050,8 @@ def _check_rework(
     if repo:
         repo = _rework_repo(repo)
     ctx: dict[str, object] = {"declared": False, "reading": "the PR body"}
+    if sent_back_out is not None:
+        ctx["sent_back_out"] = sent_back_out
     try:
         return _check_rework_inner(pr_num, repo, head, ctx)
     except Exception as exc:  # noqa: BLE001 — the deadline error must never propagate.
@@ -16972,7 +17086,11 @@ def _check_rework_inner(
         return REWORK_BLOCK, "could not verify — " + "; ".join(dict.fromkeys(decl_problems))
 
     ctx["reading"] = "the sent-back PR list"
-    sent_back, merged, list_why = _rework_sent_back(repo)
+    labels: dict[int, set[str]] = {}
+    sent_back, merged, list_why = _rework_sent_back(repo, labels)
+    out = ctx.get("sent_back_out")
+    if isinstance(out, dict):
+        out.update(map=sent_back, merged=merged, why=list_why, labels=labels)
 
     # Signal (a): declared references that are sent-back PRs.
     replaced: set[int] = set()
@@ -17055,6 +17173,15 @@ def _check_rework_inner(
         problems.extend(_rework_section_problems(body))
     ctx["reading"] = "this PR's creation time"
     created = _rework_ts(_pr_created_at(pr_num, repo))
+    author_read: list[str | None] = []
+
+    def author_of() -> str | None:
+        if not author_read:
+            reading, ctx["reading"] = ctx["reading"], "this PR's author"
+            author_read.append(_pr_author_login(pr_num, repo))
+            ctx["reading"] = reading
+        return author_read[0]
+
     for num in sorted(replaced):
         ctx["reading"] = f"PR #{num}'s comments"
         rows, why = _rework_ack_comments(num, repo)
@@ -17067,7 +17194,7 @@ def _check_rework_inner(
         else:
             for problem in (
                 _rework_spec_problem(num, rows, created),
-                _rework_ack_problem(num, rows, created),
+                _rework_ack_problem(num, rows, created, author_of),
             ):
                 if problem:
                     problems.append(problem)
@@ -17103,6 +17230,127 @@ def _check_rework_inner(
         return REWORK_BLOCK, "\n".join(lines)
     return REWORK_OK, "\n".join(
         [f"rebuild of {names}; acknowledgement and `## Rework` section present", *notes]
+    )
+
+
+#: Who may acknowledge a spec: printed under every labelled ``rework-spec`` row.
+_REWORK_ACK_WHO = (
+    "Who may acknowledge: a maintainer, an allowlisted bot, or the rebuild's own "
+    "author, in a comment headed `## Rework acknowledgement` posted after the spec "
+    "and before the rebuild opens."
+)
+
+
+def _rework_has_spec_heading(body: object) -> bool:
+    """True when the comment carries a level-2 "Rework spec" heading anywhere
+    outside fenced code and quotes, read or not. Fenced code is never a heading;
+    a heading inside a quote is quoted material, so it is not counted."""
+    if not isinstance(body, str) or "rework" not in body.lower():
+        return False
+    return any(
+        kind == "heading" and where == 2 and _rework_heading_matches(text, "rework spec")
+        for kind, where, text in _rework_blocks(body)
+    )
+
+
+def _rework_spec_row(
+    pr_num: str, repo: str | None, got: dict[str, object]
+) -> tuple[str, str]:
+    """The advisory ``rework-spec`` report row, for a PR that was SENT BACK (#6074).
+
+    The ``rework`` row asks a rebuild whether its old PR carries a spec and an
+    acknowledgement. This row asks the same of the sent-back PR itself, when the
+    send-back is written: does the gate read its ``## Rework spec``, and which
+    acknowledgement does it see? A send-back the gate cannot read is then fixed on
+    the old PR (an edited comment keeps its creation time) before any rebuild
+    depends on it. A PR labelled only ``needs-architecture-session`` with no spec
+    is waiting on the owner's decision, which is fine.
+
+    ``got`` is the sent-back list ``_check_rework`` read for this report
+    (``sent_back_out``), so nothing is read twice. Returns ``(state, message)``,
+    state one of ``ok``, ``advisory``, ``n/a`` or ``could not check``.
+
+    GUARD AXIOMS:
+      * VERDICT: advisory. It never moves the report's verdict, and the merge arm
+        never runs it. Its value never starts with `BLOCK` (the queue sweep reads
+        a value starting `BLOCK — ` as blocking), and its own words never say
+        "block"; logins it shows are outside text.
+      * FAIL DIRECTION: an unread list or comment read reports ``could not check``.
+      * AUDIENCE: the session that wrote the send-back.
+      * BACKGROUND: none; it only reads.
+    """
+    if "map" not in got:
+        return "could not check", "the sent-back PR list was not read"
+    sent_back = got["map"]
+    if sent_back is None:
+        return "could not check", str(got.get("why") or "the sent-back PR list was not read")
+    me = int(pr_num) if str(pr_num).isdigit() else -1
+    if not isinstance(sent_back, dict) or me not in sent_back:
+        return "n/a", "not sent back"
+    rows, why = _rework_ack_comments(me, _rework_repo(repo) if repo else repo)
+    if rows is None:
+        return "could not check", why
+    times = _rework_spec_times(rows)
+    if times is None:
+        # Counted first: on an architecture PR the owner's decision IS the spec, so
+        # one posted in a form the gate cannot read is the trap this row exists for.
+        unread = [
+            r for r in rows
+            if r.get("association") in _MAINTAINER_ASSOCIATIONS
+            and _rework_has_spec_heading(r.get("body"))
+        ]
+        labels = got.get("labels")
+        mine = labels.get(me, set()) if isinstance(labels, dict) else set()
+        if mine == {"needs-architecture-session"} and not unread:
+            return "ok", "architecture decision pending; no spec yet"
+        lines = [
+            "no maintainer `## Rework spec` comment the gate reads",
+            "The gate reads a maintainer's comment whose first heading is",
+            "`## Rework spec`, with only plain paragraphs before it (no list,",
+            "quote, code or rule before it).",
+        ]
+        if unread:
+            stamps = sorted(t for t in (_rework_ts(r.get("created")) for r in unread) if t)
+            when = f", first posted {stamps[0].date().isoformat()}" if stamps else ""
+            lines += [
+                f"{len(unread)} maintainer comment(s) carry a `## Rework spec` heading",
+                f"the gate does not read{when}: edit the comment so the heading comes",
+                "first (an edited comment keeps its creation time).",
+            ]
+        lines.append(_REWORK_ACK_WHO)
+        return "advisory", "\n".join(lines)
+    posted = times[0].date().isoformat() if times else "at an unreadable time"
+    acks = sorted(
+        (
+            (stamp, r)
+            for r in rows
+            if isinstance(r.get("body"), str) and _rework_is_ack(r["body"])
+            for stamp in [_rework_ts(r.get("created"))]
+            if stamp is not None
+        ),
+        key=lambda pair: pair[0],
+    )
+    bots = _rework_ack_bot_logins()
+    after = sorted(
+        (pair for pair in acks if not times or pair[0] >= times[0]),
+        key=lambda pair: (
+            not (
+                pair[1].get("association") in _MAINTAINER_ASSOCIATIONS
+                or pair[1].get("login") in bots
+            ),
+            pair[0],
+        ),
+    )
+    if after:
+        who = after[0][1]
+        ack = f"{who.get('login')} ({who.get('association')})"
+    elif acks:
+        who = acks[-1][1]
+        ack = f"{who.get('login')} ({who.get('association')}) predates the spec"
+    else:
+        ack = "none yet"
+    return "ok", "\n".join(
+        [f"spec read, posted {posted}; acknowledgement: {ack}", _REWORK_ACK_WHO]
     )
 
 
@@ -23584,7 +23832,10 @@ def check_pr_report(
     # Rework contract (owner decision) — BLOCKING, in the pin-receipts pattern: the
     # merge arm runs the SAME function with the same verified head, so the two agree.
     # `_check_rework` never raises (its deadline/exception mapping is internal).
-    rw_state, rw_msg = _check_rework(pr_num, repo=repo, head=verified_head)
+    rw_sent: dict[str, object] = {}
+    rw_state, rw_msg = _check_rework(
+        pr_num, repo=repo, head=verified_head, sent_back_out=rw_sent
+    )
     rw_head = rw_msg.splitlines()[0] if rw_msg else ""
     if rw_state == REWORK_BLOCK:
         print(f"rework         : BLOCK — {rw_head}")
@@ -23596,6 +23847,20 @@ def check_pr_report(
         print(f"rework         : could not check — {rw_head}")
     _print_gate_detail(rw_msg)
     failures += 1 if rw_state == REWORK_BLOCK else 0
+    # The sent-back PR's own view of its contract (#6074) — ADVISORY: it never
+    # touches `failures`, and the merge arm never runs it. It reuses the sent-back
+    # list the `rework` row just read. An exception is reported, never raised:
+    # CI publishes this process's exit code as the verdict.
+    try:
+        rs_state, rs_msg = _rework_spec_row(pr_num, repo, rw_sent)
+    except Exception as exc:  # noqa: BLE001 - an advisory row never takes the report down.
+        rs_state, rs_msg = "could not check", f"the row raised {type(exc).__name__}"
+    rs_head = rs_msg.splitlines()[0] if rs_msg else ""
+    if rs_state in ("advisory", "could not check"):
+        print(f"rework-spec    : {rs_state} — {rs_head}")
+    else:
+        print(f"rework-spec    : {rs_state} ({rs_head})")
+    _print_gate_detail(rs_msg)
     if (advice := inline_details.withdrawal) is not None:
         # Each of the three floor classes contributes 1.0 per finding.
         adjusted = advice.score - len(advice.links)
