@@ -37,6 +37,13 @@ _MAX_DETAIL = 2_000
 # instructions; the report reaches the caller at most once per interval.
 _PROGRESS_EVERY_N = 1000
 _PROGRESS_INTERVAL_S = 10.0
+# The two whole-database checks a stable-identity scan may run. The pragma is
+# looked up in this fixed set, never formatted from caller text.
+_PRAGMAS = frozenset({"quick_check", "integrity_check"})
+# The weekly full check gives up after this long (spec #3857 AM-2: the measured
+# scan took 623 s; 30 minutes keeps a long reader from growing the write log
+# past its 100 MB warning). Read at call time, so a test can lower it.
+WEEKLY_MAX_SECONDS = 1800.0
 
 ProgressFn = Callable[[int], None]
 
@@ -59,6 +66,8 @@ class IntegrityResult:
     detail: str
     missing: bool = False
     checked_fingerprint: dict[str, int | str] | None = None
+    # Why integrity_check gave up before a verdict: "shutdown" or "deadline".
+    stopped_by: str | None = None
 
 
 def ro_uri(db_path: str | Path) -> str:
@@ -278,10 +287,37 @@ def _progress_handler(progress: ProgressFn, stop: threading.Event | None) -> Cal
     return handler
 
 
-def _quick_check_stable_identity(
-    db_path: Path, handler: Callable[[], int] | None = None,
+def _stopping_handler(
+    stop: threading.Event, deadline: float, fired: dict[str, str],
+) -> Callable[[], int]:
+    """A SQLite progress handler that abandons the statement once *stop* is set or
+    the monotonic *deadline* has passed (a non-zero return interrupts it).
+
+    It records why in *fired*, so the caller reports a stop rather than the
+    interrupt error SQLite raises. The startup check's ``_progress_handler`` never
+    aborts; this one is for the weekly check only.
+    """
+
+    def handler() -> int:
+        if stop.is_set():
+            fired.setdefault("reason", "shutdown")
+            return 1
+        if time.monotonic() >= deadline:
+            fired.setdefault("reason", "deadline")
+            return 1
+        return 0
+
+    return handler
+
+
+def _check_stable_identity(
+    db_path: Path,
+    handler: Callable[[], int] | None = None,
+    pragma: str = "quick_check",
 ) -> IntegrityResult | None:
-    """Check one inode identity, or return ``None`` when it changed mid-check."""
+    """Run *pragma* on one inode identity, or return ``None`` when it changed mid-check."""
+    if pragma not in _PRAGMAS:
+        raise ValueError(f"not a whole-database check: {pragma!r}")
     try:
         before = _fingerprint(db_path)
     except FileNotFoundError:
@@ -292,12 +328,12 @@ def _quick_check_stable_identity(
         with sqlite3.connect(uri, uri=True) as conn:
             if handler is not None:
                 conn.set_progress_handler(handler, _PROGRESS_EVERY_N)
-            rows = conn.execute("PRAGMA quick_check").fetchall()
+            rows = conn.execute(f"PRAGMA {pragma}").fetchall()
         error = None
     except sqlite3.Error as exc:
         rows = []
         error_name = getattr(exc, "sqlite_errorname", exc.__class__.__name__)
-        error = f"quick_check could not complete ({error_name}): {exc}"
+        error = f"{pragma} could not complete ({error_name}): {exc}"
         error_code = getattr(exc, "sqlite_errorcode", None)
         # SQLite extended result codes retain their primary category in the
         # low 8 bits. Only explicit database-format corruption is evidence for
@@ -324,7 +360,13 @@ def _quick_check_stable_identity(
     if values == ["ok"]:
         return IntegrityResult(True, "ok", checked_fingerprint=after)
     if not values:
-        return IntegrityResult(False, "quick_check returned no rows")
+        # A full check that returns nothing is reported, as the weekly job always
+        # has (spec #3857 AM-2); the startup quick_check treats it as indeterminate.
+        return IntegrityResult(
+            False,
+            f"{pragma} returned no rows",
+            checked_fingerprint=after if pragma == "integrity_check" else None,
+        )
     detail = "\n".join(values)
     return IntegrityResult(False, detail, checked_fingerprint=after)
 
@@ -345,12 +387,57 @@ def quick_check(
         return IntegrityResult(True, "database does not exist yet", missing=True)
     handler = _progress_handler(progress, stop) if progress is not None else None
     for _attempt in range(3):
-        result = _quick_check_stable_identity(db_path, handler)
+        result = _check_stable_identity(db_path, handler)
         if result is not None:
             return result
     return IntegrityResult(
         False,
         "database identity changed repeatedly during quick_check; integrity is indeterminate",
+    )
+
+
+def _stopped_after(max_seconds: float) -> str:
+    return f"stopped after {max_seconds / 60:g} min"
+
+
+def integrity_check(
+    path: str | Path,
+    *,
+    stop: threading.Event,
+    max_seconds: float | None = None,
+) -> IntegrityResult:
+    """Run a WAL-aware, read-only ``PRAGMA integrity_check`` on a stable inode.
+
+    The weekly full check (#6191): it reads the file on its own read-only
+    connection, so it never holds the server's shared connection. Setting *stop*
+    (the server is shutting down) or passing *max_seconds* (default
+    ``WEEKLY_MAX_SECONDS``) abandons the scan; either is reported without a
+    fingerprint, so it is never evidence of corruption. A result with a
+    fingerprint (problem rows, no rows, or an error that proves corruption) is a
+    checked verdict. It never quarantines and never writes a marker.
+    """
+    db_path = Path(path)
+    if not db_path.exists():
+        return IntegrityResult(True, "database does not exist yet", missing=True)
+    limit = WEEKLY_MAX_SECONDS if max_seconds is None else max_seconds
+    fired: dict[str, str] = {}
+    handler = _stopping_handler(stop, time.monotonic() + limit, fired)
+    for _attempt in range(3):
+        if stop.is_set():
+            fired.setdefault("reason", "shutdown")
+        if not fired:
+            result = _check_stable_identity(db_path, handler, "integrity_check")
+        if fired:
+            if fired["reason"] == "shutdown":
+                return IntegrityResult(
+                    False, "integrity_check interrupted (shutdown)", stopped_by="shutdown"
+                )
+            return IntegrityResult(False, _stopped_after(limit), stopped_by="deadline")
+        if result is not None:
+            return result
+    return IntegrityResult(
+        False,
+        "database identity changed repeatedly during integrity_check; integrity is indeterminate",
     )
 
 

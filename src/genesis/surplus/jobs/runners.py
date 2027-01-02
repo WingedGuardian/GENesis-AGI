@@ -371,7 +371,11 @@ async def run_db_integrity_check(sched: SchedulerContext) -> None:
 
     Deterministic counterpart to the DbMaintenanceExecutor's fast
     quick_check — guaranteed cadence plus a real alarm (observation +
-    ERROR event) so DB corruption can't go silent.
+    ERROR event) so DB corruption can't go silent. The scan reads the file the
+    job's connection uses on its own read-only connection (#6191). A checked
+    verdict alarms (problem rows, no rows, an error that proves corruption); a
+    scan that could not decide (busy, I/O, stopped after 30 min) is a job
+    failure with no alarm. It never quarantines.
     """
     try:
         from genesis.runtime import GenesisRuntime
@@ -381,24 +385,66 @@ async def run_db_integrity_check(sched: SchedulerContext) -> None:
     except Exception:
         pass
     try:
+        # The file the job's connection uses, not the default path: a connection
+        # with no path on record (in memory) has no file to read.
+        path = getattr(sched._db, "_db_path", None)
+        if path is None:
+            logger.info("Weekly DB integrity check skipped: the connection has no database file")
+            record_success("db_integrity_check")
+            return
         from genesis.surplus.maintenance import check_db_integrity
-        status = await check_db_integrity(sched._db)
-        if status == "ok":
-            logger.info("Weekly DB integrity check passed")
-            # The file the job's connection checked, not the default path: a
-            # connection with no path on record (in memory) records nothing.
-            path = getattr(sched._db, "_db_path", None)
-            if path is not None:
+
+        result = await check_db_integrity(path)
+        if result.healthy:
+            if result.missing:
+                logger.info("Weekly DB integrity check skipped: %s", result.detail)
+            else:
+                logger.info("Weekly DB integrity check passed")
                 from genesis.db.integrity import mark_last_ok
 
                 mark_last_ok(path, source="weekly")
+        elif result.checked_fingerprint is None:
+            # Could not decide: not evidence of corruption, so no alarm.
+            logger.warning("Weekly DB integrity check did not finish: %s", result.detail[:500])
+            if result.stopped_by == "deadline":
+                await _warn_db_integrity_unfinished(sched, result.detail)
+            record_failure("db_integrity_check", result.detail[:2000])
+            return
         else:
+            status = result.detail.replace("\n", "; ")[:2000]
             logger.error("DB integrity check FAILED: %s", status[:500])
             await sched._alarm_db_integrity(status)
         record_success("db_integrity_check")
     except Exception as exc:
         logger.exception("DB integrity check job failed")
         record_failure("db_integrity_check", str(exc))
+
+
+async def _warn_db_integrity_unfinished(sched: SchedulerContext, detail: str) -> None:
+    """A weekly check stopped by its time limit checked nothing for corruption that
+    week: leave a warning-level observation each time it happens, so a check that
+    never finishes is seen (owner ruling d2e6a483). Not an alarm, not Telegram."""
+    import uuid
+
+    when = datetime.now(UTC)
+    try:
+        from genesis.db.crud import observations
+
+        await observations.create(
+            sched._db,
+            id=uuid.uuid4().hex,
+            source="surplus_scheduler",
+            type="db_integrity_unfinished",
+            content=(
+                f"The weekly database integrity check was {detail} on "
+                f"{when.date().isoformat()}; corruption was not checked this week."
+            ),
+            priority="high",
+            created_at=when.isoformat(),
+            skip_if_duplicate=True,
+        )
+    except Exception:
+        logger.warning("Failed to write db_integrity_unfinished observation", exc_info=True)
 
 
 async def alarm_db_integrity(sched: SchedulerContext, detail: str) -> None:

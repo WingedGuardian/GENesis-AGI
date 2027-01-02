@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
 import aiosqlite
@@ -751,3 +753,154 @@ def test_the_cli_takes_the_identity_as_dev_colon_ino(tmp_path, capsys):
     assert capsys.readouterr().out.strip() == "OK"
     assert integrity._main(["check", str(db), "--expect-identity", f"{dev}:{ino + 1}"]) == 2
     assert capsys.readouterr().out.startswith("UNHEALTHY: ")
+
+
+# ── The weekly integrity_check (#6191, spec D-5, AM-2) ───────────────────────
+
+
+def _index_swapped_db(path) -> None:
+    """A file whose two indexes have each other's pages, so their entries no longer
+    match the table. integrity_check finds that; quick_check does not look."""
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT)")
+        conn.executemany(
+            "INSERT INTO t(a, b) VALUES (?, ?)", [(f"a{i}", f"b{999 - i}") for i in range(200)]
+        )
+        conn.execute("CREATE INDEX ia ON t(a)")
+        conn.execute("CREATE INDEX ib ON t(b)")
+        ra = conn.execute("SELECT rootpage FROM sqlite_schema WHERE name = 'ia'").fetchone()[0]
+        rb = conn.execute("SELECT rootpage FROM sqlite_schema WHERE name = 'ib'").fetchone()[0]
+        conn.execute("PRAGMA writable_schema = ON")
+        conn.execute("UPDATE sqlite_schema SET rootpage = ? WHERE name = 'ia'", (rb,))
+        conn.execute("UPDATE sqlite_schema SET rootpage = ? WHERE name = 'ib'", (ra,))
+
+
+def _large_db(path, rows: int = 20_000) -> None:
+    """Big enough that integrity_check runs its progress handler many times."""
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)")
+        conn.executemany("INSERT INTO t(a) VALUES (?)", [(f"v{i:06d}",) for i in range(rows)])
+        conn.execute("CREATE INDEX ia ON t(a)")
+
+
+def test_integrity_check_passes_a_healthy_file(tmp_path):
+    db = tmp_path / "genesis.db"
+    _healthy_db(db)
+    result = integrity.integrity_check(db, stop=threading.Event())
+    assert result.healthy is True and result.detail == "ok"
+    assert result.checked_fingerprint is not None
+
+
+def test_integrity_check_finds_an_index_quick_check_does_not_read(tmp_path):
+    db = tmp_path / "genesis.db"
+    _index_swapped_db(db)
+    # Guard the fixture: the damage is one only the full check reads.
+    assert integrity.quick_check(db).healthy is True
+    result = integrity.integrity_check(db, stop=threading.Event())
+    assert result.healthy is False
+    assert "index" in result.detail
+    assert result.checked_fingerprint is not None  # a checked verdict: it alarms
+    assert not integrity.quarantine_path().exists()  # and it never quarantines
+
+
+def test_an_empty_integrity_check_result_is_a_checked_verdict(tmp_path, monkeypatch):
+    db = tmp_path / "genesis.db"
+    _healthy_db(db)
+
+    class EmptyResultConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def set_progress_handler(self, *_args):
+            pass
+
+        def execute(self, _sql):
+            return type("Rows", (), {"fetchall": lambda self: []})()
+
+    monkeypatch.setattr(
+        integrity.sqlite3, "connect", lambda *_args, **_kwargs: EmptyResultConnection()
+    )
+    result = integrity.integrity_check(db, stop=threading.Event())
+    assert result.healthy is False
+    assert result.detail == "integrity_check returned no rows"
+    assert result.checked_fingerprint is not None
+    # quick_check keeps its own handling of an empty result.
+    assert integrity.quick_check(db).checked_fingerprint is None
+
+
+def test_a_scan_past_its_time_limit_is_stopped(tmp_path, monkeypatch):
+    db = tmp_path / "genesis.db"
+    _large_db(db)
+    calls = []
+    real = integrity._stopping_handler
+
+    def counted(*args):
+        handler = real(*args)
+
+        def wrapped() -> int:
+            calls.append(1)
+            return handler()
+
+        return wrapped
+
+    monkeypatch.setattr(integrity, "_stopping_handler", counted)
+    result = integrity.integrity_check(db, stop=threading.Event(), max_seconds=0)
+    # SQLite abandons the statement on the handler's first non-zero answer; a scan
+    # that only noted the deadline would run on and call it again and again.
+    assert len(calls) == 1, f"the scan ran on past its limit ({len(calls)} handler calls)"
+    assert result.healthy is False
+    assert result.detail == "stopped after 0 min"
+    assert result.checked_fingerprint is None  # not evidence of corruption
+    assert integrity._stopped_after(1800) == "stopped after 30 min"
+
+
+def test_a_stop_set_before_the_scan_returns_at_once(tmp_path, monkeypatch):
+    db = tmp_path / "genesis.db"
+    _healthy_db(db)
+    stop = threading.Event()
+    stop.set()
+    opened = []
+    real_connect = integrity.sqlite3.connect
+    monkeypatch.setattr(
+        integrity.sqlite3, "connect", lambda *a, **k: opened.append(a) or real_connect(*a, **k)
+    )
+    result = integrity.integrity_check(db, stop=stop)
+    assert result.detail == "integrity_check interrupted (shutdown)"
+    assert result.healthy is False and result.checked_fingerprint is None
+    assert opened == []
+
+
+def test_a_stop_set_during_the_scan_interrupts_it(tmp_path, monkeypatch):
+    db = tmp_path / "genesis.db"
+    _large_db(db)
+    stop = threading.Event()
+    calls = []
+    real = integrity._stopping_handler
+
+    def stop_on_first_call(*args):
+        handler = real(*args)
+
+        def wrapped() -> int:
+            calls.append(1)
+            stop.set()
+            return handler()
+
+        return wrapped
+
+    monkeypatch.setattr(integrity, "_stopping_handler", stop_on_first_call)
+    start = time.monotonic()
+    result = integrity.integrity_check(db, stop=stop)
+    assert calls, "the scan never reached its progress handler: the fixture is too small"
+    assert result.detail == "integrity_check interrupted (shutdown)"
+    assert result.checked_fingerprint is None
+    assert time.monotonic() - start < 5
+
+
+def test_only_the_two_known_pragmas_run(tmp_path):
+    db = tmp_path / "genesis.db"
+    _healthy_db(db)
+    with pytest.raises(ValueError):
+        integrity._check_stable_identity(db, None, "writable_schema = ON")

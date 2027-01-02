@@ -202,6 +202,8 @@ _TTL_BY_TYPE: dict[str, timedelta] = {
     # observation (memory/entity_adjudication.py), same class as guardian_diagnosis.
     "entity_adjudication": timedelta(days=7),
     # ── 14-day (learning artifacts & assessments — also the DEFAULT) ───
+    # A weekly integrity check stopped by its time limit (#6191): two weekly slots.
+    "db_integrity_unfinished": timedelta(days=14),
     "build_state": timedelta(days=14),
     "project_context": timedelta(days=14),
     "learning": timedelta(days=14),
