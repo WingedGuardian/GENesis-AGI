@@ -66,7 +66,7 @@ class CCBudgetTracker:
         cutoff = (self._clock() - timedelta(hours=1)).isoformat()
         cursor = await self._db.execute(
             """SELECT COUNT(*) FROM cc_sessions
-               WHERE started_at > ?
+               WHERE started_at > ? AND client IS NULL
                  -- 'checkpointed' is REQUIRED by this PR: the new dead-pid
                  -- fast path can checkpoint a row ~31 minutes after it
                  -- started, inside this 1-hour window, where previously the

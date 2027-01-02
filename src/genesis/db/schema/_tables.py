@@ -579,6 +579,7 @@ CREATE TABLE IF NOT EXISTS peer_grants (
     "cc_sessions": """
         CREATE TABLE IF NOT EXISTS cc_sessions (
             id               TEXT PRIMARY KEY,
+            client           TEXT,
             session_type     TEXT NOT NULL CHECK (session_type IN (
                 'foreground', 'background_reflection', 'background_task'
             )),

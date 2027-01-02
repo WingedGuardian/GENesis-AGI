@@ -2281,6 +2281,11 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
             f"tool_call_outcomes.{_col}",
         )
 
+    # Mirror migration 20261231172328 on the create_all_tables upgrade path.
+    await _try_alter(
+        db, "ALTER TABLE cc_sessions ADD COLUMN client TEXT", "cc_sessions.client",
+    )
+
     # How a session ENDED (crud.cc_sessions.update_status). Mirrored in
     # migration 20261104144136 for the standalone runner; here so an existing DB
     # gets them on the base create_all_tables path (schema_both_build_paths).

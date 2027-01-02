@@ -83,6 +83,7 @@
                             :title="s.charter ? ((s.charter.mission || 'no mission') + ' · ' + s.charter.compaction_count + ' compactions · ' + s.charter.ledger_open + ' open of ' + s.charter.ledger_total) : 'no charter'"
                             x-text="s.charter ? ((s.charter.mission || '(no mission)').slice(0, 32) + ' ⟳' + s.charter.compaction_count + ' · ' + s.charter.ledger_open + ' open') : '—'"></span>
                     </template>
+                    <span x-show="s.client" x-text="s.client"></span>
                     <template x-if="(s.flags || []).includes('db_active_no_proc')">
                       <span style="font-size: 0.7rem; padding: 0.1rem 0.4rem; border-radius: 4px; background: rgba(217,83,79,0.15); color: #d9534f; white-space: nowrap;">db-active, no proc</span>
                     </template>
