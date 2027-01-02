@@ -342,6 +342,8 @@ def test_analytics_extra_uses_persistent_opt_in(
     repo.mkdir()
     _git("init", "-q", cwd=repo)
     (repo / "pyproject.toml").touch()
+    summary = tmp_path / "summary"
+    summary.touch()
     result = subprocess.run(
         [
             "bash",
@@ -359,6 +361,7 @@ def test_analytics_extra_uses_persistent_opt_in(
             "CONFIG_RC": str(config_rc),
             "IMPORT_RC": str(import_rc),
             "VERSION_RC": str(version_rc),
+            "GENESIS_DEPLOY_SUMMARY": str(summary),
             "GENESIS_TRANSCRIPT_ANALYTICS_DISABLED": "1",
         },
         capture_output=True,
@@ -366,6 +369,8 @@ def test_analytics_extra_uses_persistent_opt_in(
         timeout=30,
     )
     assert result.returncode == expected, result.stderr
+    # update.sh cuts bootstrap's own output, so a failure has to reach the summary it prints
+    assert ("transcript analytics packages" in summary.read_text()) == bool(expected)
     if state == "on":
         assert log.read_text() == f"pip install -e {repo}[transcript-analytics] --quiet\n"
     else:

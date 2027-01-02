@@ -348,7 +348,14 @@ install_transcript_analytics_extra() {
         editable_install_guarded "$repo_dir" "$venv_path" transcript-analytics &&
             transcript_analytics_imports_ready "$venv_path" &&
             "$venv_path/bin/python" -P "$repo_dir/scripts/lib/venv_matches_pyproject.py" \
-                --extras transcript-analytics < "$repo_dir/pyproject.toml"
+                --extras transcript-analytics < "$repo_dir/pyproject.toml" &&
+            return 0
+        # update.sh shows only bootstrap's last lines, but prints this summary on every path.
+        if [ -n "${GENESIS_DEPLOY_SUMMARY:-}" ]; then
+            printf '%s\n' "warning: transcript analytics packages missing or outdated (non-fatal); install them with scripts/update.sh --post-merge" \
+                >> "$GENESIS_DEPLOY_SUMMARY" 2>/dev/null || true
+        fi
+        return 1
     fi
 }
 
