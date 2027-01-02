@@ -119,6 +119,29 @@ def test_the_lever_reads_the_setting_and_the_environment_switch(
     assert write_counts.enabled() is expected
 
 
+def test_a_broken_setting_is_logged_once_until_it_changes(monkeypatch, tmp_path, caplog):
+    """An MCP process reads the lever every 30 s: a broken file is logged once
+    per change of state, not on every read."""
+    from genesis.db import write_counts_config as cfg
+
+    monkeypatch.undo()
+    monkeypatch.delenv("GENESIS_DB_WRITE_COUNTS_DISABLED", raising=False)
+    path = tmp_path / "db_write_counts.yaml"
+    monkeypatch.setattr(cfg, "_base_path", lambda: path)
+    cfg._last_problem = None
+    path.write_text("mode: sideways\n")
+    with caplog.at_level(logging.WARNING, logger=cfg.logger.name):
+        for _ in range(3):
+            assert write_counts.enabled() is False
+        path.write_text("mode: 'on'\n")
+        assert write_counts.enabled() is True
+        path.write_text("mode: sideways\n")
+        assert write_counts.enabled() is False
+    assert [r.getMessage() for r in caplog.records].count(
+        "db_write_counts has invalid mode 'sideways'; reading it as off"
+    ) == 2
+
+
 def test_a_missing_setting_file_reads_as_on(monkeypatch, tmp_path):
     from genesis.db import write_counts_config as cfg
 
@@ -514,6 +537,49 @@ async def test_the_flusher_exits_cleanly_and_leaves_no_task(dbfile):
     assert not [t for t in after - before if not t.done()]
 
 
+async def test_a_cancelled_lifespan_still_saves_its_counts(dbfile):
+    """A lifespan task cancelled while open (asyncio's edge-triggered cancel)
+    still runs its final flush, and the cancellation still reaches the caller."""
+    entered = asyncio.Event()
+
+    async def _run():
+        async with write_counts.flushing(dbfile, process="memory", interval=3600):
+            write_counts.record("discarded", "close", "a:f", rows=1)
+            entered.set()
+            await asyncio.sleep(30)
+
+    task = asyncio.create_task(_run())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [r[3] for r in await _rows(dbfile)] == ["close"]
+
+
+async def test_an_anyio_cancelled_lifespan_still_saves_its_counts(dbfile):
+    """anyio's cancel scopes cancel every await inside them (level-triggered):
+    the final flush is shielded from that, and the scope still reports the cancel."""
+    import anyio
+
+    with anyio.move_on_after(0.1) as scope:
+        async with write_counts.flushing(dbfile, process="memory", interval=3600):
+            write_counts.record("discarded", "close", "a:f", rows=1)
+            await anyio.sleep(30)
+    assert scope.cancelled_caught
+    assert [r[3] for r in await _rows(dbfile)] == ["close"]
+
+
+def test_mcp_processes_flush_every_30_seconds():
+    """Claude Code ends a stdio MCP process with signals before any exit flush
+    can run (spec AM-19), so the period bounds what a session end loses; every
+    MCP process (the session servers and the shared HTTP service) takes the default."""
+    import inspect
+
+    assert write_counts.MCP_FLUSH_INTERVAL_S == 30.0
+    default = inspect.signature(write_counts.flushing).parameters["interval"].default
+    assert default == write_counts.MCP_FLUSH_INTERVAL_S
+
+
 async def test_a_session_mcp_lifespan_flushes_at_exit(dbfile, monkeypatch):
     """Every session MCP server's lifespan is wrapped by the flusher, named
     after the server."""
@@ -530,6 +596,27 @@ async def test_a_session_mcp_lifespan_flushes_at_exit(dbfile, monkeypatch):
     async with lifespan(object()):
         pass
     assert [r[1] for r in await _rows(dbfile)] == ["recon"]
+
+
+async def test_a_session_mcp_lifespan_takes_the_30_second_default(monkeypatch):
+    """The stdio servers pass no interval, so they save every 30 s (spec AM-19)."""
+    import scripts.genesis_mcp_server as entry
+
+    seen = {}
+
+    @contextlib.asynccontextmanager
+    async def _spy(db_path, **kwargs):
+        seen.update(kwargs)
+        yield
+
+    @contextlib.asynccontextmanager
+    async def _inner(server):
+        yield
+
+    monkeypatch.setattr(write_counts, "flushing", _spy)
+    async with entry._counting(_inner, "recon")(object()):
+        pass
+    assert seen == {"process": "recon"}
 
 
 # ── Retention ────────────────────────────────────────────────────────────

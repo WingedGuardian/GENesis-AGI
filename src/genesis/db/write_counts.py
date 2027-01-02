@@ -38,7 +38,6 @@ logger = logging.getLogger(__name__)
 
 TABLE = "shared_db_write_counts"
 DISCARD_EVENTS = ("discarded", "unknown")
-FLUSH_INTERVAL_S = 600.0
 # Shutdown and process-exit flush limit (owner decision, 5 s): a stop that
 # overruns systemd's 90 s timeout skips the clean-stop record. A bounded flush
 # uses FLUSH_LOCK_WAIT_MS, so its lock retries end near 4 s; only the open's
@@ -51,11 +50,19 @@ RETENTION_DAYS = 400
 # busy_timeout (MEASURED: a 1 s limit took 5.07 s at the server's 5 s timeout,
 # 15.1 s at the MCP processes' 15 s). At 500 ms per try, the owned unit's
 # retries (4 tries plus about 2 s of backoff) end near 4 s, inside
-# FLUSH_LIMIT_S; a flush that loses keeps its delta for the next one. Only
-# flushes that can be cancelled use it (at stop, and an MCP process's periodic
-# flush, which its exit cancels); the server's 10-minute job keeps the
-# connection's normal lock wait.
+# FLUSH_LIMIT_S; a flush that loses keeps its delta for the next one. Every
+# flush that can be cancelled uses it: at stop, an MCP process's periodic
+# flush (its exit cancels it), and the server's 10-minute job (the scheduler's
+# shutdown cancels a running job, and the job's delta merges back only after
+# its lock wait, which must end before the final flush runs).
 FLUSH_LOCK_WAIT_MS = 500
+# An MCP tool process's flush period (spec AM-19, owner decision 706ca89b).
+# Claude Code ends a stdio MCP process on Linux with SIGINT, SIGTERM 100 ms
+# later and SIGKILL 400 ms after that, and closes stdin only on Windows, so
+# the exit flush never runs there (MEASURED: 0 rows in 6 of 6 runs of a real
+# FastMCP stdio server under that sequence). This period bounds what a
+# session end loses. A flush with nothing counted opens no connection.
+MCP_FLUSH_INTERVAL_S = 30.0
 
 _counts: dict[tuple[str, str, str], list[int]] = {}
 _missing_table_logged = False
@@ -239,10 +246,18 @@ def prime_lever() -> None:
 
 
 @contextlib.asynccontextmanager
-async def flushing(db_path: str | Path, *, process: str, interval: float = FLUSH_INTERVAL_S):
-    """For a process with no scheduler (a session's MCP tool process): a
-    background task flushes every ``interval`` seconds, and one bounded flush
-    runs on exit. Tool calls never wait on it: it writes on its own connection."""
+async def flushing(db_path: str | Path, *, process: str, interval: float = MCP_FLUSH_INTERVAL_S):
+    """For a process with no scheduler (a session's MCP tool process, the
+    shared HTTP service): a background task flushes every ``interval`` seconds,
+    and one bounded flush runs when the context exits, a cancelled exit
+    included. Tool calls never wait on it: it writes on its own connection.
+
+    A process killed before its exit (Claude Code's stdio close, see
+    ``MCP_FLUSH_INTERVAL_S``) loses what it counted since the last period."""
+    # Imported before the yield: an import error inside ``finally`` would
+    # replace the exception in flight and skip the flush.
+    import anyio
+
     from genesis.util.tasks import tracked_task
 
     prime_lever()
@@ -255,13 +270,14 @@ async def flushing(db_path: str | Path, *, process: str, interval: float = FLUSH
         yield
     finally:
         task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            current = asyncio.current_task()
-            if current is not None and current.cancelling():
-                raise
-        await flush_within(db_path, process=process)
+        # Shielded from anyio's cancel scopes, which cancel every await inside
+        # them; asyncio.wait never consumes a cancellation of this task. A
+        # cancellation that brought us here propagates when the block ends. The
+        # cancelled periodic flush ends after at most one SQLite lock wait (its
+        # counts merge back first); flush_within's limit bounds the final one.
+        with anyio.CancelScope(shield=True):
+            await asyncio.wait([task])
+            await flush_within(db_path, process=process)
 
 
 async def prune_older_than(db, *, days: int = RETENTION_DAYS) -> int:
@@ -278,3 +294,6 @@ def _reset() -> None:
     _counts.clear()
     _missing_table_logged = False
     _enabled = None
+    from genesis.db import write_counts_config
+
+    write_counts_config._last_problem = None

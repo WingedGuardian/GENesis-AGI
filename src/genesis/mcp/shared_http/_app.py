@@ -113,7 +113,7 @@ async def build_http_app(server, *, config, resolver, database, tracker,
             security_settings=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         )
         transport.session_manager = manager
-        # Discard counts (#4511) saved every 10 minutes and once after the
+        # Discard counts (#4511) saved every 30 seconds and once after the
         # transport stops; tool calls never wait on it.
         from genesis.db.write_counts import flushing
 

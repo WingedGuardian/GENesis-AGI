@@ -294,9 +294,12 @@ async def _init_standalone_health_actions(db) -> None:
 
 def _counting(lifespan, process: str):
     """``lifespan`` with this process's shared-connection discard counts saved
-    (#4511): every 10 minutes from a background task, and once, bounded, after
+    (#4511): every 30 seconds from a background task, and once, bounded, after
     the lifespan has closed its connection (so a discard by that close is
-    counted). Tool calls never wait on it; it writes on a connection of its own."""
+    counted). Claude Code's close of a stdio server kills the process before
+    that exit flush (``write_counts.MCP_FLUSH_INTERVAL_S``), so the period is
+    what saves a session's counts. Tool calls never wait on it; it writes on a
+    connection of its own."""
 
     @asynccontextmanager
     async def _with_counts(server) -> AsyncIterator[None]:

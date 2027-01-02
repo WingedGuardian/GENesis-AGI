@@ -202,7 +202,7 @@ async def test_the_flush_job_saves_the_servers_counts_and_records_success(tmp_pa
     flushed = []
 
     async def fake_flush(path, *, process, reraise=False, lock_wait_ms=None):
-        flushed.append((path, process, reraise))
+        flushed.append((path, process, reraise, lock_wait_ms))
         return 0
 
     monkeypatch.setattr(write_counts, "flush", fake_flush)
@@ -214,7 +214,9 @@ async def test_the_flush_job_saves_the_servers_counts_and_records_success(tmp_pa
         await sched.get_job("shared_db_write_counts_flush").func()
     finally:
         sched.shutdown(wait=False)
-    assert flushed == [(tmp_path / "genesis.db", "server", True)]
+    # The short lock wait: the scheduler's shutdown cancels a running job, and
+    # only a short wait lets its counts merge back before the final flush.
+    assert flushed == [(tmp_path / "genesis.db", "server", True, write_counts.FLUSH_LOCK_WAIT_MS)]
     assert rt.ok == ["shared_db_write_counts_flush"]
 
 

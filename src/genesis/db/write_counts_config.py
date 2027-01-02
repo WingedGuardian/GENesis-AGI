@@ -31,6 +31,17 @@ logger = logging.getLogger(__name__)
 MODES = ("on", "off")
 DEFAULT_MODE = "on"
 ENV_KILL_SWITCH = "GENESIS_DB_WRITE_COUNTS_DISABLED"
+# The last problem logged, so a broken file is logged once per change of
+# state, not on every read (an MCP process reads the lever every 30 s).
+_last_problem: str | None = None
+
+
+def _problem(key: str, message: str, *args: object, exc_info: bool = False) -> str:
+    global _last_problem
+    if key != _last_problem:
+        _last_problem = key
+        logger.warning(message, *args, exc_info=exc_info)
+    return "off"
 
 
 def _base_path() -> Path:
@@ -50,15 +61,21 @@ def effective_mode() -> str:
                 raise ValueError(f"{path} is not a mapping")
             base = loaded or {}
         base = merge_local_overlay(base, path, strict=True)
-    except Exception:
-        logger.warning("db_write_counts config unreadable; reading the lever as off", exc_info=True)
-        return "off"
+    except Exception as exc:
+        return _problem(
+            f"unreadable:{exc!r}",
+            "db_write_counts config unreadable; reading the lever as off",
+            exc_info=True,
+        )
     mode = base.get("mode", DEFAULT_MODE)
     if mode is True:
         return "on"
     if mode is False:
         return "off"
     if mode not in MODES:
-        logger.warning("db_write_counts has invalid mode %r; reading it as off", mode)
-        return "off"
+        return _problem(
+            f"invalid:{mode!r}", "db_write_counts has invalid mode %r; reading it as off", mode,
+        )
+    global _last_problem
+    _last_problem = None
     return mode

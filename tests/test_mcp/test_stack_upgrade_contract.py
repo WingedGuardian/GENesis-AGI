@@ -56,6 +56,7 @@ async def server_contract(request, monkeypatch, empty_db):
             "cc_sessions": {}, "infrastructure": {}, "queues": {}, "cost": {},
             "surplus": {}, "awareness": {}, "outreach_stats": {}, "services": {},
             "agent_api": {"status": "unknown"}, "provider_activity": [], "vcr": {}, "reflex": {},
+            "db_write_events": {},
         }
     elif name == "memory":
         monkeypatch.setattr(module, "_store", object())

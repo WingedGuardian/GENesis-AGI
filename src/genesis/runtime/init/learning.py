@@ -451,7 +451,10 @@ def _wire_write_count_jobs(scheduler, rt) -> None:
         try:
             from genesis.db import write_counts
 
-            await write_counts.flush(path, process="server", reraise=True)
+            await write_counts.flush(
+                path, process="server", reraise=True,
+                lock_wait_ms=write_counts.FLUSH_LOCK_WAIT_MS,
+            )
             deferrals = 0
             rt.record_job_success("shared_db_write_counts_flush")
         except owned_write.WriteBusy as exc:

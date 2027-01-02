@@ -4,8 +4,8 @@
 # among their tasks. A ROLLBACK, a close or a reconnect on it discards every
 # OTHER task's uncommitted writes. Each such discard is counted in memory, by
 # kind and by whose writes they were, and saved to the shared_db_write_counts
-# table every 10 minutes and once when the process stops; health_status shows
-# the last 7 days.
+# table (the server every 10 minutes and at stop, each MCP tool process every
+# 30 seconds); health_status shows the last 7 days.
 #
 # mode:
 #   "on"  — (default) count and save.
