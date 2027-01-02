@@ -95,6 +95,56 @@ def test_preserve_user_content_and_backup(tmp_path, paths):
     assert json.loads(path.read_text()) == expected
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_backup_syncs_every_directory_entry_it_needs(tmp_path, monkeypatch, existing):
+    base = tmp_path / "a" / "b"
+    if existing:
+        (base / "deploy-backups").mkdir(parents=True)
+    monkeypatch.setenv("GENESIS_HOME", str(base))
+    synced = []
+    real = setup._sync_directory
+    monkeypatch.setattr(setup, "_sync_directory", lambda p: (synced.append(p), real(p)))
+    setup._backup(tmp_path, b"{}")
+    backup, = (base / "deploy-backups").glob("*/settings.json")
+    assert backup.read_bytes() == b"{}"
+    assert not list((base / "deploy-backups").glob("*/*.partial"))
+    # deploy-backups holds the new backup's entry and its parent holds
+    # deploy-backups'; each directory this call created has its entry synced
+    # too, up to the first directory that already existed.
+    expected = [base / "deploy-backups", base]
+    assert synced == (expected if existing else [*expected, tmp_path / "a", tmp_path])
+
+
+def test_backup_takes_its_name_only_once_synced(tmp_path, monkeypatch):
+    monkeypatch.setenv("GENESIS_HOME", str(tmp_path))
+    real = setup._sync
+    seen = []
+
+    def check(fd, data):
+        seen.extend((tmp_path / "deploy-backups").glob("*/settings.json"))
+        real(fd, data)
+
+    monkeypatch.setattr(setup, "_sync", check)
+    setup._backup(tmp_path, b"{}")
+    # While the data is being written nothing carries the backup's real name,
+    # so a crash mid-write cannot leave a truncated file that looks complete.
+    assert seen == []
+    assert len(list((tmp_path / "deploy-backups").glob("*/settings.json"))) == 1
+
+
+def test_failed_backup_write_leaves_no_partial_copy(tmp_path, monkeypatch):
+    monkeypatch.setenv("GENESIS_HOME", str(tmp_path))
+
+    def fail(fd, data):
+        os.close(fd)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(setup, "_sync", fail)
+    with pytest.raises(OSError, match="disk full"):
+        setup._backup(tmp_path, b"{}")
+    assert list((tmp_path / "deploy-backups").iterdir()) == []
+
+
 @pytest.mark.parametrize("kind", ["ask", "deny"])
 @pytest.mark.parametrize("rule", [READ, "mcp(genesis-memory/*)", "mcp(*)", "mcp(genesis-*/memory_*)"])
 def test_restrictions_take_priority(tmp_path, paths, kind, rule):

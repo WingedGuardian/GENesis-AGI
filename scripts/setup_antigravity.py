@@ -7,10 +7,11 @@ import fcntl
 import fnmatch
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import NamedTuple
 
@@ -116,15 +117,37 @@ def _sync(fd, data):
         os.fsync(fd)
 
 
+def _sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _backup(home, data):
     base = Path(os.environ.get("GENESIS_HOME") or home / ".genesis").expanduser()
     backups = base / "deploy-backups"
+    created = [p for p in (backups, *backups.parents) if not p.exists()]
     backups.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="antigravity-", dir=backups))
-    fd = os.open(directory / "settings.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    _sync(fd, data)
+    # A truncated copy must not pass for a backup: the data is written under a
+    # temporary name and takes the real one only once it is synced.
+    partial = directory / "settings.json.partial"
+    try:
+        _sync(os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), data)
+        os.replace(partial, directory / "settings.json")
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        partial.unlink(missing_ok=True)
+        raise
     with _directory(directory) as handle:
         os.fsync(handle)
+    # A directory's entry lives in its parent: the backup is reachable after a
+    # crash only once deploy-backups and every directory this call made above
+    # it are synced (an existing parent may be another writer's unsynced one).
+    for parent in dict.fromkeys((backups, backups.parent, *(p.parent for p in created))):
+        _sync_directory(parent)
 
 
 @contextmanager
@@ -159,7 +182,9 @@ def _publish(path, directory, original, data, verify):
             os.replace(tmp.name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
         os.fsync(directory)
     finally:
-        tmp.unlink(missing_ok=True)
+        # The temp's own name in the verified directory, as the rename used it.
+        with suppress(FileNotFoundError):
+            os.unlink(tmp.name, dir_fd=directory)
 
 
 def setup(home, *, check=False, dry_run=False, remove=False, policy_path=POLICY):
