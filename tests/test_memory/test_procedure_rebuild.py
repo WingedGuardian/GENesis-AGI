@@ -41,7 +41,7 @@ def _stub_builder(monkeypatch, *, result):
     """Point the drain's builder imports at fakes. ``result`` is a return value
     (list of ids) or an exception instance to raise."""
     monkeypatch.setattr(ej, "_find_transcript", lambda d, s: Path("/fake/cc1.jsonl"))
-    monkeypatch.setattr(sd, "build_spine_and_haystack", lambda p: ([{"turn": 1}], "hay"))
+    monkeypatch.setattr(sd, "build_spine_and_haystack", lambda p, **_: ([{"turn": 1}], "hay"))
     monkeypatch.setattr(sd, "score_struggle", lambda spine: 0.5)
     if isinstance(result, Exception):
         monkeypatch.setattr(jm, "judge_multi_procedure", AsyncMock(side_effect=result))

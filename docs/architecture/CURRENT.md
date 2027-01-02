@@ -3532,7 +3532,24 @@ verified: 204c69c1f 2026-11-22
   genesis-server unit, is under 2 h old, and the boot itself runs in the
   genesis-server unit (the bridge or a terminal host that took it checks before
   serving). Anything else, a kill, a crash, a reboot or a missing record, checks
-  before serving as before, and a quarantine refuses either way. After such a skipped check, `genesis serve` starts the transient
+  before serving as before, and a quarantine refuses either way.
+  Once the runtime has shut down, `genesis serve` arms an exit watchdog
+  (`util/exit_watchdog.py`, 15 s): a thread still holding the process then (a
+  cancelled `to_thread` job, an executor or non-daemon thread joined at
+  interpreter exit) is named in a WARNING and the process ends with exit 0,
+  writing the clean-stop record if the main thread has not (#6291). It stays
+  armed through the exit's thread and executor joins and atexit handlers, but
+  cannot act during module teardown (a daemon thread does not run then; the
+  stack dump below still fires there). `server_run.json` beside the clean-stop
+  record holds the run's phase (`running`, `refused`, `stopping`, `stopped`
+  with whether the clean-stop record was written, `cut_off`); the next full
+  server boot records `server_stop` and `server_crash` in `job_health` from it
+  (`runtime/stop_record.py`, whose docstring has the table), plus a
+  `server_stop_cutoff` observation naming the threads after a cutoff. After the
+  process lock is released it logs the other processes in the unit's cgroup and
+  arms a 3 s stack dump of every thread, to name what the normal 4-10 s rest of
+  the exit waits on, until that tail is understood.
+  After a boot that skipped that check, `genesis serve` starts the transient
   unit `genesis-db-integrity-check` once bootstrap is done
   (`db/background_check.py`, with the database's absolute path as its argument
   and in the unit's description; never a second one while one checks the same

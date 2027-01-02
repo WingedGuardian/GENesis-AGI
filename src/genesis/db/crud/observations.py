@@ -191,6 +191,11 @@ _TTL_BY_TYPE: dict[str, timedelta] = {
     "sentinel_escalated": timedelta(days=7),
     "guardian_diagnosis": timedelta(days=7),
     "infrastructure_drift": timedelta(days=7),
+    # A server stop the exit watchdog cut off (runtime/stop_record.py), naming
+    # the threads that held it. 30 days, about four times the journal's
+    # retention on a live install, so a cutoff can still be traced to its
+    # thread at a weekly look.
+    "server_stop_cutoff": timedelta(days=30),
     # A dispatched session blocked against a user-gated wall (scripts/hooks/
     # needs_user.py). By construction there is no legitimate instance — the
     # session cannot pass it and will not recover — so it is an operator action

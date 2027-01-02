@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import traceback
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Callable, Coroutine
     from typing import Any
 
     from genesis.observability.events import GenesisEventBus
@@ -106,6 +107,28 @@ def tracked_task(
         )
     )
     return task
+
+
+class ThreadStopped(Exception):
+    """Raised inside a worker run by :func:`to_thread_stoppable` once its caller
+    was cancelled; nothing awaits the result by then."""
+
+
+async def to_thread_stoppable(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """``asyncio.to_thread(fn, *args, stop=<Event>, **kwargs)``, with the Event
+    set when the caller is cancelled.
+
+    Cancelling the awaiting task does not stop the worker thread, and
+    ``asyncio.run`` waits for every default-executor thread before the process
+    can exit: a whole-transcript parse cancelled at a server stop held the
+    process open 45-90 s (#6291). ``fn`` checks ``stop.is_set()`` in its loop
+    and raises :class:`ThreadStopped`."""
+    stop = threading.Event()
+    try:
+        return await asyncio.to_thread(fn, *args, stop=stop, **kwargs)
+    except asyncio.CancelledError:
+        stop.set()
+        raise
 
 
 def _make_done_callback(

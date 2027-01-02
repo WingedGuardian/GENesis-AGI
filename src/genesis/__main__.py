@@ -12,8 +12,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
+from pathlib import Path
 
 
 def main() -> None:
@@ -88,12 +90,18 @@ def main() -> None:
             format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
         )
 
+        from genesis.runtime import stop_record
+        from genesis.util import exit_watchdog
         from genesis.util.process_lock import ProcessLock
 
         with ProcessLock("genesis-server"):
-            runtime = asyncio.run(_serve(args))
+            runtime = asyncio.run(_serve(args, lifecycle=True))
             # Inside the lock: the record exists before any next server can start.
-            _record_clean_stop(runtime)
+            # Held against the exit watchdog, which would otherwise write it too.
+            with exit_watchdog.recording():
+                clean = _record_clean_stop(runtime)
+                stop_record.mark("stopped", clean=clean)
+        _instrument_exit_tail()
     elif args.command in (
         "contribute", "eval", "restore", "handoffs", "session-address", "vault", "peers",
         "lessons", "db", "transcripts", "mcp-credentials",
@@ -104,8 +112,92 @@ def main() -> None:
         sys.exit(1)
 
 
-async def _serve(args: argparse.Namespace):
-    """Bootstrap and serve Genesis standalone; returns the runtime it ran."""
+# How long a leftover thread may hold the process after the runtime has shut
+# down (#6291, owner decision df4812e7). A normal stop takes 4-10 s from
+# "adapter stopped" to systemd's "Stopped" (MEASURED, 3 latest stops: 3.9, 9.9,
+# 6.2 s), so 15 s cuts off none; the worst measured time to "adapter stopped"
+# (50 s) plus the 15 s drain and 5 s count flush on the shared connection
+# (#4511) plus 15 s is 85 s of systemd's 90 s stop limit; a disk stall while the
+# stop record is written adds at most the watchdog's 5 s lock wait.
+_EXIT_WATCHDOG_S = 15.0
+# The normal 4-10 s after the process lock is released logs nothing; a stack
+# dump of every thread at this point names what it is spent on (#6291).
+_EXIT_TAIL_DUMP_S = 3.0
+
+
+def _unit_processes() -> list[str]:
+    """``pid:name`` of every other process in this process's cgroup: what
+    systemd waits on before it reports the unit stopped. An orphan reparented
+    to pid 1 stays in the cgroup; a child moved to its own scope does not."""
+    procs = []
+    for line in Path("/proc/self/cgroup").read_text().splitlines():
+        rel = line.split(":", 2)[-1]
+        listing = Path("/sys/fs/cgroup") / rel.lstrip("/") / "cgroup.procs"
+        if listing.exists():
+            for pid in listing.read_text().split():
+                if int(pid) == os.getpid():
+                    continue
+                try:
+                    name = Path(f"/proc/{pid}/comm").read_text().strip()
+                except OSError:
+                    name = "?"
+                procs.append(f"{pid}:{name}")
+            break
+    return procs
+
+
+def _instrument_exit_tail() -> None:
+    """Name what the rest of the exit waits on: a dump of every thread's stack
+    if the process is still alive ``_EXIT_TAIL_DUMP_S`` later, and the other
+    processes in the unit's cgroup now. Only in the genesis-server unit (tests
+    call ``main`` in their own process). Never raises."""
+    from genesis.runtime import stop_record
+
+    if not stop_record.is_server():
+        return
+    log = logging.getLogger("genesis.runtime")
+    try:
+        import faulthandler
+
+        log.info(
+            "Exit: a stack dump of every thread follows in %g s if the process is "
+            "still alive then (names what the exit waits on, #6291; not a fault)",
+            _EXIT_TAIL_DUMP_S,
+        )
+        faulthandler.dump_traceback_later(_EXIT_TAIL_DUMP_S, exit=False)
+    except Exception:
+        log.warning("Could not arm the exit-tail dump", exc_info=True)
+    try:
+        procs = _unit_processes()
+        if procs:
+            log.info("Exit: %d other process(es) in the unit: %s", len(procs), ", ".join(procs))
+    except Exception:
+        log.warning("Could not list the unit's processes at exit", exc_info=True)
+
+
+def _arm_exit_watchdog(adapter) -> None:
+    """After the runtime has shut down: bound what a leftover thread can hold."""
+    # Everything the expiry path needs is imported now, not on the way out.
+    import genesis.db.integrity  # noqa: F401
+    import genesis.util.atomic  # noqa: F401
+    from genesis.db.connection import DEFAULT_DB_PATH  # noqa: F401
+    from genesis.runtime import stop_record
+    from genesis.util import exit_watchdog
+
+    def _on_cutoff(holders: list[str], recorded: bool) -> None:
+        stop_record.mark("cut_off", bound_s=_EXIT_WATCHDOG_S, threads=holders)
+        if not recorded:
+            _record_clean_stop(adapter._runtime)
+
+    exit_watchdog.arm(_EXIT_WATCHDOG_S, _on_cutoff)
+
+
+async def _serve(args: argparse.Namespace, *, lifecycle: bool = False):
+    """Bootstrap and serve Genesis standalone; returns the runtime it ran.
+
+    ``lifecycle`` is set only by ``main``: it records the stop's phases and arms
+    the exit watchdog, which a test running this coroutine in its own process
+    must not get."""
     from genesis.hosting.standalone import StandaloneAdapter
 
     adapter = StandaloneAdapter(
@@ -142,6 +234,10 @@ async def _serve(args: argparse.Namespace):
             unloadable,
         )
         await adapter.shutdown()
+        if lifecycle:
+            from genesis.runtime import stop_record
+
+            stop_record.mark("refused", why="secrets file missing or unreadable")
         raise SystemExit(1)
 
     # A boot after a clean stop skipped its database check (init/db.py): it
@@ -163,14 +259,23 @@ async def _serve(args: argparse.Namespace):
     await adapter.serve()
 
     # Orderly shutdown after serve() returns (event was set by signal handler)
-    await adapter.shutdown()
+    if lifecycle:
+        from genesis.runtime import stop_record
+
+        stop_record.mark("stopping")
+    try:
+        await adapter.shutdown()
+    finally:
+        if lifecycle:
+            _arm_exit_watchdog(adapter)
     return adapter._runtime
 
 
-def _record_clean_stop(runtime) -> None:
+def _record_clean_stop(runtime) -> bool:
     """After a clean exit of the serve loop, record it for the next boot
     (genesis.db.clean_stop): only when the runtime closed its database without
-    error and the database is not quarantined. Never raises."""
+    error and the database is not quarantined. Whether the record was written;
+    never raises."""
     try:
         from genesis.db import clean_stop
         from genesis.db.connection import DEFAULT_DB_PATH
@@ -180,14 +285,15 @@ def _record_clean_stop(runtime) -> None:
             logging.getLogger("genesis.runtime").info(
                 "No clean-stop record: the database was not closed cleanly"
             )
-            return
+            return False
         if database_is_quarantined(DEFAULT_DB_PATH):
-            return
-        clean_stop.record(DEFAULT_DB_PATH)
+            return False
+        return clean_stop.record(DEFAULT_DB_PATH)
     except Exception:
         logging.getLogger("genesis.runtime").warning(
             "Could not write the clean-stop record", exc_info=True,
         )
+        return False
 
 
 if __name__ == "__main__":

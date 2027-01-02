@@ -22,6 +22,7 @@ import aiosqlite
 
 from genesis.learning.procedural.judge import ProcedureBuilderUnavailable
 from genesis.memory import extraction_job as ej
+from genesis.util.tasks import to_thread_stoppable
 
 if TYPE_CHECKING:
     from genesis.routing.router import Router
@@ -84,7 +85,7 @@ async def _judge_from_marker(
     builds = 0
     for n in range(1, _PARTS_PER_RUN + 1):
         part = select_part(spine, marker, budget_chars=_MAX_SPINE_CHARS)
-        if part.reset and await asyncio.to_thread(ej._file_mentions, transcript_path, marker):
+        if part.reset and await to_thread_stoppable(ej._file_mentions, transcript_path, marker):
             return "held:partial-parse"
         end = "pending" if part.pending_tail else "done"
         if not part.new:
@@ -318,7 +319,7 @@ async def _drain_from_marker(
             await queue.mark_discarded(item_id, "session row gone")
             return
         marker = await sessions_crud.get_lesson_built_through(db, session_id)
-        spine, haystack = await asyncio.to_thread(build_spine_and_haystack, transcript_path)
+        spine, haystack = await to_thread_stoppable(build_spine_and_haystack, transcript_path)
         outcome = await _judge_from_marker(
             db, session_id, cc_session_id, spine, haystack, router,
             marker=marker, transcript_path=transcript_path,

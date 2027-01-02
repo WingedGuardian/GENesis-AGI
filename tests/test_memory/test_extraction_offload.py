@@ -413,41 +413,50 @@ async def test_partial_read_failure_does_not_advance_or_extract(db, tmp_path, mo
     assert extract_calls == []  # partial set discarded, never extracted
 
 
-def test_build_spine_and_haystack_is_never_called_on_the_loop():
-    """`build_spine_and_haystack` reads+parses a whole JSONL transcript (a
-    synchronous `for line in f`) that wedged the event loop ~1s at a time from
-    this background job. Every call site in extraction_job.py must offload it to
-    a thread — i.e. it appears ONLY as an argument to `asyncio.to_thread`, never
-    as a direct call. Guards against a regression re-introducing the blocking
-    call."""
+def test_the_whole_file_readers_run_only_through_the_stoppable_helper():
+    """`build_spine_and_haystack` and `_file_mentions` read a whole transcript (up
+    to hundreds of MB). On the loop they wedge it (~1 s at a time); through a bare
+    `asyncio.to_thread` a cancel at server stop leaves the thread reading to the
+    end while `asyncio.run` waits for it (#6291: stops of 45-90 s). Every use in
+    both modules is the first argument of `to_thread_stoppable`, never a direct
+    call and never a bare `to_thread`."""
     import ast
     from pathlib import Path
 
+    from genesis.learning.procedural import incremental
     from genesis.memory import extraction_job
 
-    src = Path(extraction_job.__file__).read_text()
-    tree = ast.parse(src)
+    readers = {"build_spine_and_haystack", "_file_mentions"}
 
-    direct_calls = [
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Name)
-        and n.func.id == "build_spine_and_haystack"
-    ]
-    assert direct_calls == [], (
-        f"{len(direct_calls)} direct (on-loop) call(s) to build_spine_and_haystack "
-        "in extraction_job.py — wrap each in `await asyncio.to_thread(...)`."
-    )
+    def _name(node):
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return node.attr
+        return None
 
-    # ...and it IS still used (passed to to_thread), so the guard isn't vacuous.
-    to_thread_args = [
-        arg.id
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Attribute)
-        and n.func.attr == "to_thread"
-        for arg in n.args
-        if isinstance(arg, ast.Name)
-    ]
-    assert "build_spine_and_haystack" in to_thread_args
+    stoppable = set()
+    for module in (extraction_job, incremental):
+        tree = ast.parse(Path(module.__file__).read_text())
+        for n in ast.walk(tree):
+            if not isinstance(n, ast.Call):
+                continue
+            callee = _name(n.func)
+            assert callee not in readers, (
+                f"{module.__name__}:{n.lineno} calls {callee} directly (on the loop)"
+            )
+            arg_names = [_name(a) for a in n.args]
+            if callee == "to_thread":
+                assert not readers & set(arg_names), (
+                    f"{module.__name__}:{n.lineno} passes a transcript reader to a bare "
+                    "to_thread: use to_thread_stoppable so a cancel stops it"
+                )
+            if callee == "to_thread_stoppable" and arg_names and arg_names[0] in readers:
+                stoppable.add((module.__name__, arg_names[0]))
+    # ...and each is still used through the helper, so the guard is not vacuous.
+    assert stoppable == {
+        ("genesis.memory.extraction_job", "build_spine_and_haystack"),
+        ("genesis.memory.extraction_job", "_file_mentions"),
+        ("genesis.learning.procedural.incremental", "build_spine_and_haystack"),
+        ("genesis.learning.procedural.incremental", "_file_mentions"),
+    }

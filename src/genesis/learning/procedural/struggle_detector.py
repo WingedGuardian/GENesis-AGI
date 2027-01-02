@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from pathlib import Path
 
 # Stdlib-only, so the "zero LLM cost, purely programmatic" contract above holds.
 from genesis.transcript_analytics.classify import classify
+from genesis.util.tasks import ThreadStopped
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +182,11 @@ def _record_result(entry: dict, block: dict, content: object, rec: dict) -> None
     entry["failure_text"] = text if cls and len(text) <= _FAILURE_TEXT_CAP else None
 
 
-def build_spine_and_haystack(transcript_path: Path) -> tuple[list[dict], str]:
+def build_spine_and_haystack(
+    transcript_path: Path,
+    *,
+    stop: threading.Event | None = None,
+) -> tuple[list[dict], str]:
     """Parse JSONL into a compact action spine AND a grounding haystack.
 
     The haystack is the newline-joined, UNCAPPED ``json.dumps`` of every
@@ -217,6 +223,8 @@ def build_spine_and_haystack(transcript_path: Path) -> tuple[list[dict], str]:
     try:
         with open(transcript_path) as f:
             for line in f:
+                if stop is not None and stop.is_set():
+                    raise ThreadStopped(transcript_path)
                 line = line.strip()
                 if not line:
                     continue
@@ -342,6 +350,8 @@ def build_spine_and_haystack(transcript_path: Path) -> tuple[list[dict], str]:
 
     except FileNotFoundError:
         logger.warning("Transcript not found: %s", transcript_path)
+    except ThreadStopped:
+        raise
     except Exception:
         logger.warning("Failed to parse transcript for action spine", exc_info=True)
 
