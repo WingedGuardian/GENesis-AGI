@@ -137,6 +137,7 @@ HOOK_SURFACE_FILES = frozenset(
         "scripts/antigravity_workspace.py",
         "src/genesis/mcp/tool_policy.py",
         "scripts/antigravity_json.py",
+        "scripts/setup_antigravity.py",
         "scripts/codex_owner_mcp.py",
         "scripts/genesis_mcp_server.py",
         "src/genesis/mcp/antigravity_stdio.py",
