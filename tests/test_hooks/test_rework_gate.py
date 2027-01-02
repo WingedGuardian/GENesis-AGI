@@ -78,9 +78,15 @@ def _ack(
     updated: str | None = None,
     body: str = "## Rework acknowledgement\nI read the spec and will rebuild it.",
 ) -> dict:
-    row = {"login": login, "association": association, "body": body, "created": created}
-    if updated is not None:
-        row["updated"] = updated  # never read: the gate judges by creation time
+    # The last edit. The gate judges by creation time; only an acknowledgement
+    # credited because its author opened the rebuild must also be unedited since.
+    row = {
+        "login": login,
+        "association": association,
+        "body": body,
+        "created": created,
+        "updated": created if updated is None else updated,
+    }
     return row
 
 
@@ -1610,3 +1616,77 @@ def test_90_a_comment_that_never_says_rework_is_not_parsed(monkeypatch):
     assert calls == []
     assert G._rework_heading_comment("Hi.\n\n## REWORK spec\nx", "rework spec")
     assert calls
+
+
+@pytest.mark.parametrize(
+    "updated",
+    [AFTER, "", None],
+    ids=["edited-after-the-rebuild-opened", "edit-time-empty", "edit-time-missing"],
+)
+def test_91_an_author_ack_edited_after_the_rebuild_opened_blocks(rebuild, updated):
+    """Owner ruling (2027-01-02): an acknowledgement credited only because its author
+    opened the rebuild counts as it stood when the rebuild opened. An edit time that
+    does not parse counts as an edit after."""
+    ack = _ack(login="builder", association="CONTRIBUTOR", updated=AFTER)
+    if updated is None:
+        del ack["updated"]
+    else:
+        ack["updated"] = updated
+    rebuild(acks=[ack])
+    state, msg = _check()
+    assert state == G.REWORK_BLOCK
+    assert "by this PR's author was edited after this PR was opened" in msg
+
+
+def test_92_an_author_ack_edited_before_the_rebuild_opened_counts(rebuild):
+    ack = _ack(BEFORE, login="builder", association="CONTRIBUTOR", updated=CREATED)
+    rebuild(acks=[ack])
+    state, msg = _check()
+    assert state == G.REWORK_OK, msg
+
+
+def test_93_a_maintainers_ack_edited_after_still_counts_by_creation(rebuild):
+    rebuild(acks=[_ack(updated=AFTER)])
+    state, msg = _check()
+    assert state == G.REWORK_OK, msg
+
+
+def test_94_a_late_unedited_author_ack_still_gets_the_time_message(rebuild):
+    rebuild(acks=[_ack(AFTER, login="builder", association="CONTRIBUTOR")])
+    state, msg = _check()
+    assert state == G.REWORK_BLOCK
+    assert "was created after this PR was opened" in msg
+
+
+@pytest.mark.parametrize("updated", ["garbage", "2026-01-09T12:00:00"], ids=["garbage", "naive"])
+def test_95_an_unreadable_edit_time_counts_as_an_edit_after(rebuild, updated):
+    rebuild(acks=[_ack(login="builder", association="CONTRIBUTOR", updated=updated)])
+    state, msg = _check()
+    assert state == G.REWORK_BLOCK
+    assert "or its edit time could not be read" in msg
+
+
+def test_96_one_unedited_author_ack_is_enough(rebuild):
+    edited = _ack(login="builder", association="CONTRIBUTOR", updated=AFTER)
+    clean = _ack(login="builder", association="CONTRIBUTOR")
+    rebuild(acks=[edited, clean])
+    state, msg = _check()
+    assert state == G.REWORK_OK, msg
+
+
+def test_97_the_comment_read_asks_github_for_the_edit_time(monkeypatch):
+    """The seam bypasses the command, so pin the field the edit rule reads: without
+    it every real author acknowledgement would read as edited."""
+    seen = []
+
+    def fake_run(argv, **_kw):
+        seen.append(argv)
+        raise RuntimeError("stop after recording the command")
+
+    monkeypatch.delenv("_TEST_GH_REWORK_ACK")
+    monkeypatch.setattr(G.subprocess, "run", fake_run)
+    rows, _why = G._rework_ack_comments(10, REPO)
+    assert rows is None
+    jq = seen[0][seen[0].index("--jq") + 1]
+    assert "updated: .updated_at" in jq
+    assert "created: .created_at" in jq

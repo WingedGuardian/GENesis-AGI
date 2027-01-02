@@ -91,7 +91,8 @@ not build it. When you build a rework:
 - **Before building, acknowledge the spec on the OLD PR** in one comment headed
   `## Rework acknowledgement` (plain paragraphs may come before the heading, but
   not a list, quote or code). It counts when you are a maintainer or when you
-  open the rebuild yourself. Give the spec in your own words, the split you
+  open the rebuild yourself; a builder who is not a maintainer must not edit it
+  after the rebuild opens, or it no longer counts. Give the spec in your own words, the split you
   will build, and every question you need answered first. Open no PR, not even
   a draft, until it is posted. If it asks no questions, proceed once it is
   posted; otherwise wait for an answer on the old PR. On a Devin-built old PR,

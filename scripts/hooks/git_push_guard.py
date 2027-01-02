@@ -16721,7 +16721,9 @@ def _rework_timeline(num: int, repo: str | None) -> tuple[bool | None, str, str]
 
 
 def _rework_ack_comments(num: int, repo: str | None) -> tuple[list[dict] | None, str]:
-    """PR ``num``'s issue comments as ``{login, association, body, created}`` rows.
+    """PR ``num``'s issue comments as ``{login, association, body, created, updated}``
+    rows (``updated`` is the last edit; only an author-credited acknowledgement
+    reads it).
 
     Modelled on ``_scheduled_review_rows`` but deliberately separate: that helper's
     ``stamp`` is the LAST MODIFICATION, and an acknowledgement is judged by when it
@@ -16749,7 +16751,7 @@ def _rework_ack_comments(num: int, repo: str | None) -> tuple[list[dict] | None,
                     "gh", "api", f"repos/{repo or ':owner/:repo'}/issues/{num}/comments",
                     "--paginate", "--jq",
                     ".[] | {login: .user.login, association: .author_association, "
-                    "body: .body, created: .created_at}",
+                    "body: .body, created: .created_at, updated: .updated_at}",
                 ],
                 capture_output=True,
                 text=True,
@@ -16940,6 +16942,12 @@ def _rework_ack_problem(
     acknowledgement already passes, so most rebuilds make no extra read. An
     unreadable author then fails closed with "could not verify", never with the
     advice to open a fresh PR.
+
+    An acknowledgement credited only because its author opened the rebuild must
+    also have been last edited no later than this PR's creation (owner,
+    2027-01-02): otherwise any comment posted in time could be edited into one
+    after the rebuild opened. An edit time that does not parse counts as an edit
+    after. Maintainer and bot acknowledgements keep the creation-time rule.
     """
     candidates = [
         r for r in rows
@@ -16969,9 +16977,21 @@ def _rework_ack_problem(
                 f"could not verify — this PR's author could not be read, so PR #{num}'s "
                 f"acknowledgement from {logins} cannot be credited"
             )
-        authorised += [
-            r for r in others if str(r.get("login") or "").lower() == author.lower()
+        mine = [r for r in others if str(r.get("login") or "").lower() == author.lower()]
+        final = [
+            r for r in mine
+            if (edited := _rework_ts(r.get("updated"))) is not None and edited <= created
         ]
+        if in_time(mine) and not in_time(final):
+            return (
+                f"PR #{num}'s `## Rework acknowledgement` by this PR's author was "
+                f"edited after this PR was opened (or its edit time could not be "
+                f"read); it counts only as it stood when the rebuild opened, so a "
+                f"maintainer acknowledges it or a fresh PR opens"
+            )
+        # None is in time here, so adding them only lets the time rule below
+        # name what is wrong.
+        authorised += mine
     if not authorised:
         return (
             f"PR #{num}'s `## Rework acknowledgement` comment is not from a maintainer "
@@ -17015,7 +17035,8 @@ def _check_rework(
     A rebuild must carry (1) a ``## Rework`` section with non-empty ``Replaces:``,
     ``Split:``, ``Deviations:`` and ``Questions answered:`` lines, and (2) on EACH
     replaced PR a ``## Rework acknowledgement`` comment from a maintainer, an
-    allowlisted bot or this PR's own author, CREATED no later than this PR. A
+    allowlisted bot or this PR's own author, CREATED no later than this PR (one
+    credited only as the author's must also be unedited since). A
     replaced PR still OPEN gets a NOTE: its builder closes it when the last
     replacement opens.
 
@@ -17237,7 +17258,8 @@ def _check_rework_inner(
 _REWORK_ACK_WHO = (
     "Who may acknowledge: a maintainer, an allowlisted bot, or the rebuild's own "
     "author, in a comment headed `## Rework acknowledgement` posted after the spec "
-    "and before the rebuild opens."
+    "and before the rebuild opens (the rebuild author's must not be edited after the "
+    "rebuild opens)."
 )
 
 
